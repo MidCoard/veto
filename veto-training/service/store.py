@@ -62,7 +62,7 @@ class Database:
                     conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
                 conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
                 if not self._ready:
-                    for name in ("catalog", "dataset", "jobs", "report"):
+                    for name in ("catalog", "dataset", "jobs", "report", "query"):
                         ddl = Path(__file__).with_name(name + "_schema.sql").read_text(encoding="utf-8")
                         conn.execute(ddl)
                 self._local.connection = conn

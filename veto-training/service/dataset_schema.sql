@@ -96,3 +96,10 @@ CREATE TABLE IF NOT EXISTS reference_rows (
     number integer, start_byte integer NOT NULL, length integer NOT NULL, sha bytea NOT NULL,
     PRIMARY KEY(path, number)
 );
+
+CREATE TABLE IF NOT EXISTS managed_ranges (
+    dataset text REFERENCES managed_datasets ON DELETE CASCADE,
+    split text, last_row bigint, block integer NOT NULL,
+    records bigint NOT NULL, split_bytes bigint NOT NULL,
+    PRIMARY KEY (dataset, split, last_row)
+);

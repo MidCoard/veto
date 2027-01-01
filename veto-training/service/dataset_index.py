@@ -53,6 +53,7 @@ def stage(db, path, identifier, meta, splits, max_record, signature):
         """, (identifier, name, name.casefold(), sort_key(name), meta["format"], meta["revision"],
               meta.get("archived", False), json.dumps(counts), disabled, version))
 
+    db.execute("DELETE FROM managed_ranges WHERE dataset = %s", (identifier,))
     current = meta["files"]
     previous_files = {row["id"]: row for row in db.execute("""
         SELECT id, ordinal, filename, name, split, enabled, records, bytes
@@ -101,6 +102,39 @@ def stage(db, path, identifier, meta, splits, max_record, signature):
                 name = function["name"]
                 rows.write_row((identifier, name, name.casefold(), signature(function),
                                 json.dumps(tool, ensure_ascii=True), references.get(name, 0)))
+
+
+FILE_BLOCK = 256
+
+
+def sample_location(db, identifier, split, number):
+    args = (identifier, split)
+    if not db.execute("SELECT 1 FROM managed_ranges WHERE dataset = %s AND split = %s LIMIT 1", args).fetchone():
+        db.execute(f"""
+            INSERT INTO managed_ranges (dataset, split, last_row, block, records, split_bytes)
+            SELECT dataset, split, sum(records) OVER (ORDER BY block), block, records, sum(bytes) OVER ()
+            FROM (
+                SELECT dataset, split, ordinal / {FILE_BLOCK} AS block, sum(records) AS records, sum(bytes) AS bytes
+                FROM managed_files WHERE dataset = %s AND split = %s AND enabled
+                GROUP BY dataset, split, ordinal / {FILE_BLOCK}
+            ) groups
+            ON CONFLICT DO NOTHING
+        """, args)
+    group = db.execute("""
+        SELECT block, last_row - records AS preceding, split_bytes
+        FROM managed_ranges WHERE dataset = %s AND split = %s AND last_row >= %s
+        ORDER BY last_row LIMIT 1
+    """, (*args, number)).fetchone()
+    if not group:
+        return None
+    first = group["block"] * FILE_BLOCK
+    offset = number - group["preceding"]
+    return db.execute("""
+        SELECT id, records + %s - last_row - 1 AS idx, %s::bigint AS size FROM (
+            SELECT id, records, sum(records) OVER (ORDER BY ordinal, id) AS last_row
+            FROM managed_files WHERE dataset = %s AND split = %s AND enabled AND ordinal >= %s AND ordinal < %s
+        ) files WHERE last_row >= %s ORDER BY last_row LIMIT 1
+    """, (offset, group["split_bytes"], *args, first, first + FILE_BLOCK, offset)).fetchone()
 
 
 def index_shard(db, directory, identifier, file_id, item, max_record, functions):

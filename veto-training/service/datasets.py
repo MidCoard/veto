@@ -15,6 +15,7 @@ from pathlib import Path
 
 from atomic import replace_with_retry
 import dataset_index
+from paging import ordered_rows, substring
 from store import database
 
 SPLITS = ("train", "validation", "test")
@@ -637,22 +638,20 @@ class Datasets:
         query = str(payload.get("query", "")).casefold()
         split = payload.get("split", "") or ""
         page = max(0, int(payload.get("page", 0)))
-        where = """
-            dataset = %s AND (%s = '' OR split = %s)
-            AND (strpos(search_text, %s) > 0 OR strpos(id, %s) > 0)
-            """
-        args = (identifier, split, split, query, query)
+        where = "FROM managed_files WHERE dataset = %s"
+        args = (identifier,)
+        if split:
+            where += " AND split = %s"
+            args += (split,)
         with database(self.project_root).transaction() as db:
             summary = self.indexed_dataset(db, identifier)
             stats = {field: summary[field] for field in ("counts", "disabled", "revision")}
             if "\0" in query or not isinstance(split, str) or "\0" in split:
                 return dict(rows=[], total=0, **stats)
-            total = db.execute(f"SELECT count(*) AS total FROM managed_files WHERE {where}", args).fetchone()["total"]
-            start = page * 20
-            rows = db.execute(f"""
-                SELECT id, name, split, enabled, records, bytes FROM managed_files
-                WHERE {where} ORDER BY ordinal, id LIMIT 20 OFFSET %s
-                """, (*args, start)).fetchall() if start < total else []
+            match, values = substring("ARRAY[search_text, id]", query, array=True)
+            total = db.execute(f"SELECT count(*) AS total {where}{match}", (*args, *values)).fetchone()["total"]
+            rows = ordered_rows(db, "id, name, split, enabled, records, bytes", where, args,
+                                "ordinal, id", total, page * 20, 20, match, values)
         return dict(rows=rows, total=total, **stats)
 
     @synchronized
@@ -661,6 +660,8 @@ class Datasets:
         if self.active_job(identifier):
             raise ValueError("请等待数据集批量操作完成。")
         with database(self.project_root).transaction() as db:
+            # Pin the manifest version while reading or building its split ranges.
+            db.execute("SELECT id FROM managed_datasets WHERE id = %s FOR SHARE", (identifier,))
             dataset = self.indexed_dataset(db, identifier)
             if dataset["archived"] or dataset["revision"] != revision:
                 raise ValueError("数据集已变化，请重新选择数据集。")
@@ -669,13 +670,7 @@ class Datasets:
                 raise ValueError("所选划分没有已启用的样本。")
             if type(number) is not int or not 1 <= number <= total:
                 raise ValueError("预览行号超出范围。")
-            item = db.execute("""
-                SELECT id, records + %s - last_row - 1 AS idx, size FROM (
-                    SELECT id, records, sum(records) OVER (ORDER BY ordinal, id) AS last_row,
-                           sum(bytes) OVER () AS size FROM managed_files
-                    WHERE dataset=%s AND split=%s AND enabled
-                ) files WHERE last_row >= %s ORDER BY last_row LIMIT 1
-                """, (number, identifier, split, number)).fetchone()
+            item = dataset_index.sample_location(db, identifier, split, number)
             if not item or item["size"] > limit:
                 raise ValueError("数据文件缺失或划分超过评测容量。")
             record = self.record(identifier, item["id"], item["idx"])["record"]

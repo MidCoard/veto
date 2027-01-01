@@ -810,6 +810,20 @@ class ServiceTest(unittest.TestCase):
         for query in ("%", "_", "same copy-1"):
             self.assertEqual(0, records(self.manager, dict(kind="profiles", q=query))["total"])
 
+    def test_indexed_search_keeps_field_boundaries_and_literal_unicode(self):
+        with self.manager.store.transaction() as db:
+            db.execute("""
+                INSERT INTO profiles (id, name, terms, custom, enabled, payload)
+                SELECT 'x-'||n, title, ARRAY[title, 'bcd'], true, true,
+                       json_build_object('id','x-'||n,'name',title,'properties','profile.properties','scope','S')
+                FROM (VALUES (1,'ab-bc'),(2,'abc'),(3,'上海_%'),(4,'海上_%'),(5,'ab')) AS names(n,title)
+            """)
+        for query, expected in (("海", 2), ("上海", 1), ("_%", 2), ("ABC", 1), ("abcd", 0)):
+            with self.subTest(query=query):
+                page = records(self.manager, dict(kind="profiles", q=query))
+                self.assertEqual(expected, page["total"])
+                self.assertEqual(expected, len(page["items"]))
+
     def test_large_lists_allow_create_start_restore_and_restart(self):
         for number in range(12):
             self.action("profiles/create", name=f"Task {number}", settings=self.custom_settings())

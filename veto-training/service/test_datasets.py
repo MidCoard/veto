@@ -164,8 +164,26 @@ class DatasetTests(unittest.TestCase):
             self.assertEqual(20021, tail["total"])
             self.assertEqual(["tail"], [item["name"] for item in tail["rows"]])
             self.assertEqual(tail["rows"], self.store.browse(self.identifier, dict(query="tail"))["rows"])
+            for page in (1, 499, 500, 501, 999, 1000):
+                middle = self.store.browse(self.identifier, dict(page=page, split="train"))
+                self.assertEqual(list(range(20 * page, 20 * page + 20)), [int(row["id"]) for row in middle["rows"]])
             record = self.store.record(self.identifier, tail["rows"][0]["id"], 0)
             self.assertEqual("Check", record["record"]["instruction"])
+
+    def test_preview_ranges_follow_enabled_files_and_split_size(self):
+        for i in range(2):
+            self.store.mutate(self.identifier, "save", dict(datasetRevision=i, split="test", name=str(i),
+                              record={"input": "", "instruction": "Sample", "output": str(i)}))
+        rows = self.store.browse(self.identifier, {})["rows"]
+        limit = sum(row["bytes"] for row in rows)
+        for number in (2, 1):
+            row, count = self.store.preview(self.identifier, 2, "test", number, limit)
+            self.assertEqual((str(number - 1), 2), (row["output"], count))
+        with self.assertRaises(ValueError):
+            self.store.preview(self.identifier, 2, "test", 1, limit - 1)
+        self.store.mutate(self.identifier, "delete", dict(datasetRevision=2, sample=rows[0]["id"]))
+        row, count = self.store.preview(self.identifier, 3, "test", 1, rows[1]["bytes"])
+        self.assertEqual(("1", 1), (row["output"], count))
 
     def test_menu_natural_order_duplicate_names_and_scoped_selection(self):
         for i in range(3, 10):

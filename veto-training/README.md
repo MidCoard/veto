@@ -66,6 +66,19 @@ in the console environment. Back up PostgreSQL alongside the project files.
 The first launch imports the existing console catalogue and leaves the original
 files in place. New edits are recorded in PostgreSQL.
 
+The first startup after upgrading builds GIN indexes for literal searches,
+including single characters, pairs and punctuation. Allow time for indexing
+existing catalogues. No database extension is required. Longer searches
+recheck candidates against each original field. For numbered pages the
+console locates keys from the nearer end before reading details. Exact totals
+and jumps to the middle can still scan many keys.
+
+The first preview of a split indexes record ranges by file group. Publishing a
+new manifest invalidates those ranges. The first view of a report builds
+grouped scores and filter positions. Reviewing a row updates its group in the
+same transaction. Replacing a report discards its groups and comparisons.
+These indexes contain no copies of prompts or generated answers.
+
 ### Evaluation plans
 
 On [评测](http://127.0.0.1:8778/?page=evaluations), choose 新建方案.

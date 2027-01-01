@@ -52,3 +52,24 @@ CREATE TABLE IF NOT EXISTS report_reviews (
     decision jsonb NOT NULL,
     PRIMARY KEY (report_id, number, revision)
 );
+
+-- Store bounded groups of row identities, never input text or model output.
+CREATE TABLE IF NOT EXISTS report_blocks (
+    filename text REFERENCES report_files ON DELETE CASCADE,
+    block integer,
+    matched integer NOT NULL, compared integer NOT NULL,
+    hit bigint NOT NULL, calls bigint NOT NULL, expected bigint NOT NULL,
+    passed integer NOT NULL, automatic_passed integer NOT NULL,
+    overridden integer NOT NULL, different_verdict boolean NOT NULL,
+    failed integer[], missed integer[], extra integer[],
+    invalid integer[], duplicate integer[], incomplete integer[],
+    PRIMARY KEY (filename, block)
+);
+-- Keep only the last requested comparison per report.
+CREATE TABLE IF NOT EXISTS report_changes (
+    filename text REFERENCES report_files ON DELETE CASCADE,
+    baseline text NOT NULL REFERENCES report_files ON DELETE CASCADE,
+    block integer, gained integer[], lost integer[], different_targets boolean NOT NULL,
+    PRIMARY KEY (filename, block)
+);
+CREATE INDEX IF NOT EXISTS report_changes_base ON report_changes (baseline);

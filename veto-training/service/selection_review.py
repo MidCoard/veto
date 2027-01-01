@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 
+from report_blocks import review_changed
 from report_store import (DEFAULT_REVIEW, IDENTITY, exact_case, file_stamp, handle_stamp, indexed_report, lock_reports,
                           projected_case, read_evidence)
 from selection_report import archived_input, verified_targets
@@ -69,6 +70,7 @@ class SelectionReview:
         if current and current["stamp"] == stamp:
             return
         history = self.archived_history(stamp)
+        db.execute("DELETE FROM report_blocks")
         frozen = history["judge"][-1] if history["judge"] else None
         outcomes = None
         if frozen is not None:
@@ -170,4 +172,5 @@ class SelectionReview:
                 INSERT INTO report_reviews (report_id, number, revision, disposition, decision)
                 VALUES (%s, %s, %s, %s, %s::jsonb)
             """, (report_id, row, decision["revision"], disposition, encoded))
+            review_changed(db, report_id, row)
             return public_review(exact_case(db, file["filename"], row))

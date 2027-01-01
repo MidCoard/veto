@@ -127,7 +127,7 @@ def catalog_page(manager, db, kind, params):
             raise ValueError("模型不存在。")
         path = model["path_key"]
         if kind == "modelTasks":
-            return sql_page(db, params, source="profiles", key="name", search="terms[1]", order="ordinal",
+            return sql_page(db, params, source="profiles", key="name", search="terms[1]", candidates="terms", order="ordinal",
                             fields="name", where=visible + " AND model_key=%s", args=(path,),
                             project=lambda row: row["name"])
     if kind in ("runs", "modelRuns"):
@@ -148,7 +148,7 @@ def catalog_page(manager, db, kind, params):
                         args=(owner, kind), project=lambda row: row["payload"])
     if kind == "paths":
         return sql_page(db, params, source="assets", where="kind='dataset'", fields="payload->>'path' AS path",
-                        key="payload->>'path'", search="path_term", order="ordinal", project=lambda row: row["path"])
+                        key="payload->>'path'", search="path_term", candidates="terms", order="ordinal", project=lambda row: row["path"])
     if kind == "models":
         def model_row(item):
             row = describe(item["payload"])

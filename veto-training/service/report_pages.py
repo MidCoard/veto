@@ -5,12 +5,11 @@ import re
 
 from eval_engine import TEXT_JUDGES
 from paging import positive, sql_page
+from report_blocks import CHANGE_FILTERS, DETAIL_FILTERS, changes, filtered_numbers, totals
 from report_store import CASE_SOURCE, REPORT_ORDER, indexed_report, lock_reports, projected_case, refresh_reports
 from store import database
 
 BASE_FILTERS = ("all", "failed")
-DETAIL_FILTERS = ("missed", "extra", "invalid", "duplicate", "incomplete")
-CHANGE_FILTERS = ("gained", "lost")
 FILTERS = BASE_FILTERS + DETAIL_FILTERS + CHANGE_FILTERS
 
 
@@ -24,7 +23,7 @@ def effective_judge(judge):
     return {key: judge[key] for key in ("kind", *fields)}
 
 
-def comparison_issue(db, base_file, base, file, report):
+def comparison_issue(base, report, differences):
     if base["status"] != "completed":
         return "无法读取基准报告，请重新选择。"
     old_plan, plan = base.get("plan"), report.get("plan")
@@ -32,11 +31,7 @@ def comparison_issue(db, base_file, base, file, report):
         return "历史报告缺少评测方案，无法对比。"
     old_judge, judge = old_plan["judge"], plan["judge"]
     if (base["datasetSha256"] != report["datasetSha256"] or base["rows"] != report["rows"]
-            or old_judge["kind"] != "python" and db.execute("""
-                SELECT 1 FROM report_cases AS older JOIN report_cases AS newer USING (number)
-                WHERE older.filename = %s AND newer.filename = %s AND older.expected <> newer.expected
-                LIMIT 1
-            """, (base_file["filename"], file["filename"])).fetchone()):
+            or old_judge["kind"] != "python" and differences["different_targets"]):
         return "测试数据或标注不同，无法逐行对比。"
     if json.dumps(old_plan["renderer"], sort_keys=True) != json.dumps(plan["renderer"], sort_keys=True):
         return "输入格式不同，无法对比。"
@@ -52,23 +47,6 @@ def comparison_issue(db, base_file, base, file, report):
     return ""
 
 
-def summarize(db, filename):
-    return db.execute(f"""
-        SELECT count(*) FILTER (WHERE item.matched) AS matched,
-               count(*) FILTER (WHERE item.compared) AS compared,
-               coalesce(sum(item.hit) FILTER (WHERE item.compared), 0) AS hit,
-               coalesce(sum(item.calls) FILTER (WHERE item.compared), 0) AS calls,
-               coalesce(sum(item.expected) FILTER (WHERE item.compared), 0) AS expected,
-               count(*) FILTER (WHERE effective.passed) AS passed,
-               count(*) FILTER (WHERE automatic.automatic_passed) AS "automaticPassed",
-               count(*) FILTER (WHERE effective.passed <> automatic.automatic_passed) AS overridden,
-               coalesce(bool_or(effective.passed <> automatic.automatic_passed
-                       OR item.matched AND NOT automatic.automatic_passed), FALSE) AS "differentVerdict"
-        {CASE_SOURCE}
-        WHERE item.filename = %s
-    """, (filename,)).fetchone()
-
-
 def exact_row(row_text, rows):
     if not row_text:
         return None
@@ -79,31 +57,27 @@ def exact_row(row_text, rows):
     return 0
 
 
-def page_rows(db, filename, baseline, *, text_judge, filter_name, row_number, page, size):
-    filters = {"all": "TRUE", "failed": "NOT effective.passed"}
-    if not text_judge:
-        filters.update(missed="item.compared AND item.hit < item.expected", extra="item.extra > 0",
-                       invalid="item.invalid > 0", duplicate="item.duplicate > 0", incomplete="NOT item.completed")
-    source, args = CASE_SOURCE, ()
-    if baseline is not None:
-        source += " JOIN report_cases AS base ON base.filename = %s AND base.number = item.number"
-        args = (baseline,)
-        filters.update(gained="item.matched AND NOT base.matched", lost="NOT item.matched AND base.matched")
-    source += " WHERE item.filename = %s"
-    args += (filename,)
-    predicate, row_args = (("item.number = %s", (row_number,)) if row_number is not None
-                           else (filters.get(filter_name, "FALSE"), ()))
-    counts = ", ".join(f'count(*) FILTER (WHERE {test}) AS "{key}"' for key, test in filters.items())
-    totals = db.execute(f"SELECT {counts}, count(*) FILTER (WHERE {predicate}) AS total {source}",
-                        row_args + args).fetchone()
-    total = totals.pop("total")
+def page_rows(db, filename, filters, *, filter_name, row_number, page, size):
+    if row_number is not None:
+        total = int(1 <= row_number <= filters["all"])
+    else:
+        total = filters.get(filter_name, 0)
     page = min(page, max(1, (total + size - 1) // size))
+    start = (page - 1) * size
+    if not total:
+        numbers = []
+    elif row_number is not None:
+        numbers = [row_number]
+    elif filter_name == "all":
+        numbers = list(range(start + 1, min(start + size, total) + 1))
+    else:
+        numbers = filtered_numbers(db, filename, filter_name, start, size)
     rows = db.execute(f"""
         SELECT item.number, item.counts, item.matched, automatic.automatic_passed, automatic.unmet, effective.passed
-        {source} AND ({predicate})
-        ORDER BY item.number LIMIT %s OFFSET %s
-    """, args + row_args + (size, (page - 1) * size)).fetchall()
-    return dict(page=page, size=size, total=total, filters=totals,
+        {CASE_SOURCE} WHERE item.filename = %s AND item.number = ANY(%s::integer[])
+        ORDER BY item.number
+    """, (filename, numbers)).fetchall() if numbers else []
+    return dict(page=page, size=size, total=total, filters=filters,
                 cases=[dict(projected_case(row), number=row["number"]) for row in rows])
 
 
@@ -133,17 +107,22 @@ def report_page(review, *, report_id=None, baseline_id=None, filter_name="all", 
         if report["status"] != "completed":
             return report
         review.set_review_metadata(db, report)
-        baseline = None
+        filename = file["filename"]
+        text_judge = report.get("plan", {}).get("judge", {}).get("kind") in TEXT_JUDGES
+        summary, filters = totals(db, filename, report["rows"], text_judge=text_judge)
         if baseline_id and baseline_id != report["reportId"]:
             base_file, base = indexed_report(db, review.root, baseline_id)
+            differences = {}
             if base["status"] == "completed":
                 review.set_review_metadata(db, base)
-            issue = comparison_issue(db, base_file, base, file, report)
+                if (base.get("plan") and report.get("plan") and base["rows"] == report["rows"]
+                        and base["datasetSha256"] == report["datasetSha256"]):
+                    differences = changes(db, filename, base_file["filename"])
+            issue = comparison_issue(base, report, differences)
             report["comparison"] = {"issue": issue}
             if not issue:
-                baseline = base_file["filename"]
-                report["comparison"]["summary"] = summarize(db, baseline)
-        text_judge = report.get("plan", {}).get("judge", {}).get("kind") in TEXT_JUDGES
-        result = page_rows(db, file["filename"], baseline, text_judge=text_judge, filter_name=filter_name,
+                filters.update({key: differences[key] for key in CHANGE_FILTERS})
+                report["comparison"]["summary"], _ = totals(db, base_file["filename"], base["rows"])
+        result = page_rows(db, filename, filters, filter_name=filter_name,
                            row_number=exact_row(row_text.strip(), report["rows"]), page=page, size=size)
-        return dict(report, **result, summary=summarize(db, file["filename"]))
+        return dict(report, **result, summary=summary)

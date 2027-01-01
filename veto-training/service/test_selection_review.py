@@ -219,6 +219,22 @@ class SelectionReviewTest(unittest.TestCase):
         self.write_report([case(0), case(1)], datasetSha256="9" * 64, evidenceVersion=1)
         self.assertEqual("invalid", selection_report(self.root)["status"])
 
+    def test_sparse_filters_cross_block_boundaries_and_update_only_the_reviewed_block(self):
+        failures = [1, 511, 512, 513, 1538, 1540]
+        report_id = digest(self.write_report([case(int(i in failures)) for i in range(1, 1541)]))
+        args = dict(report_id=report_id, filter_name="failed", size=4)
+        first = report_page(self.review, **args)
+        self.assertEqual(failures[:4], [row["number"] for row in first["cases"]])
+        with patch("report_blocks.build_blocks", side_effect=AssertionError("rebuilt on read")):
+            last = report_page(self.review, page=2, **args)
+            self.assertEqual(failures[4:], [row["number"] for row in last["cases"]])
+        self.review.save_review(dict(reportId=report_id, row=512, revision=0, note="", disposition="pass"))
+        revised = report_page(self.review, **args)
+        self.assertEqual([1, 511, 513, 1538], [row["number"] for row in revised["cases"]])
+        self.assertEqual((5, 6, 1), (revised["total"], revised["filters"]["missed"], revised["summary"]["overridden"]))
+        self.review.save_review(dict(reportId=report_id, row=512, revision=1, note="", disposition="auto"))
+        self.assertEqual(first["cases"], report_page(self.review, **args)["cases"])
+
     def test_report_pages_keep_global_scores_and_refetch_after_review(self):
         rows = [case(0)] * 12 + [case(1), case(2, calls=3, hit=2, extra=1)]
         report_id = digest(self.write_report(rows))
