@@ -8,6 +8,16 @@ from test_eval_engine import plan, response, native, call, tool
 
 
 class PythonJudgeTest(unittest.TestCase):
+    def test_large_comparisons_validate_each_entry_and_unique_target(self):
+        count = 10001
+        reference = {"expectedValues": ["value"] * count}
+        self.assertEqual(reference, python_judge.check_reference(reference))
+        items = [dict(outcome="hit", error=None, value="value", targetIndex=i) for i in range(count)]
+        python_judge.validate_items(items, count)
+        items[-1]["targetIndex"] = 0
+        with self.assertRaises(python_judge.JudgeError):
+            python_judge.validate_items(items, count)
+
     def run_text(self, source, text="green"):
         config = plan("python", judge={"source": source})
         return eval_engine.evaluate(config, {"instruction": "Pick", "output": "green"},

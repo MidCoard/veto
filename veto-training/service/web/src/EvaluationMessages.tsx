@@ -1,4 +1,5 @@
-import { FButton, FDisclosure } from '@focess/ui';
+import { FButton } from '@focess/ui';
+import TrainerDisclosure from './TrainerDisclosure';
 import { defineComponent, ref, type PropType } from 'vue';
 import { evaluationCode } from './EvaluationCode';
 import type { NativeMessage, ReferenceOutput } from './evaluationApi';
@@ -41,7 +42,8 @@ const CallBatch = defineComponent({
       const action = raw.value ? '查看调用' : message ? '消息原文' : '调用原文';
       return <div class="evaluation-message">
         <div class="section-head">
-          <span class="muted" translate="no">{speaker && `${speaker} · `}{calls.length} 次调用</span>
+          <span class="muted inline-facts">{speaker && <span translate="no">{speaker}</span>}
+            <span class="fact-count">{calls.length.toLocaleString('zh-CN')} 次调用</span></span>
           <FButton variant="secondary" size="sm" aria-label={label + ' ' + action}
             onClick={() => { raw.value = !raw.value; }}>{action}</FButton>
         </div>
@@ -49,7 +51,7 @@ const CallBatch = defineComponent({
           {typeof message?.content === 'string' && message.content && evaluationCode(message.content, label)}
           {functions.map((call, index) => call && <div class="evaluation-function" key={index}>
             <strong translate="no">{call.name}</strong>
-            {evaluationCode(argumentText(call.arguments), `${label} · 调用 ${index + 1} 的参数`)}
+            {evaluationCode(argumentText(call.arguments), `${label} 调用 ${index + 1} 的参数`)}
           </div>)}
         </>}
       </div>;
@@ -75,7 +77,7 @@ function datasetMessages(messages: NativeMessage[] | null, prefix: string) {
   if (!messages?.length) return <p class="muted">没有可核验的参考消息。</p>;
   return messages.map((message, index) => {
     const body = messageBody(message, `${prefix} ${index + 1}`);
-    return message.role === 'tool' ? <FDisclosure key={index} summary="参考对话中的工具回执">{body}</FDisclosure> : body;
+    return message.role === 'tool' ? <TrainerDisclosure key={index} summary="参考对话中的工具回执">{body}</TrainerDisclosure> : body;
   });
 }
 
@@ -101,8 +103,8 @@ export function originalTargets(output: ReferenceOutput) {
   const note = output.targetMessages && output.targetsReconstructed &&
     <small class="muted">按报告中的数据集版本和摘要还原</small>;
   if (!output.referenceCalls && !output.referenceError) return note;
-  return <FDisclosure summary="数据集原始标注">
+  return <TrainerDisclosure summary="数据集原始标注">
     {note}
     {datasetMessages(output.targetMessages, '标注消息')}
-  </FDisclosure>;
+  </TrainerDisclosure>;
 }

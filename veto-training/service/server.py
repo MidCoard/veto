@@ -26,7 +26,7 @@ from evaluation_plans import EvaluationPlans, catalog as evaluation_catalog
 from datasets import Datasets
 from downloads import Downloads
 from profiles import DEFAULTS, InvalidProfile, validate
-from assets import describe, entry, identity, include_references, local_path, model_available, register, record_count
+from assets import describe_assets, entry, identity, include_references, local_path, model_available, register, record_count
 from atomic import replace_with_retry
 from readiness import architecture_issue, check
 from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES, report_list
@@ -47,7 +47,9 @@ def structured_records(line):
     """Decode current worker records even when concurrent stdout writes share a line."""
     decoder = json.JSONDecoder()
     offset = 0
-    for _ in range(64):
+    # Bound attempts to recover from malformed JSON, without truncating valid records.
+    failures = 0
+    while failures < 64:
         start = line.find("{", offset)
         if start < 0:
             return
@@ -55,6 +57,7 @@ def structured_records(line):
             value, offset = decoder.raw_decode(line, start)
         except (ValueError, RecursionError):
             offset = start + 1
+            failures += 1
             continue
         if isinstance(value, dict) and isinstance(value.get("type"), str):
             yield value
@@ -69,11 +72,11 @@ def read_json(path, default=None):
 
 
 def atomic_json(path, value):
-    data = json.dumps(value, ensure_ascii=False, indent=2)
-    if len(data.encode("utf-8")) > 2_000_000:
-        raise ValueError("State exceeds its size limit")
+    data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(data) > 2_000_000:
+        raise ValueError("服务状态文件超过 2 MB，未保存更改。")
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    temporary.write_text(data, encoding="utf-8")
+    temporary.write_bytes(data)
     replace_with_retry(temporary, path)
 
 
@@ -115,7 +118,7 @@ def checkpoints(output):
                 result.append(path.name)
         except (OSError, ValueError, RecursionError):
             continue
-    return sorted(result, key=lambda name: int(name.split("-")[1]), reverse=True)[:4]
+    return sorted(result, key=lambda name: int(name.split("-")[1]), reverse=True)
 
 
 def export_ready(output):
@@ -172,7 +175,7 @@ def training_report(output, step):
         if state["global_step"] != step:
             return None
         rows = [{"step": row["step"], "epoch": row["epoch"], "loss": row["eval_loss"]}
-                for row in state["log_history"] if "eval_loss" in row][-100:]
+                for row in state["log_history"] if "eval_loss" in row]
         best = Path(state["best_model_checkpoint"] or "").name
         callback = state.get("stateful_callbacks", {}).get("EarlyStoppingCallback", {})
         patience = callback.get("args", {}).get("early_stopping_patience", 0)
@@ -210,7 +213,7 @@ def quality_report(output, artifacts):
             if not isinstance(values, dict) or type(values["samples"]) is not int or values["samples"] != total // 2:
                 return invalid
             metrics = values["metrics"]
-            if not isinstance(metrics, list) or not 1 <= len(metrics) <= 64:
+            if not isinstance(metrics, list) or not metrics:
                 return invalid
             items = {}
             for metric in metrics:
@@ -345,7 +348,7 @@ class Manager:
                 "backend": self.backend_status, "frontend": self.frontend_status, "stopping": self.stopping,
                 "busy": self.busy(), "runs": runs,
                 "downloads": self.downloads.snapshot(),
-                "assets": [describe(asset, references) for asset in self.state["assets"]],
+                "assets": describe_assets(self.state["assets"], references),
                 "templates": self.templates(),
                 "datasets": self.datasets.catalog(),
                 "profiles": [self.describe_profile(profile) for profile in self.profiles.values()],
@@ -407,12 +410,12 @@ class Manager:
 
     def register_outputs(self, run):
         output = Path(run["output"])
-        paths = [(p, "gguf") for p in sorted((output / "gguf").glob("*.gguf"))[:10]]
+        paths = [(p, "gguf") for p in sorted((output / "gguf").glob("*.gguf"))]
         if (output / "merged/config.json").is_file():
             paths.append((output / "merged", "huggingface"))
         known = {identity(Path(a["path"])) for a in self.state["assets"] if a["kind"] == "model"}
         for path, format in paths:
-            if identity(path) not in known and len(self.state["assets"]) < 200:
+            if identity(path) not in known:
                 self.state["assets"].append(entry(path, "model", run.get("name", run["id"]) + " / " + path.name, format))
         run["artifacts"] = [p.as_posix() for p, _ in paths]
 
@@ -1233,7 +1236,7 @@ def handler(manager):
                                 raise ValueError("需要评测报告和行号。")
                             report_id, = query["report"]
                             row, = query["row"]
-                            if not re.fullmatch(r"[1-9][0-9]{0,4}", row):
+                            if not re.fullmatch(r"[1-9][0-9]*", row):
                                 raise ValueError("评测行号无效。")
                             result = manager.selection_review.case(report_id, int(row))
                     self.reply(200, result)

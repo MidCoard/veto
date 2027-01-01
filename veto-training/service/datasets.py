@@ -62,6 +62,8 @@ def purge_identity(path):
 def write(path, value):
     data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(data) > (32_000_000 if path.name == "dataset.json" else MAX_RECORD):
+        if path.name == "dataset.json":
+            raise ValueError("数据集目录信息超过 32 MB，未保存更改。")
         raise ValueError("单条样本不能超过 1 MB。")
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as stream:
@@ -366,13 +368,11 @@ class Datasets:
         return (path for path in sorted(self.root.glob("*/dataset.json")) if DATASET_ID.fullmatch(path.parent.name))
 
     def catalog(self):
-        return [dict(id=p.parent.name, name=(meta := read(p))["name"], format=meta["format"], revision=meta["revision"], archived=meta.get("archived", False)) for p in self.metadata_files()][:50]
+        return [dict(id=p.parent.name, name=(meta := read(p))["name"], format=meta["format"], revision=meta["revision"], archived=meta.get("archived", False)) for p in self.metadata_files()]
 
     def create(self, name, format):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or format not in ("instruction", "native_tools"):
             raise ValueError("请填写名称并选择样本结构。")
-        if len(self.catalog()) >= 50:
-            raise ValueError("最多 50 个数据集。")
         identifier = secrets.token_hex(8)
         path = self.root / identifier
         (path / "files").mkdir(parents=True)
@@ -526,10 +526,11 @@ class Datasets:
 
     def browse(self, identifier, payload):
         _, meta = self.metadata(identifier)
-        query = str(payload.get("query", "")).casefold()[:200]
+        query = str(payload.get("query", "")).casefold()
         split = payload.get("split", "")
-        page = max(0, min(int(payload.get("page", 0)), 1000))
+        page = max(0, int(payload.get("page", 0)))
         rows, counts, disabled = [], dict.fromkeys(SPLITS, 0), 0
+        start, total = page * 20, 0
         for key, item in meta["files"].items():
             if item["enabled"]:
                 counts[item["split"]] += item["records"]
@@ -539,9 +540,11 @@ class Datasets:
                 continue
             if query and query not in item["name"].casefold() and query not in key:
                 continue
-            rows.append(dict(id=key, name=item["name"], split=item["split"], enabled=item["enabled"],
-                             records=item["records"], bytes=item["bytes"]))
-        return dict(rows=rows[page*20:(page+1)*20], total=len(rows), counts=counts, disabled=disabled,
+            if start <= total < start + 20:
+                rows.append(dict(id=key, name=item["name"], split=item["split"], enabled=item["enabled"],
+                                 records=item["records"], bytes=item["bytes"]))
+            total += 1
+        return dict(rows=rows, total=total, counts=counts, disabled=disabled,
                     revision=meta["revision"])
 
     def record(self, identifier, sample, index):
@@ -697,8 +700,6 @@ class Datasets:
         if not preview:
             if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
                 raise ValueError("请输入 1–80 个字符的副本名称。")
-            if len(self.catalog()) >= 50:
-                raise ValueError("最多 50 个数据集。")
         tools = {tool["function"]["name"] for tool in meta["tools"]}
         first, total = None, 0
         result = {}
@@ -827,8 +828,6 @@ class Datasets:
                 if not isinstance(name, str) or not 1 <= len(name.strip()) <= 160 or any(ord(c) < 32 for c in name):
                     raise ValueError("文件名无效。")
                 shards = self.shard(records, name.strip(), split, True)
-                if len(meta["files"]) + len(shards) > 20000:
-                    raise ValueError("数据集达到 20,000 个文件上限。")
                 if sum(item["bytes"] for item in meta["files"].values()) + sum(item["bytes"] for item in shards.values()) > MAX_BYTES:
                     raise ValueError("数据集达到 300 MB 上限。")
                 for key, item in shards.items():

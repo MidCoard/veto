@@ -13,7 +13,6 @@ import eval_engine
 MAX_DATA_BYTES = 64_000_000
 MAX_PLANS_BYTES = 1_500_000
 MAX_PLAN_BYTES = 128_000
-MAX_ROWS = 10_000
 
 
 def encode(value):
@@ -123,8 +122,8 @@ class EvaluationPlans:
                     raise ValueError("数据文件路径无效。")
                 paths.append(path / "files" / item["file"])
                 count += item["records"]
-        if not 0 < count <= MAX_ROWS:
-            raise ValueError("所选划分需包含 1 至 10,000 条启用的样本。")
+        if count <= 0:
+            raise ValueError("所选划分没有已启用的样本。")
         return paths, tools, count, None
 
     def read(self, plan, row=None, *, trial=None):

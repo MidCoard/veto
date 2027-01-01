@@ -1,5 +1,5 @@
 import { computed, defineComponent, ref, useId, type PropType, type VNodeChild } from 'vue';
-import { FButton, FDropdown, FInput, FSegmented, FSelect, FTag } from '@focess/ui';
+import { FButton, FDropdown, FIcon, FInput, FSegmented, FSelect, FTag } from '@focess/ui';
 import { refractor } from 'refractor';
 import json from 'refractor/json';
 import type { RootContent } from 'hast';
@@ -87,7 +87,7 @@ function emptyAssistant(message: Sample) {
 function messagePreview(message: Sample) {
   if (emptyAssistant(message)) return '无需调用工具';
   const calls = entries(message.tool_calls);
-  if (calls.length) return calls.map(call => String(asSample(asSample(call).function).name || '未知工具')).join(' · ');
+  if (calls.length) return calls.map(call => String(asSample(asSample(call).function).name || '未知工具')).join('、');
   return typeof message.content === 'string' ? message.content.replace(/\s+/g, ' ').trim() || '无正文' : '无正文';
 }
 
@@ -150,6 +150,7 @@ const MessageView = defineComponent({
             <FButton variant="ghost" size="sm" onClick={() => expanded.value = !expanded.value}
               aria-label={`展开或收起消息 ${props.index + 1}`} aria-expanded={expanded.value} aria-controls={bodyId}>
               {expanded.value ? '收起' : '展开'}
+              <FIcon name="down" class="disclosure-chevron" aria-hidden="true"/>
             </FButton>
           </div>
         </div>

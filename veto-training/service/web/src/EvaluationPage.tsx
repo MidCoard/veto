@@ -1,8 +1,10 @@
 import { effectiveJudge, replayEnabled, rules, type ArchiveRules, type Comparison, type Unmet } from './evaluationRules';
+import TrainerDisclosure from './TrainerDisclosure';
 import { evaluationCode } from './EvaluationCode';
 import { computed, defineComponent, ref, shallowRef, onMounted, onBeforeUnmount, watch, type PropType } from 'vue';
-import { FAlert, FButton, FDialog, FDisclosure, FInput, FPagination, FProgress, FSelect, FSpinner, FTag } from '@focess/ui';
+import { FAlert, FButton, FDialog, FInput, FPagination, FProgress, FSelect, FSpinner, FTag } from '@focess/ui';
 import { action, ApiError, type Asset, type Snapshot } from './api';
+import { optionFacts } from './optionFacts';
 import EvaluationReview, { type Review, type Editor } from './EvaluationReview';
 import EvaluationPlanEditor from './EvaluationPlanEditor';
 import { defaultPlan, evaluationGet, judgeNames, savedDetailsNote, splitNames, temporaryDetailsNote, toolNames, type EvaluationCatalog,
@@ -27,6 +29,15 @@ type Report = {
 type Result = Report | {status: 'missing' | 'invalid' | 'offline'};
 type Confirmation = {revision: number} & ({kind: 'start'; asset: Asset; plan: EvaluationPlan; datasetName: string} | {kind: 'cancel'; model?: string});
 type ModelOption = {value: string; label: string; path: string};
+type ReportOption = {name: string; latest: boolean; model: string; rows: string; shortId: string};
+
+function reportLabel(option: ReportOption, compact: boolean) {
+  return <span class="option-facts">
+    <span>{option.name}</span>{' '}{option.latest && <span class="muted">最新</span>}{' '}
+    {!compact && <><span translate="no">{option.model}</span>{' '}<span class="muted fact-count">{option.rows}</span>{' '}</>}
+    <span class="muted" translate="no">{option.shortId}</span>
+  </span>;
+}
 
 type RowFilter = {name: string; alwaysVisible?: boolean; match: (row: Case, index: number) => boolean};
 const filters: RowFilter[] = [
@@ -95,7 +106,7 @@ function selectionNotes(row: Case) {
     schemaErrors > 0 && '格式错误 ' + schemaErrors,
     row.duplicate > 0 && '重复结果 ' + row.duplicate,
     !row.completed && '未正常结束',
-  ].filter(Boolean).join(' · ');
+  ].filter(note => typeof note === 'string');
 }
 
 export default defineComponent({
@@ -121,11 +132,13 @@ export default defineComponent({
         reports.set(active.reportId, {reportId: active.reportId, name: active.plan?.name ?? '历史评测',
           model: active.model, rows: active.cases.length});
       }
-      return Array.from(reports.values(), item => ({
-        value: item.reportId,
-        label: `${item.reportId === latestReportId.value ? '最新 · ' : ''}${item.name} · ${item.model} · ${count.format(item.rows)} 条 · ${item.reportId.slice(0,8)}`,
-        compact: `${item.reportId === latestReportId.value ? '最新 · ' : ''}${item.name} · ${item.reportId.slice(0,8)}`,
-      }));
+      return Array.from(reports.values(), item => {
+        const latest = item.reportId === latestReportId.value;
+        const rows = `${count.format(item.rows)} 条`;
+        const shortId = item.reportId.slice(0, 8);
+        const label = [item.name, latest ? '最新' : '', item.model, rows, shortId].filter(Boolean).join(' ');
+        return {value: item.reportId, label, name: item.name, latest, model: item.model, rows, shortId};
+      });
     });
     const showReportPicker = computed(() => reportOptions.value.length > 1 ||
       (reportOptions.value.length > 0 && !displayedReportId.value));
@@ -310,11 +323,15 @@ export default defineComponent({
         {catalogError.value && <FAlert tone="danger" v-slots={{actions: () =>
           <FButton variant="secondary" onClick={loadCatalog}>重试</FButton>}}>{catalogError.value}</FAlert>}
         {data?.plans.length ? <FSelect label="已保存的方案" srOnlyLabel name="evaluationPlan" modelValue={chosenPlan.value}
-          options={data.plans.map(item => ({value: item.id, label: `${item.name} · 第 ${item.revision} 版`}))}
+          options={data.plans.map(item => {
+            const detail = `第 ${item.revision} 版`;
+            return {value: item.id, label: `${item.name} ${detail}`, title: item.name, detail};
+          })} v-slots={{option: optionFacts, value: optionFacts}}
           onUpdate:modelValue={value => { chosenPlan.value = value; }}/> : data && <p>还没有保存的方案。</p>}
-        {plan && <p class="muted">{dataset?.name ?? '数据集不可用'} · {dataset && !stalePlan.value &&
+        {plan && <p class="muted inline-facts"><span>{dataset?.name ?? '数据集不可用'}</span>
+          <span>{dataset && !stalePlan.value &&
           Object.values(dataset.counts).filter(total => total > 0).length === 1 && dataset.counts[plan.split] > 0
-          ? `${count.format(dataset.counts[plan.split])} 条` : splitNames[plan.split]} · {judgeNames[plan.judge.kind]}</p>}
+          ? `${count.format(dataset.counts[plan.split])} 条` : splitNames[plan.split]}</span><span>{judgeNames[plan.judge.kind]}</span></p>}
         {stalePlan.value && <FAlert tone="warning">请编辑方案，检查数据集版本和划分，再开始评测。</FAlert>}
       </section>;
     }
@@ -328,7 +345,8 @@ export default defineComponent({
       return <section class="panel stack">
         {current?.status === 'running' ?
           <div class="stack">
-            <div class="section-head"><strong role="status">{label}{current.model && <> · <span translate="no">{current.model}</span></>}</strong>
+            <div class="section-head"><div role="status" class="inline-facts"><strong>{label}</strong>
+              {current.model && <span translate="no">{current.model}</span>}</div>
               <FButton variant="ghost" class="danger-text" disabled={cancelBlocked.value} onClick={confirmCancel}>取消评测</FButton></div>
             <FProgress aria-label="评测进度" value={current.total && current.total > 0 ? current.processed : undefined} max={current.total || undefined}/>
             <p class="muted">{current.processed === undefined ? '等待评测进度…' :
@@ -347,7 +365,7 @@ export default defineComponent({
             <p>请先前往<a href="/?page=models">模型</a>，登记可用的 GGUF 文件。</p>}
         {!running.value && props.snapshot.busy && <p class="muted" role="status">等待当前任务结束后再开始评测。</p>}
         {label && current?.status !== 'running' && <FAlert aria-live="polite" tone={current?.status === 'failed' ? 'danger' : current?.status === 'completed' ? 'success' : 'warning'}>
-          <div><strong>{label}</strong>{current?.model && <> · <span translate="no">{current.model}</span></>}</div>
+          <div class="inline-facts"><strong>{label}</strong>{current?.model && <span translate="no">{current.model}</span>}</div>
           {current?.message && current.status !== 'cancelled' && <p>{current.message}</p>}
         </FAlert>}
         {previousReport && label && <p class="muted">下方是上次完成的评测报告。</p>}
@@ -371,8 +389,9 @@ export default defineComponent({
           {start ? <>
             <small class="resource-path" translate="no">{operation.asset.path}</small>
             <dl class="grid-2">
-              <div><dt>评测方案</dt><dd>{operation.plan.name} · 第 {operation.plan.revision} 版</dd></div>
-              <div><dt>数据范围</dt><dd>{operation.datasetName} · 第 {operation.plan.datasetRevision} 版 · {splitNames[operation.plan.split]}</dd></div>
+              <div><dt>评测方案</dt><dd class="inline-facts"><span>{operation.plan.name}</span>{' '}<span>第 {operation.plan.revision} 版</span></dd></div>
+              <div><dt>数据范围</dt><dd class="inline-facts"><span>{operation.datasetName}</span>{' '}
+                <span>第 {operation.plan.datasetRevision} 版</span>{' '}<span>{splitNames[operation.plan.split]}</span></dd></div>
             </dl>
             {operation.plan.saveDetails ? <FAlert tone="warning">{savedDetailsNote}</FAlert> : <p>{temporaryDetailsNote}</p>}
           </> :
@@ -417,8 +436,8 @@ export default defineComponent({
         <section class="panel stack">
           <div class="section-head">
             <div><h3 translate="no">{report.model}</h3>
-              {canCompare && <span class="muted" translate="no">模型 {report.modelSha256.slice(0,12)}{base && !pinned &&
-                <> · 基准 {base.modelSha256.slice(0,12)}（报告 {base.reportId.slice(0,8)}）</>}</span>}
+              {canCompare && <span class="muted inline-facts" translate="no"><span>模型 {report.modelSha256.slice(0,12)}</span>
+                {base && !pinned && <span>基准 {base.modelSha256.slice(0,12)}（报告 {base.reportId.slice(0,8)}）</span>}</span>}
             </div>
             {canCompare && <FButton size="sm" variant="secondary" disabled={loading.value} onClick={() => {
               baseline.value = base ? undefined : report;
@@ -427,8 +446,8 @@ export default defineComponent({
               page.value = 1;
             }}>{base ? '取消对比' : '设为基准'}</FButton>}
           </div>
-          {differentVerdict && <p role="status">按规则通过 {automatic} / {rows.length}
-            {overridden > 0 && ` · 人工改判 ${overridden} 条，最终通过 ${passed} / ${rows.length}`}</p>}
+          {differentVerdict && <p role="status" class="inline-facts"><span>按规则通过 {automatic} / {rows.length}</span>
+            {overridden > 0 && <span>人工改判 {overridden} 条，最终通过 {passed} / {rows.length}</span>}</p>}
           {pinned && <p role="status">已设为基准。请在上方切换到另一份报告。</p>}
           {issue && <FAlert tone="warning">{issue}</FAlert>}
           <div class="score-row">{metrics.map(({title,note,value,total}) => {
@@ -439,35 +458,39 @@ export default defineComponent({
               <span class="muted">{note}</span></div>;
           })}</div>
           {typeof plan?.saveDetails === 'boolean' && <p class="muted">逐条详情{plan.saveDetails ? '以明文保存在本机。' : '仅在内存中暂存。'}</p>}
-          <FDisclosure summary={plan ? `${showReportPicker.value ? '本次评测设置' : plan.name} · 第 ${plan.revision} 版` : '本次评测设置'}>
+          <TrainerDisclosure v-slots={{summary: () => <span class="inline-facts">
+            <span>{plan && !showReportPicker.value ? plan.name : '本次评测设置'}</span>{' '}
+            {plan && <span class="muted fact-count">第 {plan.revision} 版</span>}
+          </span>}}>
             <dl class="grid-2">
               {!canCompare && <div><dt>模型摘要</dt><dd><code translate="no">{report.modelSha256.slice(0,12)}</code></dd></div>}
               <div><dt>数据集</dt><dd>{datasetName ?? plan?.dataset} <code translate="no">{report.datasetSha256.slice(0,12)}</code></dd></div>
               {plan && <>
-                <div><dt>数据划分</dt><dd>{splitNames[plan.split]} · 数据集第 {plan.datasetRevision} 版</dd></div>
+                <div><dt>数据划分</dt><dd class="inline-facts"><span>{splitNames[plan.split]}</span>
+                  <span>数据集第 {plan.datasetRevision} 版</span></dd></div>
                 <div><dt>输入格式</dt><dd>{plan.renderer.numberLines ? '添加行号' : '原文'}</dd></div>
                 <div><dt>工具来源</dt><dd>{toolNames[plan.tools.mode]}</dd></div>
                 {replayEnabled(plan) && <div><dt>模拟回执前缀</dt><dd><code translate="no">{plan.judge.receiptPrefix || '无前缀'}</code></dd></div>}
               </>}
               <div><dt>判题方式</dt><dd>{plan && !report.historicalJudge ? judgeNames[plan.judge.kind] : '历史记录'}</dd></div>
-              {python && <div><dt>执行环境</dt><dd><code translate="no">API v{python.apiVersion} · {python.runtime}</code></dd></div>}
+              {python && <div><dt>执行环境</dt><dd><code class="inline-facts" translate="no"><span>API v{python.apiVersion}</span><span>{python.runtime}</span></code></dd></div>}
             </dl>
             <div class="stack evaluation-plan-details">
-              {python ? <FDisclosure summary="Python 判题脚本">{evaluationCode(python.source, 'Python 判题脚本')}</FDisclosure>
-                : parameters && <FDisclosure summary="判题参数">{evaluationCode(JSON.stringify(parameters, null, 2), '判题参数')}</FDisclosure>}
+              {python ? <TrainerDisclosure summary="Python 判题脚本">{evaluationCode(python.source, 'Python 判题脚本')}</TrainerDisclosure>
+                : parameters && <TrainerDisclosure summary="判题参数">{evaluationCode(JSON.stringify(parameters, null, 2), '判题参数')}</TrainerDisclosure>}
               {!plan && <p class="muted">归档报告缺少原始评测方案，可查看已保存的结果。</p>}
               {plan && <>
-                <FDisclosure summary="用户消息模板">{evaluationCode(plan.renderer.template, '用户消息模板')}</FDisclosure>
-                {plan.renderer.system && <FDisclosure summary="系统消息">{evaluationCode(plan.renderer.system, '系统消息')}</FDisclosure>}
-                {Object.keys(plan.renderer.rules).length > 0 && <FDisclosure summary="渲染规则">{evaluationCode(JSON.stringify(plan.renderer.rules, null, 2), '渲染规则')}</FDisclosure>}
-                {plan.tools.mode === 'custom' && <FDisclosure summary="自定义工具">{evaluationCode(JSON.stringify(plan.tools.definitions, null, 2), '自定义工具')}</FDisclosure>}
+                <TrainerDisclosure summary="用户消息模板">{evaluationCode(plan.renderer.template, '用户消息模板')}</TrainerDisclosure>
+                {plan.renderer.system && <TrainerDisclosure summary="系统消息">{evaluationCode(plan.renderer.system, '系统消息')}</TrainerDisclosure>}
+                {Object.keys(plan.renderer.rules).length > 0 && <TrainerDisclosure summary="渲染规则">{evaluationCode(JSON.stringify(plan.renderer.rules, null, 2), '渲染规则')}</TrainerDisclosure>}
+                {plan.tools.mode === 'custom' && <TrainerDisclosure summary="自定义工具">{evaluationCode(JSON.stringify(plan.tools.definitions, null, 2), '自定义工具')}</TrainerDisclosure>}
               </>}
             </div>
-          </FDisclosure>
+          </TrainerDisclosure>
         </section>
         <section class="panel stack">
           <div class="section-head"><h3 id="evaluation-rows" tabindex={-1}>逐行复核</h3>
-            <FInput aria-label="按行号查找" name="evaluationRow" type="search" inputmode="numeric" maxlength="8" placeholder="按行号查找…" modelValue={line.value} onUpdate:modelValue={v=>{line.value=v;page.value=1;}}/>
+            <FInput aria-label="按行号查找" name="evaluationRow" type="search" inputmode="numeric" placeholder="按行号查找…" modelValue={line.value} onUpdate:modelValue={v=>{line.value=v;page.value=1;}}/>
           </div>
           <div class="row">{rowFilters.map(({name, match, alwaysVisible}, index) => {
             const matches = rows.filter(match).length;
@@ -481,7 +504,7 @@ export default defineComponent({
               <thead><tr><th scope="col">行号</th><th scope="col">{comparison === 'text' ? '匹配 / 标注' : '命中 / 标注'}</th><th scope="col">判定</th><th scope="col">操作</th></tr></thead>
               <tbody>{entries.slice((currentPage-1)*pageSize,currentPage*pageSize).map(row=>{
                 const notes = comparison === 'text'
-                  ? [row.invalid && '输出格式无效', !row.completed && '未正常结束'].filter(Boolean).join(' · ')
+                  ? [row.invalid && '输出格式无效', !row.completed && '未正常结束'].filter(note => typeof note === 'string')
                   : selectionNotes(row);
                 return <tr key={row.number}>
                   <th scope="row">#{row.number}</th>
@@ -489,13 +512,13 @@ export default defineComponent({
                     ? row.compared && <div class="muted">{row.calls} 个比较值</div>
                     : comparison !== 'text' && <div class="muted">{row.calls} 次调用</div>}</td>
                   <td><FTag color={row.passed ? 'success' : 'danger'}>{row.passed ? '通过' : '未通过'}</FTag>
-                    {notes && <div class="muted">{notes}</div>}
+                    {notes.length > 0 && <div class="muted inline-facts">{notes.map(note => <span key={note}>{note}</span>)}</div>}
                     {row.matched && !row.automaticPassed && <div>匹配但未满足通过条件</div>}
                     {row.passed !== row.automaticPassed && <div>人工改判</div>}</td>
                   <td><FButton size="sm" variant="secondary" aria-label={`复核第 ${row.number} 行`}
                     onClick={event => {
                       opener.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-                      editor.value = {kind: 'row', reportId: report.reportId, row: row.number, counts: row, notes, comparison};
+                      editor.value = {kind: 'row', reportId: report.reportId, row: row.number, counts: row, notes: notes.join('，'), comparison};
                     }}>复核</FButton></td>
                 </tr>;
               })}</tbody>
@@ -518,7 +541,8 @@ export default defineComponent({
       {showReportPicker.value &&
         <FSelect label="查看报告" srOnlyLabel name="evaluationReport" modelValue={displayedReportId.value}
           disabled={loading.value} options={reportOptions.value}
-          v-slots={{value: ({option}: {option: {compact: string}}) => option.compact}}
+          v-slots={{value: ({option}: {option: ReportOption}) => reportLabel(option, true),
+            option: ({option}: {option: ReportOption}) => reportLabel(option, false)}}
           onUpdate:modelValue={value => { void load(value === latestReportId.value ? '' : value); }}/>}
       {loading.value && <FSpinner aria-label="加载评测"/>}
       {failed.value && <FAlert tone="danger" aria-live="polite">{result.value?'刷新失败，仍显示上次的报告。':'无法读取评测报告，请重试。'}</FAlert>}

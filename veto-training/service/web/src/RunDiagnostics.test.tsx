@@ -17,7 +17,8 @@ test('exception evidence exposes original message and unknown code', () => {
 });
 test('event 153 preserves correlation caveat', () => {
  render(<RunDiagnostics run={{...run, diagnostic:{kind:'windows_driver_event',provider:'nvlddmkm',event_id:153,message:'injected driver event'}}}/>);
- expect(screen.getByText('nvlddmkm · Event 153')).toBeVisible();
+ expect(screen.getByText('nvlddmkm')).toBeVisible();
+ expect(screen.getByText('Event 153')).toBeVisible();
  expect(screen.getByText('这是同期的驱动事件，训练异常原因仍待确认。')).toBeVisible();
 });
 
@@ -37,13 +38,13 @@ test('resumed progress does not erase the original incident', () => {
 
 test('startup monitoring cannot hide a newer stalled step', () => {
  render(<RunDiagnostics run={{...run,status:'running',diagnostic:{kind:'no_progress',message:'Stalled now',progress_state:'no_progress',timestamp:20},monitorStatus:{kind:'windows_historical_event',progress_state:'recent_progress',timestamp:1}}}/>);
- expect(screen.getByText('未观察到进度', {selector:'p'})).toBeVisible();
+ expect(screen.getByText('未观察到进度')).toBeVisible();
  expect(screen.queryByText('最近仍有进度')).not.toBeInTheDocument();
 });
 
 test('an old resume observation cannot hide a subsequent stalled step', () => {
  render(<RunDiagnostics run={{...run,status:'running',diagnostic:{kind:'no_progress',message:'Stalled again',progress_state:'no_progress',timestamp:30},monitorStatus:{kind:'progress_resumed',progress_state:'recent_progress',timestamp:20}}}/>);
- expect(screen.getByText('未观察到进度', {selector:'p'})).toBeVisible();
+ expect(screen.getByText('未观察到进度')).toBeVisible();
  expect(screen.queryByText('最近仍有进度')).not.toBeInTheDocument();
 });
 

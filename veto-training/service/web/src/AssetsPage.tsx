@@ -1,4 +1,4 @@
-import { FAlert, FButton, FDialog } from '@focess/ui';
+import { FAlert, FButton, FDialog, FIcon } from '@focess/ui';
 import { defineComponent, shallowRef, ref, type PropType, type VNode } from 'vue';
 import { useRecordList } from './recordList';
 import RunHistory from './RunHistory';
@@ -49,10 +49,13 @@ export default defineComponent({
       const associated = new Set(asset.runs);
       const runs = props.snapshot.runs.filter(run => associated.has(run.id));
       const current = expanded.value?.id === asset.id ? expanded.value.section : undefined;
-      const toggle = (section: 'path'|'tasks'|'runs', label: string) =>
+      const toggle = (section: 'path'|'tasks'|'runs', label: string, count?: number) =>
         <FButton size="sm" variant={current === section ? 'secondary' : 'ghost'}
           aria-expanded={current === section}
-          onClick={() => { expanded.value = current === section ? undefined : {id:asset.id, section}; }}>{label}</FButton>;
+          onClick={() => { expanded.value = current === section ? undefined : {id:asset.id, section}; }}>
+          <span>{label}</span>{count !== undefined && <>{' '}<span class="fact-count">{count.toLocaleString('zh-CN')}</span></>}
+          <FIcon name="down" class="disclosure-chevron" aria-hidden="true"/>
+        </FButton>;
       return (
         <section key={asset.id} class="record model-record">
           <div class="section-head item-head">
@@ -73,8 +76,8 @@ export default defineComponent({
           </div>
           <div class="row model-actions">
             {toggle('path','模型路径')}
-            {!!asset.tasks.length && toggle('tasks','关联任务 · ' + asset.tasks.length)}
-            {!!runs.length && toggle('runs','运行记录 · ' + runs.length)}
+            {!!asset.tasks.length && toggle('tasks','关联任务',asset.tasks.length)}
+            {!!runs.length && toggle('runs','运行记录',runs.length)}
           </div>
           {current === 'path' && <code class="resource-path" translate="no">{asset.path}</code>}
           {current === 'tasks' && <ul class="task-names">{asset.tasks.map((name, index) =>

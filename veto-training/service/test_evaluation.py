@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from evaluation import Evaluation
+from evaluation import Evaluation, update_progress
 from datasets import Datasets
 from eval_worker import score
 from evaluation_plans import EvaluationPlans
@@ -112,6 +112,31 @@ class EvaluationTest(unittest.TestCase):
         self.assertFalse(self.job.pending.exists())
         self.assertEqual("completed", self.job.snapshot()["status"])
         self.assertEqual(1, selection_report(self.root)["cases"][0]["hit"])
+
+    def test_full_split_past_ten_thousand_reaches_report_and_last_row_review(self):
+        source = self.root / "large.jsonl"
+        source.write_bytes(b'{"instruction":"Classify","input":"Good","output":"positive"}\n' * 10000)
+        dataset = self.plan["dataset"]
+        self.store.datasets.mutate(dataset, "import", dict(datasetRevision=1, split="test"), source)
+        saved = self.store.save(dict(self.plan, datasetRevision=2, saveDetails=True))
+        snapshot = self.store.snapshot(saved["id"], saved["revision"])
+        self.job.start(self.asset, {}, snapshot)
+        self.job.child.options["on_line"]("evaluation-progress 10001/10001")
+        self.assertEqual(10001, self.job.snapshot()["processed"])
+        with patch("eval_worker.print", new=lambda *args, **kwargs: None, create=True):
+            score(snapshot, self.model, self.job.pending, lambda *_: response("positive"), None)
+        self.job.child.code = 0
+        self.job.tick()
+        report, = report_list(self.root)
+        self.assertEqual(10001, report["rows"])
+        review = SelectionReview(self.root, self.root, lambda **kwargs: None)
+        self.assertTrue(review.case(report["reportId"], 10001)["review"]["passed"])
+
+    def test_progress_follows_snapshot_size_and_does_not_move_backwards(self):
+        state = dict(status="running", total=123456, processed=0)
+        for value in ("100000/123456", "123457/123456", "110000/123457", "90000/123456"):
+            update_progress(state, "evaluation-progress " + value)
+        self.assertEqual(100000, state["processed"])
 
     def test_failure_timeout_and_cancel_never_replace_a_completed_report(self):
         for cause, expected in (("process", "failed"), ("invalid", "failed"), ("timeout", "failed"),

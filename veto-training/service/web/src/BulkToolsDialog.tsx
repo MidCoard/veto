@@ -2,6 +2,7 @@ import {FAlert, FButton, FDialog, FInput, FProgress, FSelect} from '@focess/ui';
 import {computed, defineComponent, onUnmounted, ref, watch} from 'vue';
 import {action, type Snapshot} from './api';
 import type {Sample} from './SampleRecord';
+import {optionFacts} from './optionFacts';
 
 type Group = {signature: string; function: Sample; count: number};
 type Job = {id: string; status: string; processed: number; total: number; updated: number; error?: string};
@@ -148,7 +149,12 @@ export default defineComponent((props: Props) => {
         {!props.create && groups.value.length > 1 && <FSelect
           label="相同定义分组"
           modelValue={signature.value}
-          options={groups.value.map(group => ({value: group.signature, label: `${String(group.function.name)} · ${group.count} 个定义`}))}
+          options={groups.value.map(group => {
+            const title = String(group.function.name);
+            const detail = `${group.count.toLocaleString('zh-CN')} 个定义`;
+            return {value: group.signature, label: `${title} ${detail}`, title, detail};
+          })}
+          v-slots={{option: optionFacts, value: optionFacts}}
           disabled={blocked.value}
           onUpdate:modelValue={value => { signature.value = value; }}
         />}
@@ -182,7 +188,8 @@ export default defineComponent((props: Props) => {
         />
         {job.value && <div role="status">
           <FProgress aria-label="工具定义更新进度" value={job.value.processed} max={job.value.total || 1}/>
-          <div class="muted">已处理 {job.value.processed} / {job.value.total} 项 · 已更新 {job.value.updated} 个定义</div>
+          <div class="muted inline-facts"><span>已处理 {job.value.processed} / {job.value.total} 项</span>
+            <span>已更新 {job.value.updated} 个定义</span></div>
         </div>}
       </div>
     </FDialog>

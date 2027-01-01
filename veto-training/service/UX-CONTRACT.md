@@ -118,3 +118,7 @@ manual results separately when they differ from raw match counts. Paired
 comparisons ignore inactive controls and use server-provided match flags.
 
 Display independent run metrics in producer order, showing paired values under the same label even when the baseline order differs. Only an explicit exported warning flag triggers its alert. Archived rows expose the original reference output without deriving comparison items from unknown tool arguments.
+
+## Counts and disclosure
+
+Keep counts adjacent to their labels. Use layout spacing for related facts and preserve punctuation inside user data. Expandable sections use Focess icons, one per control. Verify Enter and Space, open state, focus after refresh and narrow layouts. Catalog search covers all entries before pagination.

@@ -1,4 +1,5 @@
-import { FAlert, FButton, FDialog, FDisclosure, FInput, FSelect } from '@focess/ui';
+import { FAlert, FButton, FDialog, FInput, FSelect } from '@focess/ui';
+import TrainerDisclosure from './TrainerDisclosure';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, type PropType } from 'vue';
 import { action, ApiError, fields, formats, type Profile, type Settings, type Snapshot } from './api';
 
@@ -231,11 +232,12 @@ export default defineComponent({
                 disabled={pending.value} error={errors.value['output.directory']}
                 onUpdate:modelValue={value => update('output.directory', value)} />
             </section>
-            <FDisclosure open={advanced.value} onToggle={(event: Event) => {
+            <TrainerDisclosure open={advanced.value} onToggle={(event: Event) => {
               advanced.value = (event.currentTarget as HTMLDetailsElement).open;
             }} v-slots={{ summary: () => <>
-              <span class="task-parameter-summary"><strong>训练参数</strong>
-                <span class="muted">{values.value.epochs || '—'} 轮 · 有效批大小 {effectiveBatch.value || '—'} · {dynamic.value ? '提前停止' : '固定轮数'}</span></span>
+              <span class="inline-facts"><strong>训练参数</strong>
+                <span class="muted">{values.value.epochs || '—'} 轮</span><span class="muted">有效批大小 {effectiveBatch.value || '—'}</span>
+                <span class="muted">{dynamic.value ? '提前停止' : '固定轮数'}</span></span>
             </> }}>
               <div class="stack">
                 <FSelect label="训练策略" modelValue={dynamic.value ? 'dynamic' : 'fixed'} disabled={pending.value}
@@ -249,7 +251,7 @@ export default defineComponent({
                   {fields.filter(field => field.min !== undefined && (dynamic.value || field.key !== 'early.stopping.patience')).map(numericInput)}
                 </div>
               </div>
-            </FDisclosure>
+            </TrainerDisclosure>
           </form>
         </FDialog>
         <FDialog title="放弃未保存的修改？" closeLabel="关闭确认" modelValue={discard.value}

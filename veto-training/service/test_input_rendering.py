@@ -39,6 +39,15 @@ class InputRenderingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             render("Site A", "Site A\nSite B", renderer)
 
+    def test_mapping_and_marker_lists_follow_the_supplied_rules(self):
+        variables = {f"v{i}": {"default": "-", "lines": {str(j): str(j) for j in range(33)}}
+                     for i in range(9)}
+        rules = dict(systemVariables=variables,
+                     fieldMarkers=[dict(INVENTORY_MARKER, minFields=65)] * 4 + [INVENTORY_MARKER])
+        renderer = dict(DEFAULT, system=" ".join("{{" + k + "}}" for k in variables), rules=rules)
+        self.assertEqual((" ".join(["32"] * 9), "Stock: a=31,Stock: b=13"),
+                         render("a=31,b=13", "32", renderer))
+
     def test_templates_and_rules_reject_unsupported_or_unbounded_configuration(self):
         for renderer in (
                 dict(DEFAULT, template="{{input}} {{another}}"),

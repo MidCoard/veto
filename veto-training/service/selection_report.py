@@ -226,7 +226,7 @@ def load_report(root, *, path=None, row_number=None, validate_observations=False
         if (not isinstance(report, dict)
                 or any(not re.fullmatch("[0-9a-f]{64}", report[key]) for key in ("modelSha256", "datasetSha256"))
                 or not isinstance(report["cases"], list) or type(report["rows"]) is not int
-                or not 0 < report["rows"] == len(report["cases"]) <= 10_000):
+                or not 0 < report["rows"] == len(report["cases"])):
             return {"status": "invalid"}, None
         kind = "archive"
         metadata = {}

@@ -76,7 +76,8 @@ it('previews exact template whitespace, invalidates edited settings, and selects
   await fireEvent.input(template, {target: {value: exactTemplate}});
   await fireEvent.click(preview);
   expect(await dialog.findByRole('heading', {name: '首条派生样本'})).toBeVisible();
-  expect(dialog.getByText('训练集 12 条 · 验证集 3 条')).toBeVisible();
+  expect(dialog.getByText('12 条').previousElementSibling).toHaveTextContent('训练集');
+  expect(dialog.getByText('3 条').previousElementSibling).toHaveTextContent('验证集');
   expect(dialog.getByRole('region', {name: '系统消息'}).textContent).toBe(sample.system);
   expect(dialog.getByRole('region', {name: '用户消息'}).textContent).toBe(sample.user);
   expect(create).toBeEnabled();

@@ -37,10 +37,12 @@ export default defineComponent({
                 onClick={() => {selected.value = open ? null : run.id;}}>
                 <span class="run-summary">
                   <strong class="run-name" translate="no">{name}</strong>
-                  <span class="run-state" data-tone={color}>{status[run.status] || run.status}{run.archived && ' · 已归档'}</span>
+                  <span class="run-state" data-tone={color}>
+                    <span>{status[run.status] || run.status}</span>{run.archived && <span class="muted">已归档</span>}
+                  </span>
                   <span class="run-steps">{steps != null && steps.toLocaleString('zh-CN')+' 步'}</span>
                   <span class="run-date">{Number.isNaN(stamp) ? '时间未知' : time.format(stamp)}</span>
-                  <FIcon name="down" class="run-chevron"/>
+                  <FIcon name="down" class="run-chevron disclosure-chevron" aria-hidden="true"/>
                 </span>
               </FButton>
             </h3>

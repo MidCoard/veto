@@ -1,4 +1,5 @@
-import { FAlert, FButton, FDialog, FDisclosure, FInput, FProgress, FSelect, FTag } from '@focess/ui';
+import { FAlert, FButton, FDialog, FInput, FProgress, FSelect, FTag } from '@focess/ui';
+import TrainerDisclosure from './TrainerDisclosure';
 import { computed, defineComponent, ref, useId, type PropType } from 'vue';
 import { action, type Download, type Snapshot } from './api';
 import { storageSize } from './storageSize';
@@ -149,10 +150,10 @@ export default defineComponent({
                 modelValue={repo.value} disabled={pending.value || !!resume.value} onUpdate:modelValue={value => { repo.value = value; }} />
               {!resume.value && <FInput label="版本或提交" name="revisionName" autocomplete="off" spellcheck={false}
                 modelValue={revision.value} disabled={pending.value} onUpdate:modelValue={value => { revision.value = value; }} />}
-              {open.value && <FDisclosure summary="私有或受限仓库">
+              {open.value && <TrainerDisclosure summary="私有或受限仓库">
                 <FInput label="访问令牌" name="token" type="password" autocomplete="off" spellcheck={false}
                   modelValue={token.value} disabled={pending.value} onUpdate:modelValue={value => { token.value = value; }} />
-              </FDisclosure>}
+              </TrainerDisclosure>}
             </> : <>
               <FInput label="名称" name="name" maxlength={80} autocomplete="off" modelValue={name.value} disabled={pending.value}
                 onUpdate:modelValue={value => { name.value = value; }} />

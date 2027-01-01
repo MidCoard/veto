@@ -1,7 +1,8 @@
 import { callError, callOutcome, completionRule, type Comparison, type Unmet } from './evaluationRules';
+import TrainerDisclosure from './TrainerDisclosure';
 import { messageBody, originalTargets, referenceBody, referenceTitle, sameTextTarget } from './EvaluationMessages';
 import { evaluationCode } from './EvaluationCode';
-import { FAlert, FButton, FDialog, FDisclosure, FInput, FSegmented, FSelect, FSpinner, FTag } from '@focess/ui';
+import { FAlert, FButton, FDialog, FInput, FSegmented, FSelect, FSpinner, FTag } from '@focess/ui';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type PropType } from 'vue';
 import { action, ApiError, type Snapshot } from './api';
 import { evaluationGet, type NativeMessage, type ReferenceOutput, type ComparisonItem } from './evaluationApi';
@@ -49,9 +50,9 @@ const RawEvidence = defineComponent({
     }};
     return () => {
       const label = props.title;
-      return <FDisclosure {...toggle} summary={props.title} summaryAttrs={{'aria-label': label}}>
+      return <TrainerDisclosure {...toggle} summary={props.title} summaryAttrs={{'aria-label': label}}>
         {open.value && evaluationCode(JSON.stringify(props.value(), null, 2), label)}
-      </FDisclosure>;
+      </TrainerDisclosure>;
     };
   },
 });
@@ -164,11 +165,12 @@ function judgeDetails(detail: RowDetail, comparison: Comparison, compared: boole
   }
   const complete = actual.status === 'recorded' && !actual.truncated;
   const canShowMisses = complete && other.every(call => call.outcome !== 'hit');
-  return <FDisclosure summary="判题详情">
+  return <TrainerDisclosure summary="判题详情">
     <div class="evaluation-judge">
       {actual.items && calls.map((call, index) => call.error &&
-        <p key={index}>调用 {index + 1} · {callError(call.error)}</p>)}
-      {expectedValues != null && (compared || expectedValues.length > 0) && <h4>判题标注 · {expectedValues.length} 项</h4>}
+        <p key={index} class="inline-facts"><span>调用 {index + 1}</span><span>{callError(call.error)}</span></p>)}
+      {expectedValues != null && (compared || expectedValues.length > 0) &&
+        <h4 class="inline-facts"><span>判题标注</span><span class="muted fact-count">{expectedValues.length.toLocaleString('zh-CN')} 项</span></h4>}
       {expectedValues?.map((value, index) => {
         const hit = hits.get(index);
         return <div class="evaluation-result" key={index}>
@@ -190,7 +192,7 @@ function judgeDetails(detail: RowDetail, comparison: Comparison, compared: boole
           <small key={index}>{actual.turns.length > 1 && `第 ${index + 1} 轮`}结束原因 <code translate="no">{turn.finishReason}</code></small>)}
       </div>}
     </div>
-  </FDisclosure>;
+  </TrainerDisclosure>;
 }
 
 function rowEvidence(detail: RowDetail, editor: Editor) {

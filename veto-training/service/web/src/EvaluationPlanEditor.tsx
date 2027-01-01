@@ -1,9 +1,11 @@
 import { callError, callOutcome, completionRule, replayEnabled, rules, toggles } from './evaluationRules';
+import TrainerDisclosure from './TrainerDisclosure';
 import { messageBody, originalTargets, referenceBody, referenceTitle, sameTextTarget } from './EvaluationMessages';
 import { evaluationCode } from './EvaluationCode';
-import { FAlert, FButton, FCheckbox, FDialog, FDisclosure, FInput, FSelect } from '@focess/ui';
+import { FAlert, FButton, FCheckbox, FDialog, FInput, FSelect } from '@focess/ui';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type PropType } from 'vue';
 import { ApiError } from './api';
+import { optionFacts } from './optionFacts';
 import { defaultPlan, judgeNames, savedDetailsNote, splitNames, temporaryDetailsNote, toolNames, type EvaluationDataset, type EvaluationPlan,
   type EvaluationPreview, type BuiltinJudge, type PythonJudge, type JudgeKind, type Split, type ToolMode } from './evaluationApi';
 
@@ -242,16 +244,16 @@ export default defineComponent({
             onClick={() => pythonFile.value?.click()}>导入 .py 文件</FButton>
           <FButton variant="secondary" size="sm" disabled={locked.value || !judge.source}
             onClick={() => downloadSource(judge.source)}>下载 .py 文件</FButton>
-          <span class="muted" translate="no">API v{judge.apiVersion} · {judge.runtime}</span>
+          <span class="muted inline-facts" translate="no"><span>API v{judge.apiVersion}</span><span>{judge.runtime}</span></span>
         </div>
-        <FDisclosure summary="Python API">
+        <TrainerDisclosure summary="Python API">
           <div class="stack">
             <p><code translate="no">judge(case)</code> 可返回布尔值、<code translate="no">Result.pass_()</code> 或 <code translate="no">Result.fail(reason)</code>。要逐项计分，用 <code translate="no">Result.compare(expected, actual, ordered=False)</code> 比较两个字符串列表。</p>
             <p><code translate="no">case.source</code> 是样本原文。<code translate="no">case.messages</code>、<code translate="no">case.tools</code> 和 <code translate="no">case.turns</code> 是字典列表。</p>
             <p><code translate="no">case.expected</code> 和 <code translate="no">case.actual</code> 提供 <code translate="no">content</code>（文本或 None）和 <code translate="no">tool_calls</code>。调用提供 <code translate="no">name</code> 和 <code translate="no">arguments</code>（解码后的字典或 None）。</p>
             <p>可选的 <code translate="no">validate_call(request, call)</code> 返回布尔值，决定是否发送模拟回执。<code translate="no">reference(case)</code> 可返回包含 <code translate="no">expectedValues</code> 与可选 <code translate="no">referenceCalls</code> 的字典，供预览。需要在报告复核时展示参考调用，可在 judge 中将 referenceCalls 一起返回。</p>
           </div>
-        </FDisclosure>
+        </TrainerDisclosure>
       </>;
     }
 
@@ -304,8 +306,11 @@ export default defineComponent({
                 <FSelect label="评测数据集" name="evaluationDataset" placeholder="选择数据集…" modelValue={plan.dataset} disabled={disabled}
                   options={props.datasets.map(item => ({value: item.id, label: item.name}))} onUpdate:modelValue={chooseDataset}/>
                 <FSelect label="数据划分" name="evaluationSplit" modelValue={plan.split} disabled={disabled || !dataset.value}
-                  options={splitOptions.map(option => ({...option, label: `${option.label} · ${number.format(dataset.value?.counts[option.value] ?? 0)} 条`,
-                    disabled: !dataset.value?.counts[option.value]}))} onUpdate:modelValue={value => {
+                  options={splitOptions.map(option => {
+                    const total = dataset.value?.counts[option.value] ?? 0;
+                    const detail = `${number.format(total)} 条`;
+                    return {...option, title: option.label, detail, label: `${option.label} ${detail}`, disabled: total === 0};
+                  })} v-slots={{option: optionFacts, value: optionFacts}} onUpdate:modelValue={value => {
                       const option = splitOptions.find(item => item.value === value);
                       if (option) { change({split: option.value}); row.value = '1'; }
                     }}/>
@@ -328,7 +333,7 @@ export default defineComponent({
               <FInput label="系统消息（可选）" name="evaluationSystem" type="textarea" autoGrow minRows={2} maxRows={8} maxlength={32000} spellcheck={false} autocomplete="off"
                 hint="留空时使用样本的系统消息。可在高级渲染规则中定义模板变量。" modelValue={plan.renderer.system}
                 disabled={disabled} onUpdate:modelValue={system => updateRenderer({system})}/>
-              <FDisclosure summary="高级渲染规则" open={rendererExpanded.value}
+              <TrainerDisclosure summary="高级渲染规则" open={rendererExpanded.value}
                 onToggle={(event: Event) => { rendererExpanded.value = (event.currentTarget as HTMLDetailsElement).open; }}>
                 <div class="stack">
                   <FInput id="evaluation-renderer-rules" label="渲染规则（JSON）" name="evaluationRendererRules"
@@ -339,7 +344,7 @@ export default defineComponent({
                   <p class="muted">示例规则为模板中的 {'{{tone}}'} 提供默认值，并在样本系统消息包含指定整行时改用对应值。</p>
                   {evaluationCode(rendererExample, '渲染规则示例')}
                 </div>
-              </FDisclosure>
+              </TrainerDisclosure>
             </section>
             <section class="stack evaluation-plan-section">
               <h3>工具</h3>
@@ -379,7 +384,7 @@ export default defineComponent({
                   modelValue={trialJson.value} error={invalidTrial.value || undefined}
                   hint="每轮填写一条 OpenAI choice，保留原始 finish_reason。填 [] 表示没有收到回复。"
                   onUpdate:modelValue={value => { trialJson.value = value; invalidTrial.value = ''; clearFeedback(); }}/>
-                <FDisclosure summary="试判响应格式">{evaluationCode(trialExample, '试判响应示例')}</FDisclosure>
+                <TrainerDisclosure summary="试判响应格式">{evaluationCode(trialExample, '试判响应示例')}</TrainerDisclosure>
                 <div class="row"><FButton variant="secondary" loading={request.value === 'trial'}
                   disabled={blocked.value} onClick={() => submit('trial')}>试判样本</FButton></div>
               </>}
@@ -387,17 +392,17 @@ export default defineComponent({
                 <p role="status">第 {row.value} 条 / 共 {number.format(sample.total)} 条</p>
                 {sample.trial && <section class="stack" aria-label="试判结果">
                   <h4>试判结果</h4>
-                  <p role="status">{sample.trial.matched ? '通过' : '未通过'}
-                    {sample.trial.compared && ` · 命中 ${sample.trial.hit} / ${sample.trial.expected}`}</p>
+                  <p role="status" class="inline-facts"><span>{sample.trial.matched ? '通过' : '未通过'}</span>{' '}
+                    {sample.trial.compared && <span>命中 {sample.trial.hit} / {sample.trial.expected}</span>}</p>
                   {sample.trial.reason && evaluationCode(sample.trial.reason, '判题说明')}
                   {!!sample.trial.expectedKeys.length &&
                     <div><h5>判题标注</h5>{evaluationCode(JSON.stringify(sample.trial.expectedKeys, null, 2), '判题标注')}</div>}
                   {sample.trial.items && sample.trial.calls.map((call, index) => call.error &&
-                    <p key={index}>调用 {index + 1} · {callError(call.error)}</p>)}
+                    <p key={index} class="inline-facts"><span>调用 {index + 1}</span><span>{callError(call.error)}</span></p>)}
                   {(sample.trial.items ?? sample.trial.calls).map((item, index) => {
                     const label = sample.trial?.items ? '比较项' : '调用';
                     return <div class="evaluation-result" key={index}>
-                      <div><strong>{label} {index + 1}</strong> {item.outcome && <> · {callOutcome(item.outcome)}</>}</div>
+                      <div class="inline-facts"><strong>{label} {index + 1}</strong>{item.outcome && <span>{callOutcome(item.outcome)}</span>}</div>
                       {item.targetIndex !== undefined && <p>对应标注 {item.targetIndex + 1}</p>}
                       {item.error && <p>{callError(item.error)}</p>}
                       {item.value !== null && evaluationCode(JSON.stringify(item.value), `${label} ${index + 1} 的比较值`)}
@@ -406,14 +411,14 @@ export default defineComponent({
                 </section>}
                 <h4>发送给模型的消息</h4>
                 {sample.messages.map((message, index) => messageBody(message, `消息 ${index + 1}`))}
-                {!!sample.tools.length && <FDisclosure summary="发送给模型的工具定义">{evaluationCode(JSON.stringify(sample.tools, null, 2), '工具定义')}</FDisclosure>}
+                {!!sample.tools.length && <TrainerDisclosure summary="发送给模型的工具定义">{evaluationCode(JSON.stringify(sample.tools, null, 2), '工具定义')}</TrainerDisclosure>}
                 <h4>{referenceTitle(sample)}</h4>
                 {referenceBody(sample)}
                 {originalTargets(sample)}
-                {!sample.trial && sample.expectedValues.length > 0 && !sameTextTarget(sample) && <FDisclosure summary="判题标注" open={!!sample.referenceError}>
+                {!sample.trial && sample.expectedValues.length > 0 && !sameTextTarget(sample) && <TrainerDisclosure summary="判题标注" open={!!sample.referenceError}>
                   {evaluationCode(JSON.stringify(sample.expectedValues, null, 2), '判题标注')}
-                </FDisclosure>}
-                <FDisclosure summary="样本原文">{evaluationCode(sample.source, '样本原文')}</FDisclosure>
+                </TrainerDisclosure>}
+                <TrainerDisclosure summary="样本原文">{evaluationCode(sample.source, '样本原文')}</TrainerDisclosure>
               </div>}
             </section>
             {error.value && <FAlert tone="danger" aria-live="polite">{error.value}</FAlert>}

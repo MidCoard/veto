@@ -40,4 +40,4 @@ A field-marker rule divides each input line at any of its configured delimiter c
 
 With the example rule, `pens=12, notebooks=34, markers=5` renders as `1 | Stock: pens=12, Stock: notebooks=34, markers=5` beneath the inventory heading. Renaming the items keeps the same result. Changing the quantities can change which fields receive the prefix.
 
-Use `"rules": {}` to disable the optional transformations. The renderer accepts at most eight variables, 32 line mappings per variable and four field-marker rules. Character groups are literal sets of characters. The template and rule values accept data only, and rendered user text is capped at two million characters.
+Use `"rules": {}` to disable the optional transformations. Variables, line mappings and field markers share the plan’s byte budget. Character groups are literal sets of characters. The template and rule values accept data only, and rendered user text is capped at two million characters.

@@ -48,8 +48,6 @@ class Downloads:
                 revision = str(payload.get('revisionName', 'main')).strip()
                 if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or not re.fullmatch(r'[A-Za-z0-9_./-]{1,128}', revision):
                     raise ValueError('请输入有效的 Hugging Face 仓库和版本。')
-                if len(self.rows) >= 100:
-                    raise ValueError('下载记录已达到 100 条上限。')
                 if any(r['repo'] == repo and r['requestedRevision'] == revision and not r.get('archived') for r in self.rows):
                     raise ValueError('此模型已有下载记录，请从该记录继续。')
                 identifier = secrets.token_hex(8)

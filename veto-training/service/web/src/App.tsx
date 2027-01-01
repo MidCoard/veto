@@ -1,5 +1,7 @@
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watchEffect } from 'vue';
-import { FAlert, FButton, FDialog, FDisclosure, FIcon, FLink, FNav, FProgress, FSpinner } from '@focess/ui';
+import SampleCounts from './SampleCounts';
+import TrainerDisclosure from './TrainerDisclosure';
+import { FAlert, FButton, FDialog, FIcon, FLink, FNav, FProgress, FSpinner } from '@focess/ui';
 import { action, active, getSnapshot, type Profile, type Run, type Settings, type Snapshot } from './api';
 import CreateTask, { Parameters } from './CreateTask';
 import AssetsPage from './AssetsPage';
@@ -32,7 +34,8 @@ function Progress({run}:{run:Run}) {
   const validating=!exporting && p.validation_total>0 && (p.current_step||0)<=(p.validation_optimizer_step??-1);
   return <div class="stack">
     {(exporting || preparing || !!p.max_steps) && <div>
-      <div class="section-head"><span>{exporting?'正在合并与导出模型':preparing?'正在准备数据':'第 '+number.format(p.epoch||0)+' 轮 · 有效批大小 '+(p.effective_batch??'—')}</span>
+      <div class="section-head">{exporting ? <span>正在合并与导出模型</span> : preparing ? <span>正在准备数据</span> :
+        <span class="inline-facts"><span>第 {number.format(p.epoch || 0)} 轮</span><span>有效批大小 {p.effective_batch ?? '—'}</span></span>}
       {!!total && <strong>{number.format(done)} / {number.format(total)} {exporting ? '张量' : preparing ? '条' : '步'}</strong>}</div>
       <FProgress value={total ? Math.min(done,total) : undefined} max={total || undefined} aria-label={label}/>
     </div>}
@@ -165,7 +168,9 @@ export default defineComponent({
       return <article class="record profile" key={profile.id}>
         <div class="section-head">
           <div class="grow"><h3>{profile.name}</h3>
-            <p class="muted">训练集 {profile.counts?.['training.data']?.toLocaleString('zh-CN')??'—'} 条 · 验证集 {profile.counts?.['validation.data']?.toLocaleString('zh-CN')??'—'} 条</p></div>
+            <p class="muted inline-facts">
+              <SampleCounts train={profile.counts?.['training.data']} validation={profile.counts?.['validation.data']}/>
+            </p></div>
           <div class="row">
             <FButton size="sm" variant="ghost" disabled={disabled.value||!!checking.value}
               onClick={event=>checkTask(profile,event.currentTarget)}>{checking.value===profile.id?'检查中…':'训练前检查'}</FButton>
@@ -174,7 +179,7 @@ export default defineComponent({
             <FButton size="sm" variant="secondary" disabled={disabled.value||state.busy} onClick={()=>confirm({path:path+'start',title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</FButton>
           </div>
         </div>
-        <FDisclosure summary="数据与参数"><Parameters settings={profile.settings}/></FDisclosure>
+        <TrainerDisclosure summary="数据与参数"><Parameters settings={profile.settings}/></TrainerDisclosure>
       </article>;
     }
     function detail(run:Run,state:Snapshot) {
@@ -185,7 +190,7 @@ export default defineComponent({
       const locked=disabled.value||state.busy||run.archived;
       return <div class="stack run-detail" key={run.id}>
         <div class="run-meta muted">运行编号 <code translate="no">{run.id}</code></div>
-        {run.output && <FDisclosure summary="输出目录"><code translate="no">{run.output}</code></FDisclosure>}
+        {run.output && <TrainerDisclosure summary="输出目录"><code translate="no">{run.output}</code></TrainerDisclosure>}
         {running && <Progress run={run}/>}
         {run.message && run.status!=='completed' && <p>{run.message}</p>}
         {run.status!=='completed' && <dl class="row">{Object.entries(run.progress).filter(([key])=>Object.hasOwn(metricLabels,key) && (!running || key==='loss' || key==='eval_loss')).map(([key,v])=><div key={key}><dt>{metricLabels[key]}</dt><dd>{number.format(v)}</dd></div>)}</dl>}
@@ -237,7 +242,8 @@ export default defineComponent({
               <div><dt>训练样本</dt><dd>{check.result.counts['training.data']?.toLocaleString('zh-CN')??'未知'}</dd></div>
               <div><dt>验证样本</dt><dd>{check.result.counts['validation.data']?.toLocaleString('zh-CN')??'未知'}</dd></div>
             </dl>
-            {check.result.destination && <div><p>输出目录 · 可用 {storageSize(check.result.freeBytes)}</p><code>{check.result.destination}</code></div>}
+            {check.result.destination && <div><p class="inline-facts"><span>输出目录</span>
+              <span class="muted">可用 {storageSize(check.result.freeBytes)}</span></p><code>{check.result.destination}</code></div>}
           </div>
         </FDialog>}
         {creating.value && <CreateTask profile={editing.value} defaults={editing.value?.settings||state.templates[0]?.settings||{}} snapshot={state} onSaved={async()=>{

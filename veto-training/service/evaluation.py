@@ -11,16 +11,19 @@ from atomic import replace_with_retry
 from selection_report import REPORT_DIR, TemporaryDetails, selection_report
 
 
-PROGRESS = re.compile(r"evaluation-progress ([0-9]{1,5})/([0-9]{1,5})")
+PROGRESS = re.compile(r"evaluation-progress ([0-9]+)/([0-9]+)")
 
 
 def update_progress(state, line):
     match = PROGRESS.fullmatch(line.rstrip("\r"))
-    if match:
-        processed, total = map(int, match.groups())
-        if (state["status"] == "running" and state.get("processed", 0) <= processed <= total
-                and 0 < total <= 10_000 and total == state.get("total", total)):
-            state.update(processed=processed, total=total)
+    if not match or state["status"] != "running":
+        return
+    total = state["total"]
+    if match[2] != str(total) or len(match[1]) > len(match[2]):
+        return
+    processed = int(match[1])
+    if state["processed"] <= processed <= total:
+        state["processed"] = processed
 
 
 class Evaluation:

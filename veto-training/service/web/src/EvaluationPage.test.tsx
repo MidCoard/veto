@@ -122,7 +122,7 @@ it('previews an edited text plan and saves the draft with its data revision and 
   const store = dialog.getByRole('checkbox', {name: '保存逐条详情'});
   expect(store).not.toBeChecked();
   await fireEvent.input(dialog.getByRole('textbox', {name: '方案名称'}), {target: {value: name}});
-  await selectOption('数据划分', '验证集 · 2 条');
+  await selectOption('数据划分', '验证集 2 条');
   await selectOption('判题方式', '文本包含标注');
   await fireEvent.input(dialog.getByRole('textbox', {name: '用户消息模板'}), {target: {value: template}});
   await fireEvent.click(dialog.getByRole('checkbox', {name: '通过时必须正常结束'}));
@@ -145,7 +145,7 @@ it('previews an edited text plan and saves the draft with its data revision and 
   const save = request.mock.calls.find(([url]) => url === '/api/evaluation/save');
   expect(payload(save?.[1])).toEqual({revision: 7, confirmed: true, plan: payload(preview?.[1]).plan});
   await fireEvent.click(dialog.getByRole('button', {name: '关闭'}));
-  expect(screen.getByRole('combobox', {name: '已保存的方案'})).toHaveTextContent('Review announcements · 第 1 版');
+  expect(screen.getByRole('combobox', {name: '已保存的方案'})).toHaveTextContent('Review announcements 第 1 版');
 });
 
 it('preserves a saved plan’s exact multiline template and prefixes through preview and validates custom JSON before sending', async () => {
@@ -193,7 +193,7 @@ it('preserves a saved plan’s exact multiline template and prefixes through pre
   const preview = request.mock.calls.find(([url]) => url === '/api/evaluation/preview');
   expect(dialog.getByText('inventory_lookup')).toBeVisible();
   expect(dialog.getByText('reference_pick')).toBeVisible();
-  expect(dialog.getByRole('region', {name: '参考消息 1 · 调用 1 的参数'})).toHaveTextContent('item A');
+  expect(dialog.getByRole('region', {name: '参考消息 1 调用 1 的参数'})).toHaveTextContent('item A');
   await fireEvent.click(dialog.getByRole('button', {name: '消息 1 消息原文'}));
   expect(dialog.getByRole('region', {name: '消息 1'})).toHaveTextContent('inventory_lookup');
   expect(dialog.getByRole('region', {name: '消息 1'})).toHaveTextContent('lookup-42');
@@ -357,7 +357,7 @@ it('imports UTF-8 Python and reruns an unchanged model response after a direct s
   expect(dialog.queryByRole('region', {name: '试判结果'})).toBeNull();
   await run();
   result = within(await dialog.findByRole('region', {name: '试判结果'}));
-  expect(result.getByRole('status')).toHaveTextContent('通过 · 命中 1 / 1');
+  expect(result.getByRole('status')).toHaveTextContent('通过 命中 1 / 1');
   expect(result.getByRole('region', {name: '比较项 1 的比较值'})).toHaveTextContent('answer');
   expect(result.getByText('对应标注 1')).toBeVisible();
   const submissions = request.mock.calls.filter(([url]) => url === '/api/evaluation/preview').map(([, options]) => payload(options));
@@ -380,10 +380,10 @@ it('shows the exact saved Python script and no comparison metrics for a verdict-
     actual: {status: 'recorded', reason: '库存记录需要复核', turns: [{finishReason: 'length', content: '', calls: []}]},
     review: {revision: 0, disposition: 'pass', note: '', passed: true, automaticPassed: false},
   })) : original(url, options));
-  expect(await screen.findByText(/按规则通过 0 \/ 1/)).toHaveTextContent('人工改判 1 条，最终通过 1 / 1');
+  expect((await screen.findByText(/按规则通过 0 \/ 1/)).closest('[role=status]')).toHaveTextContent('人工改判 1 条，最终通过 1 / 1');
   expect(screen.queryByText('召回率')).toBeNull();
   expect(screen.queryByText(/未命中/)).toBeNull();
-  await fireEvent.click(screen.getByText(/Text comparison · 第 3 版/, {selector: 'summary'}));
+  await fireEvent.click(screen.getByText('Text comparison', {selector: 'summary span'}));
   expect(screen.getByText('stock_')).toBeVisible();
   await fireEvent.click(screen.getByText('Python 判题脚本', {selector: 'summary'}));
   expect(screen.getByRole('region', {name: 'Python 判题脚本'}).textContent).toBe(pythonJudge.source);
@@ -403,7 +403,7 @@ it.each([
   const current = report('same.gguf');
   const judge = {...plan.judge, kind};
   renderEvaluation({}, {...current, plan: {...plan, judge}});
-  await fireEvent.click(await screen.findByText(/Text comparison · 第 3 版/, {selector: 'summary'}));
+  await fireEvent.click(await screen.findByText('Text comparison', {selector: 'summary span'}));
   await fireEvent.click(screen.getByText('判题参数', {selector: 'summary'}));
   const saved = screen.getByRole('region', {name: '判题参数'});
   expect(JSON.parse(saved.textContent!)).toEqual(parameters);
@@ -414,7 +414,7 @@ it.each([
 it('keeps an archive limited to its recorded policy and identifiers', async () => {
   const archived = report('archive.gguf');
   renderEvaluation({}, archived);
-  await fireEvent.click(await screen.findByText('本次评测设置', {selector: 'summary'}));
+  await fireEvent.click(await screen.findByText('本次评测设置'));
   await fireEvent.click(screen.getByText('判题参数', {selector: 'summary'}));
   expect(JSON.parse(screen.getByRole('region', {name: '判题参数'}).textContent!))
     .toEqual({requireCompletion: false});
@@ -457,7 +457,7 @@ it('identifies distinct reports even if their names match and preserves the sele
   request.mockImplementation((url, options) => url === `/api/selection-report?report=${prior.reportId}`
     ? Promise.resolve(Response.json(prior)) : original(url, options));
   const select = await screen.findByRole('combobox', {name: '查看报告'});
-  await waitFor(() => expect(select).toHaveTextContent('最新 · A'));
+  await waitFor(() => expect(select).toHaveTextContent('A 最新'));
   expect(select).not.toHaveTextContent('same.gguf');
   expect(screen.getByRole('heading', {name: 'same.gguf'})).toBeVisible();
   await fireEvent.keyDown(select, {key: 'ArrowDown'});
@@ -470,7 +470,7 @@ it('identifies distinct reports even if their names match and preserves the sele
   await waitFor(() => expect(request.mock.calls.filter(([url]) => url.endsWith(prior.reportId))).toHaveLength(2));
   await waitFor(() => expect(screen.getByRole('button', {name: '刷新报告'})).toBeEnabled());
   expect(select).toHaveTextContent('22222222');
-  await selectOption('查看报告', /最新 · A/);
+  await selectOption('查看报告', /A 最新/);
   await waitFor(() => expect(select).toHaveTextContent('55555555'));
   latestReport.value = report('replacement.gguf', '7');
   snapshot.value = {...snapshot.value, evaluation: {status:'completed', revision: 9}};
@@ -494,7 +494,7 @@ it('opens a historical generic report after its temporary details expired', asyn
     return original(url, options);
   });
   await screen.findByRole('combobox', {name: '查看报告'});
-  await selectOption('查看报告', /Text comparison · archived-demo/);
+  await selectOption('查看报告', /Text comparison archived-demo/);
   expect(await screen.findByRole('heading', {name: history.model})).toBeVisible();
   expect(screen.getByText('100.00%')).toBeVisible();
   expect(screen.queryByRole('button', {name: '编辑历史判题规则'})).not.toBeInTheDocument();
@@ -538,7 +538,7 @@ it.each(['saved', 'temporary'] as const)('shows identical complete request/respo
   expect(dialog.getByRole('region', {name: '请求消息 2'}).textContent).toBe(messages[1].content);
   const outputs = within(dialog.getByRole('region', {name: '输出对比'}));
   const json = (name: string) => JSON.parse(dialog.getByRole('region', {name}).textContent ?? '');
-  expect(json('参考消息 1 · 调用 1 的参数')).toEqual({});
+  expect(json('参考消息 1 调用 1 的参数')).toEqual({});
   await fireEvent.click(outputs.getByRole('button', {name: '参考消息 1 消息原文'}));
   await fireEvent.click(outputs.getByRole('button', {name: '模型消息 1 消息原文'}));
   expect(json('参考消息 1')).toEqual(assistant);
@@ -646,13 +646,16 @@ it('compares the rendered reference and keeps original calls outside the compari
   const output = within(await dialog.findByRole('region', {name: '输出对比'}));
   expect(output.getByText('方案参考输出')).toBeVisible();
   expect(output.getAllByText('select_line')).toHaveLength(2);
-  expect(output.getByText('1 次调用')).toBeVisible();
-  expect(output.getByText('第 1 轮 · 1 次调用')).toBeVisible();
+  for (const heading of ['方案参考输出', '模型输出']) {
+    const column = within(output.getByRole('heading', {name: heading}).parentElement!);
+    expect(column.getByText('1 次调用')).toBeVisible();
+    expect(!!column.queryByText('第 1 轮')).toBe(heading === '模型输出');
+  }
   expect(output.queryByText('第 2 轮')).toBeNull();
   expect(output.queryByText('空回复，无工具调用。')).toBeNull();
   expect(output.queryByText('gold_label')).toBeNull();
   for (const label of ['参考调用', '模型消息 1']) {
-    expect(output.getByRole('region', {name: label + ' · 调用 1 的参数'}).textContent).toBe(JSON.stringify(args, null, 2));
+    expect(output.getByRole('region', {name: label + ' 调用 1 的参数'}).textContent).toBe(JSON.stringify(args, null, 2));
   }
   await fireEvent.click(output.getByRole('button', {name: '参考调用 调用原文'}));
   expect(JSON.parse(output.getByRole('region', {name: '参考调用'}).textContent!)).toEqual(batch('select_line', args).tool_calls);
@@ -705,8 +708,8 @@ it.each([['reference', 'locate', 'A'], ['locate', 'locate', 'B']])(
     })) : original(url, options));
     await fireEvent.click(await screen.findByRole('button', {name: '复核第 1 行'}));
     const dialog = within(screen.getByRole('dialog'));
-    expect(JSON.parse((await dialog.findByRole('region', {name: '参考消息 1 · 调用 1 的参数'})).textContent!)).toEqual({text: 'blue', tag: label});
-    expect(JSON.parse(dialog.getByRole('region', {name: '模型消息 1 · 调用 1 的参数'}).textContent!)).toEqual({text: 'blue', tag: 'A'});
+    expect(JSON.parse((await dialog.findByRole('region', {name: '参考消息 1 调用 1 的参数'})).textContent!)).toEqual({text: 'blue', tag: label});
+    expect(JSON.parse(dialog.getByRole('region', {name: '模型消息 1 调用 1 的参数'}).textContent!)).toEqual({text: 'blue', tag: 'A'});
     await fireEvent.click(dialog.getByRole('button', {name: '参考消息 1 消息原文'}));
     await fireEvent.click(dialog.getByRole('button', {name: '模型消息 1 消息原文'}));
     expect(JSON.parse(dialog.getByRole('region', {name: '参考消息 1'}).textContent!)).toEqual(reference);
@@ -769,8 +772,11 @@ it.each([false, true])('confirms the selected revision and detail retention (%s)
   await fireEvent.click(screen.getByRole('button', {name: '开始评测'}));
   const dialog = screen.getByRole('dialog', {name: '开始评测？'});
   expect(within(dialog).getByText(candidate.path)).toBeVisible();
-  expect(within(dialog).getByText('Text comparison · 第 3 版')).toBeVisible();
-  expect(within(dialog).getByText('Text fixtures · 第 5 版 · 测试集')).toBeVisible();
+  expect(within(dialog).getByText('Text comparison')).toBeVisible();
+  expect(within(dialog).getByText('第 3 版')).toBeVisible();
+  expect(within(dialog).getByText('Text fixtures')).toBeVisible();
+  expect(within(dialog).getByText('第 5 版')).toBeVisible();
+  expect(within(dialog).getByText('测试集')).toBeVisible();
   expect(within(dialog).getByText(saveDetails ? /以明文保存在本机/ : /逐条详情只保留在内存中/)).toBeVisible();
   expect(request.mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
 
@@ -868,7 +874,7 @@ it('refreshes completed reports, including successive completions of the same mo
   expect(request.mock.calls.filter(([url]) => url === '/api/selection-report')).toHaveLength(2);
   latestReport.value = report('active.gguf', '4');
   snapshot.value = {...snapshot.value, revision: 11, evaluation: {status: 'completed', model: 'active.gguf', revision: 11}};
-  await fireEvent.click(screen.getByText('本次评测设置', {selector: 'summary'}));
+  await fireEvent.click(screen.getByText('本次评测设置'));
   expect(await screen.findByText(/444444444444/)).toBeVisible();
   expect(request.mock.calls.filter(([url]) => url === '/api/selection-report')).toHaveLength(3);
 });

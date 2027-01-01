@@ -26,11 +26,11 @@ def validate_marker(rule):
             or any(not rule[key] for key in ("delimiters", "operators", "valueCharacters"))
             or not text(rule["prefix"], 200, single_line=True) or not rule["prefix"].strip()
             or type(rule["minValueLength"]) is not int or not 1 <= rule["minValueLength"] <= 512
-            or type(rule["minFields"]) is not int or not 1 <= rule["minFields"] <= 64):
+            or type(rule["minFields"]) is not int or rule["minFields"] < 1):
         raise ValueError("字段标记规则需要有效的分隔符、字符、长度、数量和前缀。")
     alphabet = set(rule["valueCharacters"])
     groups = rule["requiredCharacters"]
-    if (not isinstance(groups, list) or len(groups) > 8
+    if (not isinstance(groups, list)
             or any(not text(group, 256) or not group or not set(group) <= alphabet for group in groups)):
         raise ValueError("字段标记的必需字符组必须为值字符的非空子集。")
     assignment_characters = [set(rule[key]) for key in ("operators", "padding", "quotes", "valueCharacters")]
@@ -49,19 +49,19 @@ def validate(renderer):
     if not isinstance(rules, dict) or not rules.keys() <= {"systemVariables", "fieldMarkers"}:
         raise ValueError("输入渲染规则仅支持系统变量和字段标记。")
     variables = rules.get("systemVariables", {})
-    if not isinstance(variables, dict) or len(variables) > 8:
-        raise ValueError("最多可定义 8 个系统变量。")
+    if not isinstance(variables, dict):
+        raise ValueError("系统变量必须是对象。")
     validate_template(system, variables.keys())
     for variable in variables.values():
         if (not isinstance(variable, dict) or variable.keys() != {"default", "lines"}
                 or not text(variable["default"], 512)
-                or not isinstance(variable["lines"], dict) or len(variable["lines"]) > 32
+                or not isinstance(variable["lines"], dict)
                 or any(not text(line, 512) or not line or line.splitlines() != [line] or not text(value, 512)
                        for line, value in variable["lines"].items())):
             raise ValueError("系统变量需要默认文本和有效的完整行映射。")
     markers = rules.get("fieldMarkers", [])
-    if not isinstance(markers, list) or len(markers) > 4:
-        raise ValueError("最多可定义 4 个字段标记规则。")
+    if not isinstance(markers, list):
+        raise ValueError("字段标记规则必须是数组。")
     for marker in markers:
         validate_marker(marker)
 

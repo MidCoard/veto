@@ -101,14 +101,32 @@ test('retained validation counts do not show as an active next optimizer step', 
  expect(screen.getByRole('progressbar',{name:'训练进度'})).toHaveAttribute('value','8');
 });
 test('shows configured tasks without obsolete notices',async()=>{render(<App/>);await screen.findByText('Secret');expect(screen.queryByText('Core')).not.toBeInTheDocument();expect(screen.queryByText('本机管理')).not.toBeInTheDocument();expect(screen.getByRole('button',{name:'删除'})).toBeEnabled();});
-test('refresh preserves expanded parameters',async()=>{render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByText('数据与参数'));expect(screen.getByText('数据与参数').closest('details')).toHaveAttribute('open');await fireEvent.click(screen.getByRole('button',{name:'刷新'}));await waitFor(()=>expect(screen.getByRole('button',{name:'刷新'})).toBeEnabled());expect(screen.getByText('数据与参数').closest('details')).toHaveAttribute('open');});
+test('native parameter disclosure retains its icon and open state on refresh', async () => {
+ render(<App/>);
+ const summary = await screen.findByText('数据与参数', {selector:'summary'});
+ const details = summary.closest('details');
+ const icon = summary.querySelector('svg');
+ expect(details).not.toHaveAttribute('open');
+ expect(icon).toHaveAttribute('aria-hidden', 'true');
+ await fireEvent.click(summary);
+ expect(details).toHaveAttribute('open');
+ await fireEvent.click(screen.getByRole('button', {name:'刷新'}));
+ await waitFor(() => expect(screen.getByRole('button', {name:'刷新'})).toBeEnabled());
+ expect(summary.closest('details')).toBe(details);
+ expect(summary.querySelector('svg')).toBe(icon);
+ expect(details).toHaveAttribute('open');
+ await fireEvent.click(summary);
+ expect(details).not.toHaveAttribute('open');
+});
 test('live preparation and training progress rerender when revision does not change',async()=>{
  state.runs=[{id:'run',name:'Secret run',profile:'secret',status:'running',updated:'2026-11-09T00:00:00Z',message:'准备中',output:'D:/output',progress:{prepare_step:5,prepare_total:10},checkpoints:[]}];
  render(<App/>);expect(await screen.findByText('5 / 10 条')).toBeVisible();
  expect(screen.getByRole('progressbar',{name:'数据准备进度'})).toHaveAttribute('value','5');
  state={...state,runs:[{...state.runs[0],status:'running',progress:{current_step:1,completed_step:0,max_steps:10,epoch:1,effective_batch:8,loss:1}}]};
  await fireEvent.click(screen.getByRole('button',{name:'刷新'}));
- expect(await screen.findByText('0 / 10 步')).toBeVisible();expect(screen.getByText('第 1 轮 · 有效批大小 8')).toBeVisible();
+ expect(await screen.findByText('0 / 10 步')).toBeVisible();
+ expect(screen.getByText('第 1 轮')).toBeVisible();
+ expect(screen.getByText('有效批大小 8')).toBeVisible();
  state={...state,runs:[{...state.runs[0],progress:{completed_step:2,max_steps:10,epoch:1.2,effective_batch:8,loss:0.9}}]};
  await fireEvent.click(screen.getByRole('button',{name:'刷新'}));
  expect(await screen.findByText('2 / 10 步')).toBeVisible();
@@ -150,7 +168,17 @@ test('Add Model registers existing local content through the shared source dialo
 
 test('Core template changes the recipe and saves without training',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练模板'}),{key:'ArrowDown'});await chooseOption('Core 意图识别模型');expect(screen.getByRole('textbox',{name:'任务名称'})).toHaveValue('Core 意图识别模型');await setOutput();await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());const posts=vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST');expect(posts).toHaveLength(1);expect(JSON.parse(posts[0][1]?.body as string)).toMatchObject({template:'screening',settings:{'prompt.format':'instruction','sequence.length':'1024'}});});
 
-test('all task types show counts before a configuration check',async()=>{state.profiles[0].counts={'training.data':10000,'validation.data':899};state.profiles.push({id:'screening',name:'Core task',enabled:true,settings,counts:{'training.data':960,'validation.data':480}});render(<App/>);expect(await screen.findByText('训练集 10,000 条 · 验证集 899 条')).toBeVisible();expect(screen.getByText('训练集 960 条 · 验证集 480 条')).toBeVisible();expect(screen.queryByText('配置检查通过')).not.toBeInTheDocument();});
+test('all task types show counts before a configuration check', async () => {
+ state.profiles[0].counts = {'training.data':10000, 'validation.data':899};
+ state.profiles.push({id:'screening', name:'Core task', enabled:true, settings, counts:{'training.data':960, 'validation.data':480}});
+ render(<App/>);
+ for (const [value,label] of [['10,000 条','训练集'],['899 条','验证集'],['960 条','训练集'],['480 条','验证集']]) {
+   const total = await screen.findByText(value);
+   expect(total).toBeVisible();
+   expect(total.previousElementSibling).toHaveTextContent(label);
+ }
+ expect(screen.queryByText('配置检查通过')).not.toBeInTheDocument();
+});
 
 
 test('a dataset name never replaces a local source filename after creation',async()=>{
@@ -740,7 +768,11 @@ test('a model lists only its linked runs even when task names match',async()=>{
  state.runs=['id-a','id-b'].map((id,i)=>({id,name:'Same',profile:'a',status:'completed',updated:'',
   output:'',checkpoints:[],progress:{completed_step:i+1}}));
  render(<App/>);
- await fireEvent.click(await screen.findByText('运行记录 · 1'));
+ const runs = await screen.findByRole('button', {name:'运行记录 1'});
+ expect(runs.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+ expect(runs).toHaveAttribute('aria-expanded', 'false');
+ await fireEvent.click(runs);
+ expect(runs).toHaveAttribute('aria-expanded', 'true');
  expect(screen.queryByText('1 步')).not.toBeInTheDocument();
  await fireEvent.click(screen.getByText('2 步'));
  expect(screen.getByText('id-b')).toBeVisible();

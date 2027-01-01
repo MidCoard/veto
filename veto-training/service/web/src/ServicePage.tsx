@@ -69,9 +69,9 @@ export default defineComponent({
         <section class="panel stack">
           <h3>本机服务</h3>
           <div class="row">
-            <FTag color="success">Trainer · {state.busy?'任务运行中':'空闲'}</FTag>
+            <FTag color="success"><span class="tag-facts"><span translate="no">Trainer</span><span>{state.busy?'任务运行中':'空闲'}</span></span></FTag>
             {(['backend','frontend'] as const).map(key=><FTag key={key} color={state[key]==='failed'?'danger':'muted'}>
-              {key==='backend'?'Veto 后端':'Veto 前端'} · {labels[state[key]??'']??'未知'}
+              <span class="tag-facts"><span>{key==='backend'?'Veto 后端':'Veto 前端'}</span><span>{labels[state[key]??'']??'未知'}</span></span>
             </FTag>)}
           </div>
           <div>

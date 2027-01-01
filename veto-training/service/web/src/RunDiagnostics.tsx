@@ -1,4 +1,5 @@
-import { FAlert, FDisclosure, FTag } from '@focess/ui';
+import { FAlert, FTag } from '@focess/ui';
+import TrainerDisclosure from './TrainerDisclosure';
 import type { Run } from './api';
 import { active } from './api';
 
@@ -37,14 +38,19 @@ export default function RunDiagnostics({ run }: { run: Run }) {
     {active.has(run.status) && monitor?.kind === 'windows_monitor_recovered' && <p>Windows 事件读取已恢复；此前的不完整记录仍保留。</p>}
     {event ? <>
       <FAlert tone={unavailable || !['training_exception', 'process_exit'].includes(event.kind) ? 'warning' : 'danger'}>
-        <p>{unavailable ? '监控不可用或不完整' : event.kind === 'windows_driver_event' ? `${event.provider} · Event ${event.event_id}` : event.kind === 'process_exit' ? '训练进程异常退出' : event.kind === 'training_exception' ? event.exception_type || '训练异常' : progressLabels[event.kind] || event.kind}</p>
+        {event.kind === 'windows_driver_event' && !unavailable ?
+          <p class="inline-facts" translate="no"><span>{event.provider}</span><span>Event {event.event_id}</span></p> :
+          <p>{unavailable ? '监控不可用或不完整' : event.kind === 'process_exit' ? '训练进程异常退出' :
+            event.kind === 'training_exception' ? event.exception_type || '训练异常' : progressLabels[event.kind] || event.kind}</p>}
         {event.message_status === 'unavailable' && <p>无法读取事件正文。可在原始诊断记录查看 XML。</p>}
         {(event.message || event.raw_event_data || event.attribution) && <p>{event.message || event.raw_event_data || event.attribution}</p>}
       </FAlert>
-      {(progressLabels[event.kind] !== progressLabel || secondsWithoutProgress !== undefined) && <p>{progressLabel}{secondsWithoutProgress !== undefined ? ` · ${Math.round(secondsWithoutProgress)} 秒未到达新进度边界` : ''}</p>}
+      {(progressLabels[event.kind] !== progressLabel || secondsWithoutProgress !== undefined) && <p class="inline-facts">
+        <span>{progressLabel}</span>{secondsWithoutProgress !== undefined && <span>{Math.round(secondsWithoutProgress)} 秒未到达新进度边界</span>}
+      </p>}
       <dl class="grid-2">{fields.map(([name, value])=><div key={String(name)}><dt>{name}</dt><dd>{value ?? '未知'}</dd></div>)}</dl>
       {event.kind === 'windows_driver_event' && <p>这是同期的驱动事件，训练异常原因仍待确认。</p>}
-      <FDisclosure summary="原始诊断记录"><pre>{JSON.stringify(event,null,2)}</pre></FDisclosure>
+      <TrainerDisclosure summary="原始诊断记录"><pre>{JSON.stringify(event,null,2)}</pre></TrainerDisclosure>
     </> : <p>
       {incomplete && incompleteMessage}
     </p>}

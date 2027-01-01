@@ -5,7 +5,6 @@ import secrets
 from pathlib import Path
 
 FIELDS = {"base.model": "model", "training.data": "dataset", "validation.data": "dataset"}
-LIMIT = 200
 RECORD_LIMIT = 1_000_000
 
 
@@ -77,8 +76,6 @@ def include_references(root, assets, values):
         path = local_path(root, values[key])
         marker = (kind, identity(path))
         if marker not in known:
-            if len(result) >= LIMIT:
-                raise ValueError("最多登记 200 项模型与数据集，请先移除不需要的登记。")
             result.append(entry(path, kind, format=values.get("prompt.format") if kind == "dataset" else None))
             known.add(marker)
     return result
@@ -93,8 +90,6 @@ def register(root, assets, payload):
     path = local_path(root, payload.get("path"))
     if any(a["kind"] == kind and identity(Path(a["path"])) == identity(path) for a in assets):
         raise ValueError("该路径已经登记。")
-    if len(assets) >= LIMIT:
-        raise ValueError("最多登记 200 项模型与数据集。")
     return entry(path, kind, name.strip(), inspect(path, kind))
 
 
@@ -105,21 +100,31 @@ def model_available(path, model_format):
         return False
 
 
-def describe(asset, references):
+def describe_assets(assets, references):
+    links = {}
+    for group, label, values in references:
+        for key, kind in FIELDS.items():
+            if value := values.get(key):
+                groups = links.setdefault((kind, identity(Path(value))), {})
+                groups.setdefault(group, {})[label] = None
+    rows = []
+    for asset in assets:
+        path = Path(asset["path"])
+        groups = links.get((asset["kind"], identity(path)), {})
+        rows.append(describe(asset, path, groups))
+    return rows
+
+
+def describe(asset, path, groups):
     row = dict(asset)
-    path = Path(asset["path"])
     try:
         exists = model_available(path, asset["format"]) if asset["kind"] == "model" else path.is_file()
         row["available"] = exists
         row["bytes"] = path.stat().st_size if exists and path.is_file() else None
     except OSError:
         row.update(available=False, bytes=None)
-    row["tasks"], row["runs"] = [], []
-    for group, label, values in references:
-        if any(kind == asset["kind"] and value and identity(Path(value)) == identity(path)
-               for key, kind in FIELDS.items() if (value := values.get(key))):
-            if label not in row[group]:
-                row[group].append(label)
+    for group in ("tasks", "runs"):
+        row[group] = list(groups.get(group, ()))
     row["trainable"] = asset["kind"] == "model" and asset["format"] == "huggingface" and row["available"]
     return row
 
@@ -128,7 +133,7 @@ _COUNT_CACHE = {}
 
 
 def record_count(path):
-    """Count nonblank JSONL lines, bounded to 512 MB/200k records per file."""
+    """Count nonblank JSONL lines, bounded to 512 MB per file."""
     try:
         stat = path.stat()
         key = (str(path), stat.st_size, stat.st_mtime_ns)
@@ -144,8 +149,6 @@ def record_count(path):
                     return None
                 if line.strip():
                     count += 1
-                if count > 200_000:
-                    return None
         if path.stat().st_mtime_ns != stat.st_mtime_ns:
             return None
         if len(_COUNT_CACHE) >= 128:

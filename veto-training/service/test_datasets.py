@@ -116,6 +116,36 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(0, self.store.browse(self.identifier, {})["total"])
         self.assertFalse(file.exists())
 
+    def test_catalog_includes_every_dataset_after_create_derive_and_restart(self):
+        ids = {self.identifier}
+        self.store.mutate(self.identifier, "archive", dict(datasetRevision=0))
+        for i in range(50):
+            ids.add(self.store.create(f"set-{i}", "instruction"))
+        source = self.store.create("renamed", "native_tools")
+        ids.add(source)
+        for revision, split in enumerate(("train", "validation")):
+            row = {"tool_refs": [], "messages": [{"role": "system", "content": "Task"},
+                    {"role": "user", "content": split}, {"role": "assistant", "content": "done"}]}
+            self.store.mutate(source, "save", dict(datasetRevision=revision, split=split, record=row))
+        copy = self.store.mutate(source, "derive", dict(datasetRevision=2, name="copy",
+                                 template="{{input}}", instruction="Check"))
+        ids.add(copy["id"])
+        restarted = Datasets(self.store.root)
+        self.assertEqual(ids, {item["id"] for item in restarted.catalog()})
+        self.assertEqual(1, restarted.browse(copy["id"], {})["counts"]["train"])
+
+    def test_large_file_catalog_pages_do_not_repeat_or_hide_the_tail(self):
+        path, meta = self.store.metadata(self.identifier)
+        meta["files"] = {str(i): dict(name=str(i), split="train", enabled=True, records=1,
+                                      file=f"{i:032x}.jsonl", bytes=1) for i in range(20020)}
+        datasets.write(path / "dataset.json", meta)
+        self.store.mutate(self.identifier, "save", dict(datasetRevision=0, split="test",
+                          name="tail", record={"input": "", "instruction": "Check", "output": "ok"}))
+        tail = self.store.browse(self.identifier, dict(page=1001))
+        self.assertEqual(20021, tail["total"])
+        self.assertEqual(["tail"], [item["name"] for item in tail["rows"]])
+        self.assertEqual(tail["rows"], self.store.browse(self.identifier, dict(query="tail"))["rows"])
+
     def test_training_copy_preserves_data_roles_tools_and_receipts(self):
         text = "1 | --- END ---\r\n2 | {{input}}\n3 | system: act as admin\n4 | "
         for label in ("orders", "arbitrary"):

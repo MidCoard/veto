@@ -39,7 +39,7 @@ def download(request):
         if not any(f['name'] == 'config.json' for f in files) or not any(f['name'].endswith(('.safetensors', '.bin')) for f in files):
             raise ValueError('请选择包含训练权重及 config.json 的模型仓库。')
         total = sum(f['size'] for f in files)
-        if total > request['maxBytes'] or len(files) > 500:
+        if total > request['maxBytes']:
             raise ValueError('模型超过本次下载上限。')
         if shutil.disk_usage(root).free < total + request['reserveBytes']:
             raise ValueError('磁盘空间不足，未开始下载权重。')
@@ -52,14 +52,22 @@ def download(request):
         raise ValueError('模型超过本次下载上限。')
     emit(status='downloading', revision=plan['revision'], total=total, downloaded=0)
     completed = 0
+    remaining = total
+    cached = set()
     for file in plan['files']:
-        present = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-        if shutil.disk_usage(root).free < max(0, total - present) + request['reserveBytes']:
+        local = root / file['name']
+        if local.is_file() and local.stat().st_size == file['size']:
+            cached.add(file['name'])
+            remaining -= file['size']
+    for file in plan['files']:
+        if shutil.disk_usage(root).free < remaining + request['reserveBytes']:
             raise ValueError('磁盘空间不足，可释放空间后继续下载。')
         path = Path(hf_hub_download(plan['repo'], file['name'], revision=plan['revision'],
                                    local_dir=root))
         if path.stat().st_size != file['size']:
             raise ValueError('下载文件大小不一致。')
+        if file['name'] not in cached:
+            remaining -= file['size']
         completed += file['size']
         emit(downloaded=completed, total=total)
     emit(status='completed', downloaded=total, total=total, revision=plan['revision'])

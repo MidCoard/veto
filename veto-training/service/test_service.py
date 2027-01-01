@@ -321,6 +321,8 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(persisted["assets"], self.manager.state["assets"])
 
     def test_download_pause_resume_and_register(self):
+        self.manager.downloads.rows.extend(dict(id=str(i), repo="old/model", requestedRevision="main",
+                                               status="completed", registered=True) for i in range(100))
         row = self.action("downloads/create", repo="org/model", revisionName="main", token="hf_testing")
         worker = self.manager.downloads.worker
         self.assertEqual("hf_testing", worker.args[2]["HF_TOKEN"])
@@ -517,16 +519,16 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(self.profile.exists())
 
     def test_asset_formats_and_references(self):
-        from assets import describe, register
+        from assets import describe_assets, register
         self.custom_settings()
         model = register(self.root, [], {"kind":"model", "name":"Base", "path":"base-model"})
-        row = describe(model, [("tasks", "Task", {"base.model":model["path"]})])
+        row, = describe_assets([model], [("tasks", "Task", {"base.model":model["path"]})])
         self.assertTrue(row["trainable"])
         self.assertEqual(["Task"], row["tasks"])
         gguf = self.root / "model.gguf"
         gguf.write_bytes(b"GGUFfixture")
         model = register(self.root, [], {"kind":"model", "name":"Inference", "path":str(gguf)})
-        self.assertFalse(describe(model, [])["trainable"])
+        self.assertFalse(describe_assets([model], [])[0]["trainable"])
         invalid = self.root / "invalid.jsonl"
         invalid.write_text('{"text":"unsupported"}', encoding="utf-8")
         with self.assertRaises(ValueError):
@@ -812,6 +814,33 @@ class ServiceTest(unittest.TestCase):
         settings["early.stopping.patience"] = "-1"
         with self.assertRaises(ValueError):
             self.action("profiles/" + profile["id"] + "/update", name="Invalid policy", settings=settings)
+
+    def test_all_exports_are_registered_beyond_previous_catalog_and_output_limits(self):
+        from assets import entry, include_references, register, record_count
+        assets = [entry(self.root / str(i), "model") for i in range(200)]
+        self.manager.state["assets"] = assets
+        sample = self.root / "large.jsonl"
+        sample.write_bytes(b'{"instruction":"x","output":"ok"}\n' * 200001)
+        self.assertEqual(200001, record_count(sample))
+        assets.append(register(self.root, assets, dict(kind="dataset", name="Long", path=str(sample))))
+        self.assertEqual(202, len(include_references(self.root, assets, {"base.model": "renamed"})))
+        run = self.start()
+        output = Path(run["output"])
+        (output / "gguf").mkdir(parents=True)
+        for i in range(12):
+            (output / "gguf" / f"variant-{i}.gguf").write_bytes(b"GGUFfixture")
+        self.manager.worker.code = 0
+        self.manager.tick()
+        self.assertEqual(12, len(run["artifacts"]))
+        linked = [a["path"] for a in self.manager.snapshot()["assets"] if run["id"] in a["runs"]]
+        self.assertTrue(set(run["artifacts"]) <= set(linked))
+
+    def test_all_complete_resumable_checkpoints_are_listed_in_step_order(self):
+        for i in range(1, 8):
+            checkpoint = self.root / f"checkpoint-{i}"
+            checkpoint.mkdir()
+            atomic_json(checkpoint / "complete.json", {"optimization_finished": i == 7})
+        self.assertEqual([f"checkpoint-{i}" for i in range(6, 0, -1)], checkpoints(self.root))
 
     def test_completed_models_registered_and_visible_on_run(self):
         run = self.start()
@@ -1151,7 +1180,8 @@ class ServiceTest(unittest.TestCase):
             {"type":"runtime_diagnostic", "kind":"windows_driver_event", "provider":"nvlddmkm",
              "event_id":153, "record_id":101, "message":"injected driver event", "optimizer_step":4},
             {"type":"step_start", "step":4}]
-        self.manager.worker.progress('prefix ' + ''.join(json.dumps(record) for record in records) + ' suffix')
+        prefix = '{"type":"step_complete","step":2}' * 65
+        self.manager.worker.progress('prefix ' + prefix + ''.join(json.dumps(record) for record in records) + ' suffix')
         self.manager.tick()
         self.assertEqual(records[1], run["diagnostic"])
         self.assertEqual(3, run["progress"]["completed_step"])

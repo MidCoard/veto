@@ -58,7 +58,8 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
           {report?.status === 'invalid' ? '无法读取评估报告，请检查文件格式和指标。' :
             report?.status === 'unavailable' ? '评估报告对应的模型不可用，已隐藏评估指标。' :
             quality?.status === 'completed' ? `在同一组 ${quality.total / 2} 条独立样本上比较导出模型与基座模型。` :
-            quality?.status === 'running' ? `独立样本评估进行中 · ${quality.completed} / ${quality.total} 次（含基座对照）` :
+            quality?.status === 'running' ? <span class="inline-facts"><span>独立样本评估进行中</span>
+              <span>{quality.completed} / {quality.total} 次（含基座对照）</span></span> :
               quality?.status === 'failed' ? (exported ? '导出模型评估已完成，基座对照中断。' : '独立样本评估中断，暂时没有完整结果。') :
                 '本次运行没有可用的独立评估报告。'}
         </p>

@@ -1,4 +1,6 @@
-import {FAlert, FButton, FCombobox, FDialog, FDisclosure, FInput, FPageControls, FProgress, FSelect, FTag} from '@focess/ui';
+import {FAlert, FButton, FCombobox, FDialog, FInput, FPageControls, FProgress, FSelect, FTag} from '@focess/ui';
+import SampleCounts from './SampleCounts';
+import TrainerDisclosure from './TrainerDisclosure';
 import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
 import {useRecordList} from './recordList';
 import {action, formats, readActionResponse, type Dataset, type Snapshot} from './api';
@@ -327,7 +329,7 @@ export default defineComponent((props: Props) => {
       </td>
       <td class="dataset-file-meta" role="cell">
         <span class="dataset-column-label" aria-hidden="true">划分</span>
-        <FSelect label={`划分 · ${item.name}`} srOnlyLabel size="sm" modelValue={item.split} options={splitOptions} disabled={blocked.value || archived.value}
+        <FSelect label={`${item.name} 的划分`} srOnlyLabel size="sm" modelValue={item.split} options={splitOptions} disabled={blocked.value || archived.value}
           onUpdate:modelValue={value => void mutate('split', {sample: item.id, split: value})}/>
       </td>
       <td class="dataset-file-meta" role="cell">
@@ -459,15 +461,16 @@ export default defineComponent((props: Props) => {
             <div class="row">
               <div class="grow">
                 <h3>工具定义</h3>
-                <div class="muted">{toolGroups.value.length} 个定义 · {toolGroups.value.reduce((sum, group) => sum + group.count, 0).toLocaleString('zh-CN')} 条引用</div>
+                <div class="muted inline-facts"><span>{toolGroups.value.length.toLocaleString('zh-CN')} 个定义</span>
+                  <span>{toolGroups.value.reduce((sum, group) => sum + group.count, 0).toLocaleString('zh-CN')} 条引用</span></div>
               </div>
               <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'create'; }}>添加定义</FButton>
               {toolGroups.value.length > 0 && <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'edit'; }}>编辑定义</FButton>}
             </div>
             <div class="dataset-definitions">
-              {toolGroups.value.map(group => <FDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
+              {toolGroups.value.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
                 <pre translate="no">{JSON.stringify(group.function, null, 2)}</pre>
-              </FDisclosure>)}
+              </TrainerDisclosure>)}
             </div>
           </div>}
           <div class="grid-2">
@@ -476,7 +479,7 @@ export default defineComponent((props: Props) => {
             <FSelect label="划分" modelValue={filter.value || allSplits} options={filterOptions} disabled={pending.value}
               onUpdate:modelValue={value => { filter.value = value === allSplits ? '' : value; page.value = 0; }}/>
           </div>
-          {browse && <div class="muted">训练 {count.format(browse.counts.train)} · 验证 {count.format(browse.counts.validation)} · 测试 {count.format(browse.counts.test)}{browse.disabled ? ` · 已停用 ${count.format(browse.disabled)}` : ''}</div>}
+          {browse && <div class="muted inline-facts"><SampleCounts {...browse.counts} disabled={browse.disabled}/></div>}
           {busy.value && <FProgress aria-label="正在处理数据集"/>}
           <div class="panel stack" aria-busy={loading.value}>
             <div class="dataset-table-scroll" tabindex={0} role="region" aria-label="数据集文件表格">

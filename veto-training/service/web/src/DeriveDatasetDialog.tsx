@@ -1,9 +1,9 @@
 import { FAlert, FButton, FDialog, FInput } from '@focess/ui';
+import SampleCounts from './SampleCounts';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch, type PropType } from 'vue';
 import { action, ApiError, type Snapshot } from './api';
 
 const inputSlot = '{{input}}';
-const count = new Intl.NumberFormat('zh-CN');
 type Configuration = { datasetRevision: number; name: string; template: string; instruction: string };
 type Preview = { system: string; user: string; counts: { train: number; validation: number } };
 type Field = 'name' | 'template' | 'instruction';
@@ -149,7 +149,7 @@ export default defineComponent({
           {requestError.value && <FAlert tone="danger" aria-live="polite">{requestError.value}</FAlert>}
           {confirmed.value && sample && <section class="stack" aria-label="训练副本预览">
             <h3>首条派生样本</h3>
-            <p role="status">训练集 {count.format(sample.counts.train)} 条 · 验证集 {count.format(sample.counts.validation)} 条</p>
+            <p role="status" class="inline-facts"><SampleCounts {...sample.counts}/></p>
             <div><h4>系统消息</h4><pre class="sample-json sample-raw" role="region" aria-label="系统消息" translate="no">{sample.system}</pre></div>
             <div><h4>用户消息</h4><pre class="sample-json sample-raw" role="region" aria-label="用户消息" translate="no">{sample.user}</pre></div>
           </section>}

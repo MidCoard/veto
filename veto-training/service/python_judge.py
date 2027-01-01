@@ -149,14 +149,14 @@ def check_reference(result):
     if not isinstance(result, dict):
         raise JudgeError("reference 必须返回字典。")
     values = result.get("expectedValues")
-    if not isinstance(values, list) or len(values) > 10_000 or not all(isinstance(v, str) for v in values):
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
         raise JudgeError("expectedValues 必须是字符串数组。")
     if "referenceError" in result and (not isinstance(result["referenceError"], str)
                                        or len(result["referenceError"]) > 500 or "referenceCalls" in result):
         raise JudgeError("请检查参考调用的错误说明。")
     if "referenceCalls" in result:
         calls = result["referenceCalls"]
-        if not isinstance(calls, list) or len(calls) > 10_000:
+        if not isinstance(calls, list):
             raise JudgeError("referenceCalls 必须是工具调用数组。")
         for call in calls:
             function = call.get("function") if isinstance(call, dict) else None
@@ -172,8 +172,8 @@ def reference(judge, prepared):
 
 
 def validate_items(items, size):
-    if not isinstance(items, list) or len(items) > 10_000:
-        raise JudgeError("比较项数量超出限制。")
+    if not isinstance(items, list):
+        raise JudgeError("比较项必须是数组。")
     used = set()
     for item in items:
         if not isinstance(item, dict) or not {"outcome", "error", "value"} <= item.keys() <= {

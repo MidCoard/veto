@@ -35,6 +35,12 @@ def native(source, calls, system="Dataset instructions", answer=""):
 
 
 class EvaluationEngineTest(unittest.TestCase):
+    def test_many_tools_still_require_distinct_names(self):
+        definitions = [tool(f"lookup_{i}") for i in range(65)]
+        validate(plan("calls", definitions))
+        with self.assertRaisesRegex(ValueError, "重复"):
+            validate(plan("calls", [*definitions, definitions[-1]]))
+
     def test_intermediate_receipts_are_tool_settings_even_for_answer_judges(self):
         for kind in ("exact", "contains", "json"):
             for name in ("lookup", "read_inventory"):

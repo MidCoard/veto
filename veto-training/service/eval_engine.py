@@ -56,8 +56,8 @@ def equal_json(left, right):
 
 
 def validate_tool_definitions(definitions):
-    if not isinstance(definitions, list) or len(definitions) > 64:
-        raise ValueError("工具定义必须是数组，且最多 64 项。")
+    if not isinstance(definitions, list):
+        raise ValueError("工具定义必须是数组。")
     names = set()
     for definition in definitions:
         function = definition.get("function") if isinstance(definition, dict) else None

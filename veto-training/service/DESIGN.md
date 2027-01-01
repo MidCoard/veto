@@ -112,7 +112,11 @@ An independent paired quality-evaluation.json uses the exported and baseline sam
 
 A new task uses its chosen host template for Python, conversion, timeout and artifact naming. Editing uses the saved recipe. Only the current trusted template supplies optional preflight.output.fields and preflight.group.field constraints. Preflight and start share the same validation. A registered dataset can be offered for editing only when both split paths and the export manifest identify it. Keep the existing snapshot until the user explicitly changes the binding.
 
-Creating a task, starting a run and restoring a history entry have no count quota. Storage and execution restrictions still apply. Model references identify each run by its immutable ID. The model and task views render the same run records, including the saved name, status and time.
+Catalogs and histories have no item-count quotas. Creating, deriving, registering and restoring records use the same storage and execution checks regardless of list size. Pagination limits each response without dropping later matches. Every eligible checkpoint, exported model and validation result is included. The dataset manifest and individual records retain their byte budgets.
+
+The evaluation snapshot determines the number of rows. Progress cannot move backwards or change that total. A report must contain exactly the declared number of rows. File, model context, inference turn, time and sandbox budgets still apply.
+
+Model references identify each run by its immutable ID. The model and task views render the same run records, including the saved name, status and time.
 
 Only archived managed datasets can be purged. POST datasets/{id}/purge requires a matching service revision, datasetRevision and confirmed=true. Block active use and references from tasks, frozen runs, saved plans and other registered sources. Verify file ownership before detaching the directory. Persist deletion intent bound to that directory before renaming it. Remove obsolete registrations, then remove the detached tree. Pending cleanup remains distinct from success and can resume after restart. External originals and stored reports are outside the deletion boundary.
 
