@@ -272,6 +272,25 @@ class ScriptPluginTest {
     }
 
     @Test
+    void drainsProcessErrorsWhileWaitingForEachResponse(@TempDir @NonNull Path root)
+            throws Exception {
+        copy(root);
+        behavior(
+                root,
+                """
+                await new Promise(resolve => process.stderr.write('x'.repeat(262144), resolve));
+                result = [...request.params.arguments.text].length;
+                """);
+        try (var plugin = load(root, node(), Duration.ofSeconds(5))) {
+            var tool = plugin.tools().getFirst();
+            for (String text : List.of("abc", "😀")) {
+                var response = plugin.invoke(tool, JSON.createObjectNode().put("text", text));
+                assertEquals(text.codePointCount(0, text.length()), response.asInt());
+            }
+        }
+    }
+
+    @Test
     void invokesPersistentWorkerAndPinsCode(@TempDir @NonNull Path root) throws Exception {
         copy(root);
         var plugin = load(root, node(), Duration.ofSeconds(3));

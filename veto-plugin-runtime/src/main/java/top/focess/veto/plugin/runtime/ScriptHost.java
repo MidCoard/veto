@@ -1,14 +1,25 @@
 package top.focess.veto.plugin.runtime;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import java.io.*;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
-import java.nio.file.*;
-import java.util.*;
-import java.util.concurrent.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
-import org.jspecify.annotations.*;
+import org.jspecify.annotations.NonNull;
 
 /**
  * One lazy Node process per manager. Trusted plugins share a heap; this is not a sandbox.
@@ -96,7 +107,10 @@ public final class ScriptHost implements AutoCloseable {
             }
         }
         // Plugin stderr may contain credentials. Report its size, never its payload.
-        Thread.ofVirtual()
+        // A blocking process pipe can occupy the last virtual-thread carrier indefinitely.
+        // Keep this drain independent of both callers and the serialized exchange.
+        Thread.ofPlatform()
+                .daemon()
                 .name("script-host-stderr")
                 .start(
                         () -> {
@@ -271,7 +285,8 @@ public final class ScriptHost implements AutoCloseable {
                                     .set("params", params));
             if (request.length > ScriptPlugin.MAX_FRAME)
                 throw new IOException("Plugin request exceeds limit");
-            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var factory = Thread.ofPlatform().daemon().name("script-host-exchange").factory();
+            try (var executor = Executors.newSingleThreadExecutor(factory)) {
                 var future =
                         executor.submit(
                                 () -> {
