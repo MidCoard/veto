@@ -4,7 +4,9 @@ import json
 import re
 
 from eval_engine import TEXT_JUDGES
-from paging import positive
+from paging import positive, sql_page
+from report_store import CASE_SOURCE, REPORT_ORDER, indexed_report, lock_reports, projected_case, refresh_reports
+from store import database
 
 BASE_FILTERS = ("all", "failed")
 DETAIL_FILTERS = ("missed", "extra", "invalid", "duplicate", "incomplete")
@@ -22,16 +24,19 @@ def effective_judge(judge):
     return {key: judge[key] for key in ("kind", *fields)}
 
 
-def comparison_issue(base, report):
+def comparison_issue(db, base_file, base, file, report):
     if base["status"] != "completed":
         return "无法读取基准报告，请重新选择。"
     old_plan, plan = base.get("plan"), report.get("plan")
     if not old_plan or not plan:
         return "历史报告缺少评测方案，无法对比。"
     old_judge, judge = old_plan["judge"], plan["judge"]
-    if (base["datasetSha256"] != report["datasetSha256"] or len(base["cases"]) != len(report["cases"])
-            or old_judge["kind"] != "python" and any(
-                old["expected"] != row["expected"] for old, row in zip(base["cases"], report["cases"]))):
+    if (base["datasetSha256"] != report["datasetSha256"] or base["rows"] != report["rows"]
+            or old_judge["kind"] != "python" and db.execute("""
+                SELECT 1 FROM report_cases AS older JOIN report_cases AS newer USING (number)
+                WHERE older.filename = %s AND newer.filename = %s AND older.expected <> newer.expected
+                LIMIT 1
+            """, (base_file["filename"], file["filename"])).fetchone()):
         return "测试数据或标注不同，无法逐行对比。"
     if json.dumps(old_plan["renderer"], sort_keys=True) != json.dumps(plan["renderer"], sort_keys=True):
         return "输入格式不同，无法对比。"
@@ -47,21 +52,21 @@ def comparison_issue(base, report):
     return ""
 
 
-def summarize(cases):
-    totals = dict(matched=0, compared=0, hit=0, calls=0, expected=0, passed=0,
-                  automaticPassed=0, overridden=0, differentVerdict=False)
-    for row in cases:
-        totals["matched"] += row["matched"]
-        totals["passed"] += row["passed"]
-        totals["automaticPassed"] += row["automaticPassed"]
-        overridden = row["passed"] != row["automaticPassed"]
-        totals["overridden"] += overridden
-        totals["differentVerdict"] |= overridden or (row["matched"] and not row["automaticPassed"])
-        if row.get("compared", True):
-            totals["compared"] += 1
-            for key in ("hit", "calls", "expected"):
-                totals[key] += row[key]
-    return totals
+def summarize(db, filename):
+    return db.execute(f"""
+        SELECT count(*) FILTER (WHERE item.matched) AS matched,
+               count(*) FILTER (WHERE item.compared) AS compared,
+               coalesce(sum(item.hit) FILTER (WHERE item.compared), 0) AS hit,
+               coalesce(sum(item.calls) FILTER (WHERE item.compared), 0) AS calls,
+               coalesce(sum(item.expected) FILTER (WHERE item.compared), 0) AS expected,
+               count(*) FILTER (WHERE effective.passed) AS passed,
+               count(*) FILTER (WHERE automatic.automatic_passed) AS "automaticPassed",
+               count(*) FILTER (WHERE effective.passed <> automatic.automatic_passed) AS overridden,
+               coalesce(bool_or(effective.passed <> automatic.automatic_passed
+                       OR item.matched AND NOT automatic.automatic_passed), FALSE) AS "differentVerdict"
+        {CASE_SOURCE}
+        WHERE item.filename = %s
+    """, (filename,)).fetchone()
 
 
 def exact_row(row_text, rows):
@@ -74,26 +79,46 @@ def exact_row(row_text, rows):
     return 0
 
 
-def filtered_rows(cases, base, *, text_judge, filter_name, row_text):
-    filters = dict.fromkeys(BASE_FILTERS if text_judge else BASE_FILTERS + DETAIL_FILTERS, 0)
-    if base is not None:
-        filters.update(dict.fromkeys(CHANGE_FILTERS, 0))
-    selected = []
-    exact = exact_row(row_text, len(cases))
-    for number, row in enumerate(cases, 1):
-        matches = {"all": True, "failed": not row["passed"]}
-        if not text_judge:
-            matches.update(missed=row.get("compared", True) and row["hit"] < row["expected"],
-                           extra=row["extra"] > 0, invalid=row["invalid"] > 0, duplicate=row["duplicate"] > 0,
-                           incomplete=not row["completed"])
-        if base is not None:
-            was_matched = base[number - 1]["matched"]
-            matches.update(gained=row["matched"] and not was_matched, lost=not row["matched"] and was_matched)
-        for key, match in matches.items():
-            filters[key] += match
-        if number == exact or exact is None and matches.get(filter_name, False):
-            selected.append(number)
-    return selected, filters
+def page_rows(db, filename, baseline, *, text_judge, filter_name, row_number, page, size):
+    filters = {"all": "TRUE", "failed": "NOT effective.passed"}
+    if not text_judge:
+        filters.update(missed="item.compared AND item.hit < item.expected", extra="item.extra > 0",
+                       invalid="item.invalid > 0", duplicate="item.duplicate > 0", incomplete="NOT item.completed")
+    source, args = CASE_SOURCE, ()
+    if baseline is not None:
+        source += " JOIN report_cases AS base ON base.filename = %s AND base.number = item.number"
+        args = (baseline,)
+        filters.update(gained="item.matched AND NOT base.matched", lost="NOT item.matched AND base.matched")
+    source += " WHERE item.filename = %s"
+    args += (filename,)
+    predicate, row_args = (("item.number = %s", (row_number,)) if row_number is not None
+                           else (filters.get(filter_name, "FALSE"), ()))
+    counts = ", ".join(f'count(*) FILTER (WHERE {test}) AS "{key}"' for key, test in filters.items())
+    totals = db.execute(f"SELECT {counts}, count(*) FILTER (WHERE {predicate}) AS total {source}",
+                        row_args + args).fetchone()
+    total = totals.pop("total")
+    page = min(page, max(1, (total + size - 1) // size))
+    rows = db.execute(f"""
+        SELECT item.number, item.counts, item.matched, automatic.automatic_passed, automatic.unmet, effective.passed
+        {source} AND ({predicate})
+        ORDER BY item.number LIMIT %s OFFSET %s
+    """, args + row_args + (size, (page - 1) * size)).fetchall()
+    return dict(page=page, size=size, total=total, filters=totals,
+                cases=[dict(projected_case(row), number=row["number"]) for row in rows])
+
+
+def report_menu(root, params):
+    with database(root).transaction() as db:
+        lock_reports(db)
+        refresh_reports(db, root)
+        latest = db.execute(f"""
+            SELECT report_id FROM report_files WHERE state = 'completed' ORDER BY {REPORT_ORDER} LIMIT 1
+        """).fetchone()
+        result = sql_page(db, params, source="report_files", key="report_id", search="menu_search",
+                          order=REPORT_ORDER, where="state = 'completed'", search_array=True,
+                          fields='report_id AS "reportId", row_count AS rows, model, menu_name AS name',
+                          project=lambda row: dict(row, name=json.loads(row["name"])))
+        return dict(result, latestReportId=latest["report_id"] if latest else "")
 
 
 def report_page(review, *, report_id=None, baseline_id=None, filter_name="all", row_text="", page=1, size=10):
@@ -102,24 +127,23 @@ def report_page(review, *, report_id=None, baseline_id=None, filter_name="all", 
         raise ValueError("评测明细分页参数无效。")
     if filter_name not in FILTERS:
         raise ValueError("评测明细筛选条件无效。")
-    result = review.report(report_id)
-    if result["status"] != "completed":
-        return result
-    report = dict(result)
-    cases = report.pop("cases")
-    base_cases = None
-    if baseline_id and baseline_id != report["reportId"]:
-        base = review.report(baseline_id)
-        issue = comparison_issue(base, result)
-        report["comparison"] = {"issue": issue}
-        if not issue:
-            base_cases = base["cases"]
-            report["comparison"]["summary"] = summarize(base_cases)
-    text_judge = report.get("plan", {}).get("judge", {}).get("kind") in TEXT_JUDGES
-    selected, filters = filtered_rows(cases, base_cases, text_judge=text_judge, filter_name=filter_name,
-                                     row_text=row_text.strip())
-    total = len(selected)
-    page = min(page, max(1, (total + size - 1) // size))
-    start = (page - 1) * size
-    return dict(report, rows=len(cases), page=page, size=size, total=total, filters=filters, summary=summarize(cases),
-                cases=[dict(cases[number - 1], number=number) for number in selected[start:start + size]])
+    with database(review.root).transaction() as db:
+        lock_reports(db)
+        file, report = indexed_report(db, review.root, report_id)
+        if report["status"] != "completed":
+            return report
+        review.set_review_metadata(db, report)
+        baseline = None
+        if baseline_id and baseline_id != report["reportId"]:
+            base_file, base = indexed_report(db, review.root, baseline_id)
+            if base["status"] == "completed":
+                review.set_review_metadata(db, base)
+            issue = comparison_issue(db, base_file, base, file, report)
+            report["comparison"] = {"issue": issue}
+            if not issue:
+                baseline = base_file["filename"]
+                report["comparison"]["summary"] = summarize(db, baseline)
+        text_judge = report.get("plan", {}).get("judge", {}).get("kind") in TEXT_JUDGES
+        result = page_rows(db, file["filename"], baseline, text_judge=text_judge, filter_name=filter_name,
+                           row_number=exact_row(row_text.strip(), report["rows"]), page=page, size=size)
+        return dict(report, **result, summary=summarize(db, file["filename"]))

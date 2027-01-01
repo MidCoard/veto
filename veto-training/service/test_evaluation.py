@@ -11,7 +11,8 @@ from evaluation import Evaluation, update_progress
 from datasets import Datasets
 from eval_worker import score
 from evaluation_plans import EvaluationPlans
-from selection_report import report_list, selection_report, TemporaryDetails, verified_targets
+from report_pages import report_menu, report_page
+from selection_report import selection_report, TemporaryDetails, verified_targets
 from selection_review import SelectionReview
 from test_eval_engine import call, native, plan, response, tool
 
@@ -82,15 +83,47 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(report, selection_report(self.root))
         self.assertEqual(details, review.case(report["reportId"], 1))
 
+    def test_plan_paging_uses_saved_versions_across_restart_and_literal_search(self):
+        plans = [self.store.save(dict(self.plan, id="", revision=0, name=f"Straße %{index}")) for index in range(8)]
+        reopened = EvaluationPlans(self.root, self.root, self.store.datasets, lambda **kwargs: None)
+        page = reopened.menu(dict(page=2, q="STRASSE %", selected=plans[0]["id"]))
+        self.assertEqual([plans[1], plans[0]], page["items"])
+        self.assertEqual((9, 8, 2, 2), (page["count"], page["total"], page["page"], page["selectedPage"]))
+        self.assertEqual(plans[0], page["selected"])
+        updated = reopened.save(dict(plans[0], name="Different name"))
+        self.assertEqual(updated, reopened.menu({})["items"][0])
+        with self.assertRaisesRegex(ValueError, "版本"):
+            self.store.save(plans[0])
+        with self.assertRaisesRegex(ValueError, "版本"):
+            self.store.snapshot(plans[0]["id"], plans[0]["revision"])
+        self.assertTrue(reopened.uses_dataset(self.plan["dataset"]))
+
+    def test_migrated_plan_keeps_tool_schema_order_and_original_file(self):
+        directory = TemporaryDirectory(dir=os.environ.get("VETO_TEST_TMP"))
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        legacy = root / "evaluation-plans.json"
+        tools = dict(mode="custom", definitions=[tool("forecast")])
+        saved = dict(self.plan, id="known", tools=tools)
+        before = json.dumps([saved], ensure_ascii=False)
+        legacy.write_text(before, encoding="utf-8")
+        migrated = EvaluationPlans(root, root, self.store.datasets, lambda **kwargs: None)
+        plan_read = migrated.get("known", saved["revision"])
+        self.assertEqual(json.dumps(tools), json.dumps(plan_read["tools"]))
+        self.assertEqual(before, legacy.read_text(encoding="utf-8"))
+        legacy.write_text("[]", encoding="utf-8")
+        reopened = EvaluationPlans(root, root, self.store.datasets, lambda **kwargs: None)
+        self.assertEqual(saved, reopened.get("known", saved["revision"]))
+
     def test_launch_uses_only_registered_model_and_saved_plan_then_commits_on_success(self):
         self.assertEqual({"status": "idle"}, self.job.snapshot())
-        env = {"OMP_NUM_THREADS": "1"}
+        env = {"OMP_NUM_THREADS": "1", "veto_trainer_dsn": "fixture-database-connection"}
         self.job.start(self.asset, env, self.snapshot)
         child = self.job.child
         self.assertTrue(child.options["backend"])
         self.assertEqual(10_000_000_000, child.options["memory_limit"])
         self.assertEqual(self.root, child.cwd)
-        self.assertEqual(env, child.env)
+        self.assertEqual({"OMP_NUM_THREADS": "1"}, child.env)
         self.assertEqual(Path(sys.executable).resolve(), Path(child.command[0]))
         self.assertEqual([str(self.job.verifier), "--model", str(self.model), "--snapshot", str(self.job.input),
                           "--executable", str(self.job.executable), "--staged-report", str(self.job.pending),
@@ -104,7 +137,7 @@ class EvaluationTest(unittest.TestCase):
                          self.job.snapshot())
         score(self.snapshot, self.model, self.job.pending, lambda *_: response("positive"), self.job.transfer)
         self.job.tick()
-        self.assertEqual([], report_list(self.root))
+        self.assertEqual([], report_menu(self.root, {})["items"])
         child.code = 0
         self.job.tick()
         self.assertTrue(child.closed)
@@ -118,7 +151,10 @@ class EvaluationTest(unittest.TestCase):
         source.write_bytes(b'{"instruction":"Classify","input":"Good","output":"positive"}\n' * 10000)
         dataset = self.plan["dataset"]
         self.store.datasets.mutate(dataset, "import", dict(datasetRevision=1, split="test"), source)
-        saved = self.store.save(dict(self.plan, datasetRevision=2, saveDetails=True))
+        with patch.object(self.store.datasets, "metadata", side_effect=AssertionError("preview opened manifest")):
+            updated = dict(self.plan, datasetRevision=2, saveDetails=True)
+            self.assertEqual(10001, self.store.read(updated, 10001)["total"])
+            saved = self.store.save(updated)
         snapshot = self.store.snapshot(saved["id"], saved["revision"])
         self.job.start(self.asset, {}, snapshot)
         self.job.child.options["on_line"]("evaluation-progress 10001/10001")
@@ -127,10 +163,15 @@ class EvaluationTest(unittest.TestCase):
             score(snapshot, self.model, self.job.pending, lambda *_: response("positive"), None)
         self.job.child.code = 0
         self.job.tick()
-        report, = report_list(self.root)
+        report, = report_menu(self.root, {})["items"]
         self.assertEqual(10001, report["rows"])
         review = SelectionReview(self.root, self.root, lambda **kwargs: None)
-        self.assertTrue(review.case(report["reportId"], 10001)["review"]["passed"])
+        report_id = report["reportId"]
+        with patch("report_store.selection_report", side_effect=AssertionError("Warm report must stay indexed")):
+            self.assertTrue(review.case(report_id, 10001)["review"]["passed"])
+            last = report_page(review, report_id=report_id, page=1500)
+            self.assertEqual((1001, 10001), (last["page"], last["total"]))
+            self.assertEqual([10001], [item["number"] for item in last["cases"]])
 
     def test_progress_follows_snapshot_size_and_does_not_move_backwards(self):
         state = dict(status="running", total=123456, processed=0)
@@ -157,7 +198,7 @@ class EvaluationTest(unittest.TestCase):
                 self.assertTrue(child.closed)
                 self.assertFalse(self.job.pending.exists())
                 self.assertFalse(self.job.input.exists())
-                self.assertEqual([], report_list(self.root))
+                self.assertEqual([], report_menu(self.root, {})["items"])
 
     def test_retry_clears_only_managed_staging_and_checks_current_model_file(self):
         self.job.pending.write_text("old staging", encoding="utf-8")
@@ -176,7 +217,7 @@ class EvaluationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.job.start(asset, {}, self.snapshot)
         self.assertFalse(self.job.active)
-        self.assertEqual([], report_list(self.root))
+        self.assertEqual([], report_menu(self.root, {})["items"])
 
     def test_private_results_are_versioned_and_a_changed_plan_cannot_rewrite_previous_decisions(self):
         review = SelectionReview(self.root, self.root, lambda **kwargs: None, self.job.temporary_case)
@@ -186,7 +227,7 @@ class EvaluationTest(unittest.TestCase):
         self.assertNotIn(b"other", self.job.pending.read_bytes())
         self.job.child.code = 0
         self.job.tick()
-        previous = review.report()
+        previous = report_page(review)
         self.assertFalse(previous["cases"][0]["passed"])
         detail = review.case(previous["reportId"], 1)
         self.assertEqual("temporary", detail["retention"])
@@ -210,13 +251,13 @@ class EvaluationTest(unittest.TestCase):
         score(snapshot, self.model, self.job.pending, lambda *_: response("POSITIVE"), self.job.transfer)
         self.job.child.code = 0
         self.job.tick()
-        self.assertEqual(2, len(report_list(self.root)))
-        self.assertTrue(review.report()["cases"][0]["passed"])
-        self.assertEqual(previous, review.report(previous["reportId"]))
+        self.assertEqual(2, report_menu(self.root, {})["count"])
+        self.assertTrue(report_page(review)["cases"][0]["passed"])
+        self.assertEqual(previous, report_page(review, report_id=previous["reportId"]))
         self.assertEqual("expired", review.case(previous["reportId"], 1)["retention"])
         review.save_review(dict(reportId=previous["reportId"], row=1, disposition="pass", revision=0, note=""))
-        self.assertTrue(review.report(previous["reportId"])["cases"][0]["passed"])
-        self.assertEqual(0, review.case(review.report()["reportId"], 1)["review"]["revision"])
+        self.assertTrue(report_page(review, report_id=previous["reportId"])["cases"][0]["passed"])
+        self.assertEqual(0, review.case(report_page(review)["reportId"], 1)["review"]["revision"])
 
     def test_stale_dataset_split_and_snapshot_binding(self):
         self.assertEqual(["positive"], self.store.read(self.plan, 1)["expectedValues"])
@@ -236,7 +277,7 @@ class EvaluationTest(unittest.TestCase):
         self.job.tick()
         self.assertEqual("failed", self.job.snapshot()["status"])
         self.assertFalse(self.job.input.exists())
-        self.assertEqual([], report_list(self.root))
+        self.assertEqual([], report_menu(self.root, {})["items"])
 
     def test_registered_source_does_not_imply_data_provenance(self):
         sample = native("Check tomorrow", [call("forecast", {"day": "tomorrow"})])
@@ -260,7 +301,7 @@ class EvaluationTest(unittest.TestCase):
         self.job.child.code = 0
         self.job.tick()
         review = SelectionReview(self.root, self.root, lambda **kwargs: None, self.job.temporary_case)
-        report = review.report()
+        report = report_page(review)
         self.assertFalse(report["cases"][0]["passed"])
         case = review.case(report["reportId"], 1)
         self.assertIn("tomorrow", case["expectedValues"][0])
@@ -313,8 +354,9 @@ class EvaluationTest(unittest.TestCase):
         self.assertTrue(trial["automaticPassed"])
         saved = self.store.save(settings)
         snapshot = self.store.snapshot(saved["id"], saved["revision"])
-        self.store.save(dict(saved, judge=dict(saved["judge"], source="def judge(case): return False")))
-        changed = self.store.read(self.store.plans()[0], 1, trial=json.dumps(choices))["trial"]
+        updated = self.store.save(dict(saved, judge=dict(saved["judge"], source="def judge(case): return False")))
+        stored = self.store.get(updated["id"], updated["revision"])
+        changed = self.store.read(stored, 1, trial=json.dumps(choices))["trial"]
         self.assertFalse(changed["matched"])
         self.assertEqual(trial["hit"], changed["hit"])
         reference.reset_mock()
@@ -325,7 +367,7 @@ class EvaluationTest(unittest.TestCase):
         self.job.child.code = 0
         self.job.tick()
         review = SelectionReview(self.root, self.root, lambda **kwargs: None, self.job.temporary_case)
-        report = review.report()
+        report = report_page(review)
         self.assertEqual(saved, report["plan"])
         self.assertTrue(report["cases"][0]["passed"])
         self.assertNotIn("private verdict", json.dumps(report))
@@ -366,7 +408,7 @@ class EvaluationTest(unittest.TestCase):
         self.store.datasets.mutate(self.plan["dataset"], "rename", dict(datasetRevision=1, name="Renamed"))
         self.job.close()
         review = SelectionReview(self.root, self.root, lambda **kwargs: None)
-        report = review.report()
+        report = report_page(review)
         self.assertNotIn("Wonderful", json.dumps(report))
         self.assertNotIn("Z" * 100, json.dumps(report))
         case = review.case(report["reportId"], 1)
@@ -392,4 +434,4 @@ class EvaluationTest(unittest.TestCase):
         self.job.tick()
         self.assertEqual("failed", self.job.snapshot()["status"])
         self.assertIsNone(self.job.transfer)
-        self.assertEqual([], report_list(self.root))
+        self.assertEqual([], report_menu(self.root, {})["items"])

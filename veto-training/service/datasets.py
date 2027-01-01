@@ -7,12 +7,15 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import tempfile
 import threading
+from functools import wraps
 from pathlib import Path
 
 from atomic import replace_with_retry
-from paging import paginate
+import dataset_index
+from store import database
 
 SPLITS = ("train", "validation", "test")
 MAX_BYTES = 300_000_000
@@ -212,15 +215,51 @@ def reframe(record, prefix, suffix, instruction):
     messages[0]["content"] += "\n" + instruction
 
 
+def synchronized(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return invoke
+
+
 class Datasets:
-    def __init__(self, root, reserve=lambda size: None):
+    def __init__(self, root, reserve=lambda size: None, *, project_root=None):
         self.root = root
+        self.project_root = project_root if project_root is not None else root
         self.reserve = reserve
         self.jobs = {}
-        self.job_lock = threading.Lock()
+        self.lock = threading.RLock()
         self.stopping = False
-        self.tool_usage = None
-        self.summaries = {}
+        self.index_dirty = set()
+
+    def stage_index(self, db, path, identifier, meta):
+        dataset_index.stage(db, path, identifier, meta, SPLITS, MAX_RECORD, self.signature)
+
+    def publish(self, path, meta, destination=None):
+        identifier = path.name if destination is None else destination.name
+        with database(self.project_root).transaction() as db:
+            self.stage_index(db, path, identifier, meta)
+            write(path / "dataset.json", meta)
+            if destination is not None:
+                path.rename(destination)
+            # If PostgreSQL commit fails or its acknowledgement is lost, keep
+            # the new shards and reconcile this manifest before another read.
+            self.index_dirty.add(identifier)
+        self.index_dirty.discard(identifier)
+
+    def repair_index(self):
+        if not self.index_dirty:
+            return
+        with database(self.project_root).transaction() as db:
+            for identifier in self.index_dirty:
+                path = self.root / identifier
+                if (path / "dataset.json").exists():
+                    actual, meta = self.metadata(identifier)
+                    self.stage_index(db, actual, identifier, meta)
+                else:
+                    db.execute("DELETE FROM managed_datasets WHERE id = %s", (identifier,))
+        self.index_dirty.clear()
 
     def shard(self, records, name, split, enabled):
         chunks, data, count = [], bytearray(), 0
@@ -244,12 +283,15 @@ class Datasets:
                                      split=split, enabled=enabled, records=0, bytes=len(content), content=content)
         return files
 
+    @synchronized
     def recover(self):
         for pending in self.root.glob("derive-*.pending"):
             if re.fullmatch(r"derive-[0-9a-f]{16}\.pending", pending.name):
                 remove_tree(pending)
+        seen = []
         for metadata in self.metadata_files():
             path = self.directory(metadata.parent.name)
+            seen.append(path.name)
             meta = read(metadata)
             if "samples" in meta:
                 groups = {}
@@ -290,6 +332,11 @@ class Datasets:
                 if journal.exists():
                     remove_tree(Path(read(journal)["staging"]))
                     journal.unlink()
+            with database(self.project_root).transaction() as db:
+                self.stage_index(db, path, path.name, read(metadata))
+        with database(self.project_root).transaction() as db:
+            db.execute("DELETE FROM managed_datasets WHERE NOT id = ANY(%s)", (seen,))
+        self.index_dirty.clear()
 
     def replace_shards(self, path, meta, groups, remove=()):
         journal = path / "migration.json"
@@ -370,35 +417,41 @@ class Datasets:
     def metadata_files(self):
         return (path for path in sorted(self.root.glob("*/dataset.json")) if DATASET_ID.fullmatch(path.parent.name))
 
-    def catalog(self, *, with_counts=False):
-        # Managed metadata is atomically replaced. Retain only the menu fields, never files or tools.
-        current, rows = {}, []
-        for path in self.metadata_files():
-            info = path.stat()
-            stamp = (path, info.st_ino, info.st_mtime_ns, info.st_size)
-            entry = self.summaries.get(stamp)
-            if entry is None:
-                meta = read(path)
-                summary = dict(id=path.parent.name, name=meta["name"], format=meta["format"],
-                               revision=meta["revision"], archived=meta.get("archived", False))
-                counts = dict.fromkeys(SPLITS, 0)
-                for item in meta["files"].values():
-                    if item["enabled"]:
-                        counts[item["split"]] += item["records"]
-                entry = summary, counts
-            current[stamp] = entry
-            summary, counts = entry
-            rows.append(dict(summary, counts=counts.copy()) if with_counts else summary.copy())
-        self.summaries = current
-        return rows
+    @synchronized
+    def summary(self, identifier):
+        self.repair_index()
+        with database(self.project_root).transaction() as db:
+            return self.indexed_dataset(db, identifier)
 
+    @synchronized
+    def menu(self, params, extra=()):
+        self.repair_index()
+        with database(self.project_root).transaction() as db:
+            return dataset_index.menu(db, params, extra)
+
+    @synchronized
+    def default_dataset(self, format):
+        self.repair_index()
+        with database(self.project_root).transaction() as db:
+            rows = db.execute(f"""
+                SELECT {dataset_index.DATASET_FIELDS}
+                FROM managed_datasets WHERE NOT archived AND format = %s ORDER BY id LIMIT 2
+                """, (format,)).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
+    @synchronized
     def create(self, name, format):
-        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or format not in ("instruction", "native_tools"):
+        if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or "\0" in name
+                or format not in ("instruction", "native_tools")):
             raise ValueError("请填写名称并选择样本结构。")
         identifier = secrets.token_hex(8)
-        path = self.root / identifier
+        path = self.root / f"derive-{identifier}.pending"
         (path / "files").mkdir(parents=True)
-        write(path / "dataset.json", {"version": 5 if format == "native_tools" else 2, "name": name.strip(), "format": format, "revision": 0, "files": {}, "tools": []})
+        try:
+            self.publish(path, dict(version=5 if format == "native_tools" else 2, name=name.strip(),
+                                    format=format, revision=0, files={}, tools=[]), self.root / identifier)
+        finally:
+            remove_tree(path)
         return identifier
 
     def metadata(self, identifier):
@@ -431,6 +484,7 @@ class Datasets:
         shutil.rmtree(pending)
         intent.unlink()
 
+    @synchronized
     def recover_purges(self, require_unused, detach_references):
         for intent in self.root.glob("purge-*.intent"):
             pending = intent.with_suffix(".pending")
@@ -471,6 +525,7 @@ class Datasets:
                 raise ValueError("无法验证其他数据集的文件引用，请检查数据集存储目录。") from error
         return False
 
+    @synchronized
     def purge(self, identifier, payload, require_unused, detach_references):
         if payload.get("confirmed") is not True:
             raise ValueError("请确认永久删除数据集。")
@@ -514,6 +569,8 @@ class Datasets:
                     raise
         except OSError as error:
             raise ValueError("无法移出数据集，请检查目录权限或关闭占用文件的程序后重试。") from error
+        self.index_dirty.add(identifier)
+        self.repair_index()
         try:
             self.finish_purge(pending, original, volume, detach_references)
         except (OSError, ValueError) as error:
@@ -522,6 +579,7 @@ class Datasets:
                     "message": "数据集已移出归档列表，文件清理尚未完成。请关闭占用文件的程序后重启 Trainer，让服务继续清理。"}
         return {"deleted": True}
 
+    @synchronized
     def snapshot_owner(self, training, validation):
         if training.name != "train.jsonl" or validation.name != "validation.jsonl" or training.parent != validation.parent:
             return None
@@ -537,59 +595,140 @@ class Datasets:
                     return None
             if not all(path.is_file() for path in (manifest, training, validation)):
                 return None
-            exported = read(manifest)
-            counts = exported["counts"]
-            if (exported["dataset"] == identifier and exported["revision"] == int(revision.split("-", 1)[0])
-                    and all(type(counts[split]) is int and counts[split] > 0 for split in ("train", "validation"))):
+            stamp = self.snapshot_stamp(manifest)
+        except (OSError, ValueError):
+            return None
+
+        self.repair_index()
+        with database(self.project_root).transaction() as db:
+            known = db.execute("""
+                SELECT stamp FROM managed_snapshots WHERE dataset = %s AND snapshot = %s
+                """, (identifier, revision)).fetchone()
+            if known and known["stamp"] == stamp:
                 return identifier
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            pass
-        return None
+            try:
+                exported = read(manifest)
+                counts = exported["counts"]
+                verified = (exported["dataset"] == identifier
+                            and exported["revision"] == int(revision.split("-", 1)[0])
+                            and all(type(counts[split]) is int and counts[split] > 0
+                                    for split in ("train", "validation"))
+                            and self.snapshot_stamp(manifest) == stamp)
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                return None
+            if verified:
+                self.index_snapshot(db, identifier, revision, stamp)
+                return identifier
+            return None
 
+    def snapshot_stamp(self, manifest):
+        info = manifest.stat()
+        return f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
+
+    def index_snapshot(self, db, identifier, revision, stamp):
+        db.execute("""
+            INSERT INTO managed_snapshots (dataset, snapshot, stamp) VALUES (%s, %s, %s)
+            ON CONFLICT (dataset, snapshot) DO UPDATE SET stamp = excluded.stamp
+            """, (identifier, revision, stamp))
+
+    @synchronized
     def browse(self, identifier, payload):
-        _, meta = self.metadata(identifier)
+        self.repair_index()
         query = str(payload.get("query", "")).casefold()
-        split = payload.get("split", "")
+        split = payload.get("split", "") or ""
         page = max(0, int(payload.get("page", 0)))
-        rows, counts, disabled = [], dict.fromkeys(SPLITS, 0), 0
-        start, total = page * 20, 0
-        for key, item in meta["files"].items():
-            if item["enabled"]:
-                counts[item["split"]] += item["records"]
-            else:
-                disabled += item["records"]
-            if split and split != item["split"]:
-                continue
-            if query and query not in item["name"].casefold() and query not in key:
-                continue
-            if start <= total < start + 20:
-                rows.append(dict(id=key, name=item["name"], split=item["split"], enabled=item["enabled"],
-                                 records=item["records"], bytes=item["bytes"]))
-            total += 1
-        return dict(rows=rows, total=total, counts=counts, disabled=disabled,
-                    revision=meta["revision"])
+        where = """
+            dataset = %s AND (%s = '' OR split = %s)
+            AND (strpos(search_text, %s) > 0 OR strpos(id, %s) > 0)
+            """
+        args = (identifier, split, split, query, query)
+        with database(self.project_root).transaction() as db:
+            summary = self.indexed_dataset(db, identifier)
+            stats = {field: summary[field] for field in ("counts", "disabled", "revision")}
+            if "\0" in query or not isinstance(split, str) or "\0" in split:
+                return dict(rows=[], total=0, **stats)
+            total = db.execute(f"SELECT count(*) AS total FROM managed_files WHERE {where}", args).fetchone()["total"]
+            start = page * 20
+            rows = db.execute(f"""
+                SELECT id, name, split, enabled, records, bytes FROM managed_files
+                WHERE {where} ORDER BY ordinal, id LIMIT 20 OFFSET %s
+                """, (*args, start)).fetchall() if start < total else []
+        return dict(rows=rows, total=total, **stats)
 
+    @synchronized
+    def preview(self, identifier, revision, split, number, limit):
+        self.repair_index()
+        if self.active_job(identifier):
+            raise ValueError("请等待数据集批量操作完成。")
+        with database(self.project_root).transaction() as db:
+            dataset = self.indexed_dataset(db, identifier)
+            if dataset["archived"] or dataset["revision"] != revision:
+                raise ValueError("数据集已变化，请重新选择数据集。")
+            total = dataset["counts"][split]
+            if not total:
+                raise ValueError("所选划分没有已启用的样本。")
+            if type(number) is not int or not 1 <= number <= total:
+                raise ValueError("预览行号超出范围。")
+            item = db.execute("""
+                SELECT id, records + %s - last_row - 1 AS idx, size FROM (
+                    SELECT id, records, sum(records) OVER (ORDER BY ordinal, id) AS last_row,
+                           sum(bytes) OVER () AS size FROM managed_files
+                    WHERE dataset=%s AND split=%s AND enabled
+                ) files WHERE last_row >= %s ORDER BY last_row LIMIT 1
+                """, (number, identifier, split, number)).fetchone()
+            if not item or item["size"] > limit:
+                raise ValueError("数据文件缺失或划分超过评测容量。")
+            record = self.record(identifier, item["id"], item["idx"])["record"]
+            if "tool_refs" in record:
+                names = record.pop("tool_refs")
+                definitions = {row["name"]: json.loads(row["definition"])
+                               for row in db.execute("""SELECT name, definition FROM managed_tools
+                                                     WHERE dataset=%s AND name=ANY(%s)""", (identifier, names))}
+                if any(name not in definitions for name in names):
+                    raise ValueError("样本引用了不存在的工具。")
+                record["tools"] = [definitions[name] for name in names]
+            return record, total
+
+    @synchronized
     def record(self, identifier, sample, index):
-        path, meta = self.metadata(identifier)
-        if sample not in meta["files"]:
+        self.repair_index()
+        if not isinstance(sample, str):
             raise ValueError("文件不存在。")
-        item = meta["files"][sample]
-        if type(index) is not int or not 0 <= index < item["records"]:
+        if type(index) is not int or not 0 <= index < SHARD_RECORDS:
             raise ValueError("样本序号无效。")
-        records = []
-        with (path / "files" / item["file"]).open("rb") as stream:
-            while len(records) <= index:
-                line = stream.readline(MAX_RECORD + 2)
-                if not line:
-                    break
-                if len(line) > MAX_RECORD + 1:
-                    raise ValueError("单条样本超过 1 MB。")
-                if line.strip():
-                    records.append(json.loads(line))
-        if len(records) <= index:
+        with database(self.project_root).transaction() as db:
+            self.indexed_dataset(db, identifier)
+            item = db.execute("""
+                SELECT f.name, f.filename, f.split, f.enabled, f.records, f.bytes,
+                       substring(o.offsets FROM %s FOR 8) AS offset
+                FROM managed_files f JOIN managed_offsets o ON (f.dataset, f.id) = (o.dataset, o.file_id)
+                WHERE f.dataset = %s AND f.id = %s
+                """, (index * 8 + 1, identifier, sample)).fetchone()
+        if item is None:
+            raise ValueError("文件不存在。")
+        if len(item["offset"]) != 8 or index >= item["records"]:
             raise ValueError("样本序号无效。")
-        return {"name": item["name"], "record": records[index], "index": index, "total": item["records"],
+        position, length = struct.unpack(">II", item["offset"])
+        path = self.directory(identifier) / "files" / item["filename"]
+        if (path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction()
+                or path.stat().st_size != item["bytes"] or length > MAX_RECORD + 1):
+            raise ValueError("数据文件路径无效或内容已变化。")
+        with path.open("rb") as stream:
+            stream.seek(position)
+            raw = stream.read(length)
+        if len(raw) != length:
+            raise ValueError("数据文件内容已变化，请刷新后重试。")
+        return {"name": item["name"], "record": json.loads(raw), "index": index, "total": item["records"],
                 "split": item["split"], "enabled": item["enabled"]}
+
+    def indexed_dataset(self, db, identifier):
+        if not isinstance(identifier, str) or not DATASET_ID.fullmatch(identifier):
+            raise ValueError("数据集 ID 无效。")
+        row = db.execute(f"SELECT {dataset_index.DATASET_FIELDS}, counts, disabled FROM managed_datasets WHERE id = %s",
+                         (identifier,)).fetchone()
+        if row is None:
+            raise ValueError("数据集不存在。")
+        return row
 
     def signature(self, function):
         return hashlib.sha256(json.dumps(function, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -600,54 +739,35 @@ class Datasets:
     def active_job(self, identifier):
         return next((job for job in self.jobs.values() if job["dataset"] == identifier and job["status"] == "running"), None)
 
-    def tool_reference_counts(self, path, meta, definitions):
-        key = (path, meta["revision"])
-        if self.tool_usage is None or self.tool_usage[0] != key:
-            counts = dict.fromkeys(definitions, 0)
-            for item in meta["files"].values():
-                with (path / "files" / item["file"]).open(encoding="utf-8") as stream:
-                    for line in stream:
-                        if not line.strip():
-                            continue
-                        for name in json.loads(line).get("tool_refs", []):
-                            if name not in counts:
-                                raise ValueError(f"样本引用了不存在的工具 {name}。")
-                            counts[name] += 1
-            self.tool_usage = (key, counts)
-        return self.tool_usage[1]
-
+    @synchronized
     def tool_groups(self, identifier, payload):
-        with self.job_lock:
-            path, meta = self.metadata(identifier)
-            definitions = {tool["function"]["name"]: tool["function"] for tool in meta.get("tools", [])}
-            names = sorted(definitions, key=lambda name: (name.casefold(), name))
-            mode = payload.get("mode", "definitions")
-            if mode == "references":
-                exclude = payload.get("exclude", [])
-                if not isinstance(exclude, list) or any(not isinstance(name, str) for name in exclude):
-                    raise ValueError("已选引用必须是工具名称数组。")
-                excluded = set(exclude)
-                return paginate([name for name in names if name not in excluded], payload,
-                                key=lambda name: name, search=lambda name: [name],
-                                project=lambda name: {"value": name, "label": name})
-            if mode != "definitions":
-                raise ValueError("工具列表类型无效。")
+        self.repair_index()
+        mode = payload.get("mode", "definitions")
+        if mode == "references":
+            exclude = payload.get("exclude", [])
+            if not isinstance(exclude, list) or any(not isinstance(name, str) for name in exclude):
+                raise ValueError("已选引用必须是工具名称数组。")
+        elif mode != "definitions":
+            raise ValueError("工具列表类型无效。")
+        active = self.active_job(identifier)
+        if mode == "definitions" and active and payload.get("selected", "") == "":
+            payload = {**payload, "selected": active["signature"]}
+        with database(self.project_root).transaction() as db:
+            meta = self.indexed_dataset(db, identifier)
+            page = dataset_index.tool_page(db, identifier, payload, mode)
+            if mode == "definitions":
+                references = db.execute("""
+                    SELECT coalesce(sum(count), 0)::bigint AS total FROM managed_tools WHERE dataset = %s
+                    """, (identifier,)).fetchone()["total"]
+                page.update(referenceCount=references, activeJob=self.job_view(active) if active else None,
+                            revision=meta["revision"])
+        return page
 
-            counts = self.tool_reference_counts(path, meta, definitions)
-            active = self.active_job(identifier)
-            if active and payload.get("selected", "") == "":
-                payload = {**payload, "selected": active["signature"]}
-
-            def signature(name):
-                return self.signature(definitions[name])
-
-            page = paginate(names, payload, key=signature, search=lambda name: [name],
-                            project=lambda name: {"signature": signature(name), "function": definitions[name],
-                                                  "count": counts[name]})
-            return {**page, "referenceCount": sum(counts.values()),
-                    "activeJob": self.job_view(active) if active else None, "revision": meta["revision"]}
-
+    @synchronized
     def add_tool(self, identifier, payload):
+        self.repair_index()
+        if self.active_job(identifier):
+            raise ValueError("批量定义任务正在执行，请完成后重试。")
         path, meta = self.metadata(identifier)
         if payload.get("datasetRevision") != meta["revision"]:
             raise ValueError("数据集已变化，请刷新后重试。")
@@ -664,10 +784,12 @@ class Datasets:
         self.reserve(64_000_000)
         merge_definitions(meta, [{"type": "function", "function": function}])
         meta["revision"] += 1
-        write(path / "dataset.json", meta)
+        self.publish(path, meta)
         return {"revision": meta["revision"]}
 
+    @synchronized
     def start_bulk(self, identifier, payload):
+        self.repair_index()
         path, meta = self.metadata(identifier)
         if payload.get("datasetRevision") != meta["revision"]:
             raise ValueError("数据集已变化，请刷新后重试。")
@@ -687,33 +809,33 @@ class Datasets:
             raise ValueError("工具定义分组不存在或已变化。")
         if function["name"] != original["name"]:
             raise ValueError("共享定义的工具名称不能修改，以免样本引用失效。")
-        with self.job_lock:
-            if self.stopping:
-                raise ValueError("服务正在停止。")
-            if self.active_job(identifier):
-                raise ValueError("已有批量定义任务正在执行。")
-            self.reserve(64_000_000)
-            job = {"id": secrets.token_hex(8), "dataset": identifier, "signature": signature, "function": function,
-                   "resultSignature": self.signature(function),
-                   "status": "running", "processed": 0, "total": 1, "updated": 0,
-                   "revision": meta["revision"], "error": None, "thread": None}
-            self.jobs[job["id"]] = job
-            job["thread"] = threading.Thread(target=self.run_bulk, args=(job, path, meta), daemon=True,
-                                             name=f"veto-dataset-bulk-{job['id']}")
-            job["thread"].start()
-            return self.job_view(job)
+        if self.stopping:
+            raise ValueError("服务正在停止。")
+        if self.active_job(identifier):
+            raise ValueError("已有批量定义任务正在执行。")
+        self.reserve(64_000_000)
+        job = {"id": secrets.token_hex(8), "dataset": identifier, "signature": signature, "function": function,
+               "resultSignature": self.signature(function),
+               "status": "running", "processed": 0, "total": 1, "updated": 0,
+               "revision": meta["revision"], "error": None, "thread": None}
+        self.jobs[job["id"]] = job
+        job["thread"] = threading.Thread(target=self.run_bulk, args=(job, path, meta), daemon=True,
+                                         name=f"veto-dataset-bulk-{job['id']}")
+        job["thread"].start()
+        return self.job_view(job)
 
+    @synchronized
     def run_bulk(self, job, path, meta):
         try:
             for tool in meta["tools"]:
                 if self.signature(tool["function"]) == job["signature"]:
                     tool["function"] = job["function"]
-                    job["updated"] = 1
                     break
             else:
                 raise ValueError("工具定义已变化，请刷新后重试。")
             meta["revision"] += 1
-            write(path / "dataset.json", meta)
+            self.publish(path, meta)
+            job["updated"] = 1
             job["processed"] = 1
         except BaseException as error:
             job["status"] = "failed"
@@ -721,6 +843,7 @@ class Datasets:
             return
         job["status"] = "completed"
 
+    @synchronized
     def bulk_status(self, payload):
         job = self.jobs.get(payload.get("job"))
         if job is None:
@@ -728,10 +851,11 @@ class Datasets:
         return self.job_view(job)
 
     def close(self):
-        self.stopping = True
-        for job in self.jobs.values():
-            if job["status"] == "running":
-                job["thread"].join(timeout=5)
+        with self.lock:
+            self.stopping = True
+            workers = [job["thread"] for job in self.jobs.values() if job["status"] == "running"]
+        for worker in workers:
+            worker.join(timeout=5)
 
     def derive(self, path, meta, payload, preview):
         template, instruction = payload.get("template"), payload.get("instruction")
@@ -808,15 +932,16 @@ class Datasets:
             if preview:
                 return dict(first, counts=counts)
             self.reserve(32_000_000)
-            write(pending / "dataset.json", dict(version=5, name=name.strip(), format="native_tools",
-                                                 revision=1, files=result, tools=meta["tools"]))
-            pending.rename(self.root / identifier)
+            self.publish(pending, dict(version=5, name=name.strip(), format="native_tools", revision=1,
+                                       files=result, tools=meta["tools"]), self.root / identifier)
             return dict(id=identifier, revision=1)
         finally:
             if not preview:
                 remove_tree(pending)
 
+    @synchronized
     def mutate(self, identifier, operation, payload, source=None):
+        self.repair_index()
         if self.active_job(identifier):
             raise ValueError("批量定义任务正在执行，请完成后重试。")
         path, meta = self.metadata(identifier)
@@ -832,7 +957,7 @@ class Datasets:
                 meta["archived"] = operation == "archive"
             self.reserve(64_000_000)
             meta["revision"] += 1
-            write(path / "dataset.json", meta)
+            self.publish(path, meta)
             return {"revision": meta["revision"]}
         if meta.get("archived"):
             raise ValueError("请先恢复此数据集。")
@@ -941,15 +1066,17 @@ class Datasets:
                 else:
                     raise ValueError("未知文件操作。")
             meta["revision"] += 1
-            write(path / "dataset.json", meta)
+            self.publish(path, meta)
         except BaseException:
-            for file in created:
-                file.unlink(missing_ok=True)
+            if identifier not in self.index_dirty:
+                for file in created:
+                    file.unlink(missing_ok=True)
             raise
         for file in obsolete:
             file.unlink(missing_ok=True)
         return {"revision": meta["revision"]}
 
+    @synchronized
     def export(self, identifier, payload):
         if self.active_job(identifier):
             raise ValueError("批量定义任务正在执行，请完成后重试。")

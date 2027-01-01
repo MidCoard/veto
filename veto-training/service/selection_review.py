@@ -2,17 +2,14 @@
 
 from datetime import datetime, timezone
 import json
-from pathlib import Path
-import re
-from tempfile import NamedTemporaryFile
 
-import eval_engine
-from atomic import replace_with_retry
-from selection_report import archived_input, load_report, selection_report, verified_targets
+from report_store import (DEFAULT_REVIEW, IDENTITY, exact_case, file_stamp, handle_stamp, indexed_report, lock_reports,
+                          projected_case, read_evidence)
+from selection_report import archived_input, verified_targets
+from store import database
 
 
 MAX_HISTORY_BYTES = 2_000_000
-DEFAULT_REVIEW = {"revision": 0, "disposition": "auto", "note": "", "updatedAt": None}
 
 
 def update_fields(payload, current):
@@ -25,63 +22,30 @@ def update_fields(payload, current):
     return {"revision": revision + 1, "note": note, "updatedAt": datetime.now(timezone.utc).isoformat()}
 
 
-def review_for(row, judge, decision):
-    result = eval_engine.verdict(row, judge)
-    if judge["kind"] == "archive" and "archivedPassed" in row:
-        result["automaticPassed"] = row["archivedPassed"]
-        if result["matched"] and not result["automaticPassed"] and not result["unmet"]:
-            result["unmet"].append("historical")
-    disposition = decision["disposition"]
-    passed = result["automaticPassed"] if disposition == "auto" else disposition == "pass"
-    return dict(decision, **result, passed=passed)
-
-
-def latest_review(history, report_id, row):
-    versions = history["reviews"].get(report_id, {}).get(str(row), ())
-    return versions[-1] if versions else DEFAULT_REVIEW
-
-
-def report_judge(report, history):
-    if "plan" in report:
-        return dict(report["plan"]["judge"], revision=report["plan"]["revision"])
-    if not history["judge"]:
-        return dict(kind="archive", revision=0, requireCompletion=False)
-    frozen = history["judge"][-1]
-    outcomes = frozen.get("automaticPassed")
-    if (frozen.get("reportId") != report["reportId"] or not isinstance(outcomes, list)
-            or len(outcomes) != len(report["cases"]) or any(type(x) is not bool for x in outcomes)
-            or type(frozen.get("requireCompletion")) is not bool or type(frozen.get("revision")) is not int):
-        raise ValueError("历史判定与报告不一致，请检查归档记录。")
-    for case, passed in zip(report["cases"], outcomes, strict=True):
-        case["archivedPassed"] = passed
-    return dict(kind="archive", revision=frozen["revision"], requireCompletion=frozen["requireCompletion"])
-
-
-def checked_row(report, report_id, row):
-    if (not isinstance(report_id, str) or not re.fullmatch(r"[a-f0-9]{64}", report_id)
-            or report["status"] != "completed" or report_id != report["reportId"]):
-        raise ValueError("评测报告已变化，请刷新后重试。")
-    if type(row) is not int or not 1 <= row <= len(report["cases"]):
-        raise ValueError("评测行号超出范围。")
-    return report["cases"][row - 1]
+def public_review(row):
+    verdict = {key: value for key, value in projected_case(row).items() if key not in row["counts"]}
+    return dict(row["decision"] or DEFAULT_REVIEW, **verdict)
 
 
 class SelectionReview:
-    """The manager lock serializes reads and writes with report publication."""
+    """Read authorized evidence on demand and persist revision-checked decisions."""
 
     def __init__(self, root, state_dir, reserve, temporary_case=None):
-        self.summaries = {}
         self.temporary_case = temporary_case
         self.root = root
         self.path = state_dir / "selection-review.json"
         self.reserve = reserve
 
-    def history(self):
+    def archived_history(self, expected_stamp):
         try:
-            if self.path.resolve() != self.path:
+            if self.path.resolve() != self.path or self.path.is_symlink():
                 raise ValueError("Unexpected judge history path")
             with self.path.open("rb") as stream:
+                if json.dumps(file_stamp(handle_stamp(self.path, stream))) != expected_stamp:
+                    raise ValueError("Changed judge history")
                 data = stream.read(MAX_HISTORY_BYTES + 1)
+                if json.dumps(file_stamp(handle_stamp(self.path, stream))) != expected_stamp:
+                    raise ValueError("Changed judge history")
             if len(data) > MAX_HISTORY_BYTES:
                 raise ValueError("Judge history exceeds its size limit")
             contents = json.loads(data)
@@ -90,47 +54,77 @@ class SelectionReview:
                 raise ValueError("Invalid judge history")
             return contents
         except FileNotFoundError:
-            return {"version": 1, "judge": [], "reviews": {}}
+            if not expected_stamp:
+                return {"version": 1, "judge": [], "reviews": {}}
+            raise ValueError("无法读取评测判定记录。") from None
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             raise ValueError("无法读取评测判定记录。") from None
 
-    def save(self, history):
-        data = json.dumps(history, ensure_ascii=False, separators=(",", ":")).encode()
-        if len(data) > MAX_HISTORY_BYTES:
-            raise ValueError("评测判定记录已达到容量上限。")
-        self.reserve(state_bytes=len(data))
-        if self.path.resolve() != self.path:
-            raise ValueError("评测判定目录不可用。")
-        stream = NamedTemporaryFile(prefix=".selection-review-", dir=self.path.parent, delete=False)
-        pending = Path(stream.name)
+    def import_reviews(self, db):
         try:
-            with stream:
-                stream.write(data)
-            replace_with_retry(pending, self.path)
-        finally:
-            pending.unlink(missing_ok=True)
+            stamp = json.dumps(file_stamp(self.path.stat(follow_symlinks=False)))
+        except FileNotFoundError:
+            stamp = ""
+        current = db.execute("SELECT stamp FROM report_review_import WHERE singleton").fetchone()
+        if current and current["stamp"] == stamp:
+            return
+        history = self.archived_history(stamp)
+        frozen = history["judge"][-1] if history["judge"] else None
+        outcomes = None
+        if frozen is not None:
+            if not isinstance(frozen, dict):
+                raise ValueError("历史判定与报告不一致，请检查归档记录。")
+            frozen = dict(frozen)
+            outcomes = frozen.pop("automaticPassed", None)
+            if not isinstance(outcomes, list) or any(type(value) is not bool for value in outcomes):
+                raise ValueError("历史判定与报告不一致，请检查归档记录。")
+        with db.cursor() as cursor:
+            cursor.executemany("""
+                INSERT INTO report_reviews (report_id, number, revision, disposition, decision)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT DO NOTHING
+            """, ((identity, int(number), item["revision"], item["disposition"], json.dumps(item))
+                  for identity, rows in history["reviews"].items() for number, versions in rows.items()
+                  for item in versions))
+        db.execute("""
+            INSERT INTO report_review_import (singleton, stamp, frozen, outcomes) VALUES (TRUE, %s, %s::jsonb, %s)
+            ON CONFLICT (singleton) DO UPDATE SET stamp = excluded.stamp, frozen = excluded.frozen,
+                                                  outcomes = excluded.outcomes
+        """, (stamp, json.dumps(frozen) if frozen is not None else None, outcomes))
 
-    def report(self, report_id=None):
-        report = selection_report(self.root, report_id=report_id)
+    def set_review_metadata(self, db, report):
+        self.import_reviews(db)
+        if "plan" in report:
+            report["judgeRevision"] = report["plan"]["revision"]
+            return
+        recorded = db.execute("""
+            SELECT frozen, cardinality(outcomes) AS rows FROM report_review_import WHERE singleton
+        """).fetchone()
+        frozen = recorded["frozen"]
+        if frozen is not None and (frozen.get("reportId") != report["reportId"] or recorded["rows"] != report["rows"]
+                                   or type(frozen.get("requireCompletion")) is not bool
+                                   or type(frozen.get("revision")) is not int):
+            raise ValueError("历史判定与报告不一致，请检查归档记录。")
+        report["archiveRules"] = dict(kind="archive", requireCompletion=frozen["requireCompletion"] if frozen else False)
+        report["judgeRevision"] = frozen["revision"] if frozen else 0
+
+    def checked_case(self, db, report_id, number):
+        if not isinstance(report_id, str) or not IDENTITY.fullmatch(report_id):
+            raise ValueError("评测报告已变化，请刷新后重试。")
+        file, report = indexed_report(db, self.root, report_id)
         if report["status"] != "completed":
-            return report
-        history = self.history()
-        judge = report_judge(report, history)
-        for number, row in enumerate(report["cases"], 1):
-            decision = latest_review(history, report["reportId"], number)
-            verdict = review_for(row, judge, decision)
-            row.pop("archivedPassed", None)
-            row.update({key: verdict[key] for key in ("matched", "unmet", "automaticPassed", "passed")})
-        if "plan" not in report:
-            report["archiveRules"] = {key: judge[key] for key in ("kind", "requireCompletion")}
-        return dict(report, judgeRevision=judge["revision"])
+            raise ValueError("评测报告已变化，请刷新后重试。")
+        if type(number) is not int or not 1 <= number <= report["rows"]:
+            raise ValueError("评测行号超出范围。")
+        self.set_review_metadata(db, report)
+        return file, report, exact_case(db, file["filename"], number)
 
     def case(self, report_id, row):
-        report, observation = load_report(self.root, row_number=row, report_id=report_id)
-        counts = checked_row(report, report_id, row)
-        history = self.history()
-        judge = report_judge(report, history)
-        decision = latest_review(history, report_id, row)
+        with database(self.root).transaction() as db:
+            lock_reports(db)
+            file, report, record = self.checked_case(db, report_id, row)
+        observation = read_evidence(self.root, file, report, record)
+        counts = record["counts"]
         if "plan" not in report:
             retention = "archive"
             inputs = archived_input(self.root, report, row)
@@ -158,19 +152,22 @@ class SelectionReview:
             actual = dict(status=status, turns=observation["turns"], truncated=observation["truncated"])
             actual.update({key: observation[key] for key in ("reason", "items") if key in observation})
         return {"reportId": report_id, "row": row, **inputs, "retention": retention, "actual": actual,
-                "judgeRevision": judge["revision"], "review": review_for(counts, judge, decision)}
+                "judgeRevision": report["judgeRevision"], "review": public_review(record)}
 
     def save_review(self, payload):
         report_id, row = payload.get("reportId"), payload.get("row")
-        report = selection_report(self.root, report_id=report_id)
-        counts = checked_row(report, report_id, row)
         disposition = payload.get("disposition")
-        if disposition not in ("auto", "pass", "fail"):
-            raise ValueError("请选择复核结果。")
-        history = self.history()
-        judge = report_judge(report, history)
-        previous = latest_review(history, report_id, row)
-        decision = dict(update_fields(payload, previous), disposition=disposition, judgeRevision=judge["revision"])
-        history["reviews"].setdefault(report_id, {}).setdefault(str(row), []).append(decision)
-        self.save(history)
-        return review_for(counts, judge, decision)
+        with database(self.root).transaction() as db:
+            lock_reports(db)
+            file, report, record = self.checked_case(db, report_id, row)
+            if disposition not in ("auto", "pass", "fail"):
+                raise ValueError("请选择复核结果。")
+            previous = record["decision"] or DEFAULT_REVIEW
+            decision = dict(update_fields(payload, previous), disposition=disposition, judgeRevision=report["judgeRevision"])
+            encoded = json.dumps(decision, ensure_ascii=False)
+            self.reserve(state_bytes=len(encoded.encode()))
+            db.execute("""
+                INSERT INTO report_reviews (report_id, number, revision, disposition, decision)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+            """, (report_id, row, decision["revision"], disposition, encoded))
+            return public_review(exact_case(db, file["filename"], row))

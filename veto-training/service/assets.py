@@ -67,29 +67,20 @@ def entry(path, kind, name=None, format=None):
             "path": path.as_posix(), "format": format or ("huggingface" if kind == "model" else "unknown")}
 
 
-def include_references(root, assets, values):
-    result = list(assets)
-    known = {(a["kind"], identity(Path(a["path"]))) for a in result}
+def references(root, values):
     for key, kind in FIELDS.items():
-        if not values.get(key):
-            continue
-        path = local_path(root, values[key])
-        marker = (kind, identity(path))
-        if marker not in known:
-            result.append(entry(path, kind, format=values.get("prompt.format") if kind == "dataset" else None))
-            known.add(marker)
-    return result
+        if values.get(key):
+            yield entry(local_path(root, values[key]), kind,
+                        format=values.get("prompt.format") if kind == "dataset" else None)
 
 
-def register(root, assets, payload):
+def register(root, payload):
     kind, name = payload.get("kind"), payload.get("name")
     if kind not in ("model", "dataset"):
         raise ValueError("资源类型无效。")
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
         raise ValueError("名称需要 1–80 个字符。")
     path = local_path(root, payload.get("path"))
-    if any(a["kind"] == kind and identity(Path(a["path"])) == identity(path) for a in assets):
-        raise ValueError("该路径已经登记。")
     return entry(path, kind, name.strip(), inspect(path, kind))
 
 
@@ -100,22 +91,8 @@ def model_available(path, model_format):
         return False
 
 
-def describe_assets(assets, references):
-    links = {}
-    for group, label, values in references:
-        for key, kind in FIELDS.items():
-            if value := values.get(key):
-                groups = links.setdefault((kind, identity(Path(value))), {})
-                groups.setdefault(group, {})[label] = None
-    rows = []
-    for asset in assets:
-        path = Path(asset["path"])
-        groups = links.get((asset["kind"], identity(path)), {})
-        rows.append(describe(asset, path, groups))
-    return rows
-
-
-def describe(asset, path, groups):
+def describe(asset):
+    path = Path(asset["path"])
     row = dict(asset)
     try:
         exists = model_available(path, asset["format"]) if asset["kind"] == "model" else path.is_file()
@@ -123,8 +100,6 @@ def describe(asset, path, groups):
         row["bytes"] = path.stat().st_size if exists and path.is_file() else None
     except OSError:
         row.update(available=False, bytes=None)
-    for group in ("tasks", "runs"):
-        row[group] = list(groups.get(group, ()))
     row["trainable"] = asset["kind"] == "model" and asset["format"] == "huggingface" and row["available"]
     return row
 

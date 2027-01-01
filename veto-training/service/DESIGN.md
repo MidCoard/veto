@@ -54,9 +54,36 @@ historical growth and shared roots. Never silently raise limits or rewrite the o
 The task check uses the same profile and destination checks as starting. It does not
 start a worker. Confirm training, pause, recovery and export through the task page.
 
+### Storage and recovery
+
+Use one PostgreSQL schema per resolved project root. The console shares the core
+datasource by default. VETO_TRAINER_DSN selects a separate database when set.
+Keep the database and project directory together in backups. A different checkout
+path has its own schema. Keep this mapping stable during moves.
+
+On startup, import tasks, runs, asset registrations, downloads and plans from the
+original state files once per collection. Each import and its completion marker
+commit together. The service keeps the input files intact. Mutations then write
+PostgreSQL only. The original reviewed reports and their frozen decisions remain
+readable. New manual decisions append to the database with a revision check.
+Use the configured PostgreSQL role only in the console. Worker environments
+exclude the connection override.
+
+Managed dataset manifests publish after durable shard writes. Stage the SQL index
+in the same operation. Reconcile an interrupted commit against the published
+manifest on recovery or before serving a dirty dataset. A sample preview fetches
+the row offset and the referenced definitions in their recorded order. Reference
+sources are verified against their registered digest and row count before indexing.
+The worker still receives a fully validated immutable split on evaluation start.
+Models, recipes, logs, datasets and report evidence remain local files. The storage
+page counts the managed filesystem roots. Database storage is administered separately.
+
 GET /api/state provides service status, revision, run count and active transfer progress.
 GET /api/records takes kind, optional owner, archived, q, selected and a one-based page.
-The server filters and orders each collection before projecting the requested page.
+PostgreSQL filters and orders each collection before projecting the requested page.
+Literal search uses case-folded fields and bound parameters. Percent and underscore
+are ordinary characters. Stable keys break ties. Counts and positions are SQL
+aggregates. Only the current page and the explicitly selected record need presentation.
 The response distinguishes count before filtering from total matches. A selected record
 and its unfiltered page keep a picker stable outside the search results. Related tasks,
 runs, validation scores, metrics, checkpoints and outputs load separately by owner.
@@ -65,7 +92,10 @@ not send the catalogue of tools. A new sample can bind to all tools at save time
 
 GET /api/selection-report returns aggregate metrics, filter counts and one case page.
 Comparison and row lookup run before paging. Evidence stays behind /api/selection-case.
-The report menu caches only file summaries. Opening a report rechecks the digest.
+PostgreSQL stores report summaries, per-row scores and byte ranges for evidence.
+Indexing checks the report identity on first read and after a source change. An
+individual review checks the file version and the digest of the requested fragment.
+The original file retains the input, expected response and actual model output.
 Under the manager lock, evaluation/preview renders one
 row, evaluation/save verifies the split and plan revision and evaluation/start binds a
 registered GGUF to the saved plan and dataset revision. Each action uses CSRF and the

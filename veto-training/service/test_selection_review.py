@@ -3,10 +3,12 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from report_pages import report_page
+from report_pages import report_menu, report_page
 from selection_report import digest, selection_report, verified_targets
-from selection_review import SelectionReview, review_for
+from selection_review import SelectionReview
+from store import database
 from test_eval_engine import plan, tool
 
 
@@ -52,9 +54,20 @@ class SelectionReviewTest(unittest.TestCase):
         report = dict(judge="sample-v1", model="test.gguf", modelSha256="0" * 64,
                       datasetSha256=self.data_hash, rows=len(cases), cases=cases)
         report.update(changes)
-        data = json.dumps(report).encode()
+        data = json.dumps(report, ensure_ascii=False).encode()
         self.path.write_bytes(data)
         return data
+
+    def save_modern_report(self, settings, cases, **changes):
+        configured = dict(settings, id="demo", revision=1, name="Fixture", dataset="example",
+                          datasetRevision=1, split="test", saveDetails=False)
+        rows = [dict(item, checkErrors=0) for item in cases]
+        report = dict(judge="evaluation-v4", model="same.gguf", modelSha256="a" * 64, datasetSha256=self.data_hash,
+                      runId="1" * 32, plan=configured, rows=len(rows), cases=rows)
+        data = json.dumps(dict(report, **changes)).encode()
+        identity = digest(data)
+        (self.path.parent / f"evaluation-{identity}.json").write_bytes(data)
+        return identity
 
     def test_archived_input_requires_verified_settings_without_running_scripts(self):
         path = self.root / "config/evaluation-catalog.json"
@@ -97,7 +110,7 @@ class SelectionReviewTest(unittest.TestCase):
         self.assertEqual(("login=synthetic\r\nuser=test", None, "not-recorded"),
                          (positive["source"], positive["expectedValues"], positive["actual"]["status"]))
         self.assertEqual(2, len(positive["targetMessages"][0]["tool_calls"]))
-        self.assertNotIn("synthetic", json.dumps(self.review.report()))
+        self.assertNotIn("synthetic", json.dumps(report_page(self.review)))
         self.data.write_bytes(self.data.read_bytes().replace(b"user=test", b"user=changed"))
         changed = self.review.case(self.report_id, 2)
         self.assertIsNone(changed["source"])
@@ -107,24 +120,26 @@ class SelectionReviewTest(unittest.TestCase):
 
     def test_match_gate_and_manual_outcome_are_independent_for_each_comparator(self):
         for kind in ("exact", "contains", "json", "calls"):
-            rule = plan(kind, judge={"requireCompletion": True})["judge"]
             counts = case(1, hit=1, calls=1, completed=False)
-            decision = review_for(counts, rule, {"disposition": "pass"})
+            definitions = [tool("locate")] if kind == "calls" else None
+            report_id = self.save_modern_report(plan(kind, definitions, judge={"requireCompletion": True}), [counts])
+            decision = self.review.save_review(dict(reportId=report_id, row=1, revision=0, note="", disposition="pass"))
             self.assertTrue(decision["matched"])
             self.assertFalse(decision["automaticPassed"])
             self.assertTrue(decision["passed"])
             self.assertEqual(["completion"], decision["unmet"])
-            rule.update(requireCompletion=False)
-            decision = review_for(counts, rule, {"disposition": "fail"})
+            report_id = self.save_modern_report(plan(kind, definitions, judge={"requireCompletion": False}),
+                                                [counts, dict(counts, hit=0, extra=1)])
+            decision = self.review.save_review(dict(reportId=report_id, row=1, revision=0, note="", disposition="fail"))
             self.assertTrue(decision["automaticPassed"])
             self.assertFalse(decision["passed"])
-            self.assertFalse(review_for(dict(counts, hit=0, equivalent=0), rule, {"disposition": "auto"})["matched"])
+            self.assertFalse(self.review.case(report_id, 2)["review"]["matched"])
 
     def test_review_preserves_frozen_decision_and_persists_manual_history(self):
-        self.assertEqual([True, True], [line["passed"] for line in self.review.report()["cases"]])
+        self.assertEqual([True, True], [line["passed"] for line in report_page(self.review)["cases"]])
         frozen = {"revision": 1, "reportId": self.report_id, "automaticPassed": [True, False], "requireCompletion": True, "note": "strict"}
         self.review.path.write_text(json.dumps({"version": 1, "judge": [frozen], "reviews": {}}), encoding="utf8")
-        self.assertEqual(1, self.review.report()["judgeRevision"])
+        self.assertEqual(1, report_page(self.review)["judgeRevision"])
         self.assertFalse(self.review.case(self.report_id, 2)["review"]["automaticPassed"])
         row_action = {"reportId": self.report_id, "row": 2, "revision": 0, "note": "equivalent",
                       "disposition": "pass"}
@@ -132,7 +147,7 @@ class SelectionReviewTest(unittest.TestCase):
         self.assertEqual((1, False, True), (decision["revision"], decision["automaticPassed"], decision["passed"]))
         restarted = SelectionReview(self.root, self.root, lambda **limits: self.reservations.append(limits))
         self.assertEqual(decision, restarted.case(self.report_id, 2)["review"])
-        aggregate = restarted.report()
+        aggregate = report_page(restarted)
         self.assertEqual("archive", aggregate["archiveRules"]["kind"])
         self.assertTrue(aggregate["cases"][1]["passed"])
         for key in ("matched", "unmet", "automaticPassed", "passed"):
@@ -141,41 +156,44 @@ class SelectionReviewTest(unittest.TestCase):
             restarted.save_review(row_action)
         restored = restarted.save_review(dict(row_action, revision=1, disposition="auto", note=""))
         self.assertEqual((2, "auto", False), (restored["revision"], restored["disposition"], restored["passed"]))
-        versions = restarted.history()["reviews"][self.report_id]["2"]
+        with database(self.root).transaction() as db:
+            versions = db.execute("""
+                SELECT disposition FROM report_reviews WHERE report_id = %s AND number = 2 ORDER BY revision
+            """, (self.report_id,)).fetchall()
         self.assertEqual(["pass", "auto"], [entry["disposition"] for entry in versions])
         self.assertEqual(2, len(self.reservations))
         self.assertEqual(self.original, self.path.read_bytes())
-        self.assertEqual(1, restarted.report()["cases"][1]["hit"])
+        self.assertEqual(1, report_page(restarted)["cases"][1]["hit"])
 
     def test_frozen_decision_is_read_only_and_does_not_change_raw_hits(self):
         original = self.write_report([case(0, completed=False), case(1, calls=1, hit=1, equivalent=1)])
         history = {"version": 1, "judge": [dict(revision=1, reportId=digest(original), automaticPassed=[True, False],
                                                 requireCompletion=False)], "reviews": {}}
         self.review.path.write_text(json.dumps(history), encoding="utf8")
-        report = self.review.report()
+        report = report_page(self.review)
         self.assertEqual([True, False], [item["passed"] for item in report["cases"]])
         self.assertEqual(["historical"], self.review.case(digest(original), 2)["review"]["unmet"])
         self.assertTrue(report["cases"][1]["matched"])
-        self.assertEqual(history, self.review.history())
+        self.assertEqual(history, json.loads(self.review.path.read_bytes()))
         incomplete = {"version": 1, "judge": [dict(history["judge"][0], automaticPassed=[True])], "reviews": {}}
         self.review.path.write_text(json.dumps(incomplete), encoding="utf8")
         with self.assertRaisesRegex(ValueError, "历史判定"):
-            self.review.report()
+            report_page(self.review)
         self.review.path.write_text(json.dumps(history), encoding="utf8")
         self.write_report([case(0), case(1, calls=1, hit=1)])
         with self.assertRaisesRegex(ValueError, "历史判定"):
-            self.review.report()
+            report_page(self.review)
 
     def test_recorded_wrong_choice_stays_only_in_the_exact_case(self):
         wrong_call = dict(name="import_credential", arguments='{"startLine":1,"endLine":1}',
-                          value="unexpected", error=None, outcome="extra")
+                          value="unexpected 选择", error=None, outcome="extra")
         observed = dict(turns=[dict(finishReason="tool_calls", content=None, calls=[wrong_call]),
                                dict(finishReason="stop", content="", calls=[])], truncated=False)
         empty = dict(turns=[dict(finishReason="stop", content="", calls=[])], truncated=False)
         data = self.write_report([case(0, observation=empty), case(1, calls=1, extra=1, observation=observed)],
                                  evidenceVersion=1)
         updated_id = digest(data)
-        result = self.review.report()
+        result = report_page(self.review)
         self.assertNotIn("unexpected", json.dumps(result))
         self.assertNotIn("arguments", json.dumps(result))
         self.assertEqual("recorded", self.review.case(updated_id, 1)["actual"]["status"])
@@ -228,18 +246,43 @@ class SelectionReviewTest(unittest.TestCase):
         self.assertEqual(default["summary"]["matched"], updated["summary"]["matched"])
         self.assertTrue(self.review.case(report_id, 14)["review"]["passed"])
 
-    def test_comparison_uses_report_identity_and_effective_settings_across_pages(self):
-        def save(settings, cases, **changes):
-            configured = dict(settings, id="demo", revision=1, name="Fixture", dataset="example",
-                              datasetRevision=1, split="test", saveDetails=False)
-            rows = [dict(item, checkErrors=0) for item in cases]
-            report = dict(judge="evaluation-v4", model="same.gguf", modelSha256="a" * 64, datasetSha256=self.data_hash,
-                          runId="1" * 32, plan=configured, rows=len(rows), cases=rows)
-            data = json.dumps(dict(report, **changes)).encode()
-            identity = digest(data)
-            (self.path.parent / f"evaluation-{identity}.json").write_bytes(data)
-            return identity
+    def test_menu_selection_and_exact_case_keep_verified_source_identity(self):
+        identifiers = [self.save_modern_report(plan("exact"), [case(1, calls=1, hit=1)],
+                                               model=f"Straße_{index}.gguf") for index in range(8)]
+        for index, identity in enumerate(identifiers):
+            path = self.path.parent / f"evaluation-{identity}.json"
+            os.utime(path, (100 + index, 100 + index))
+        selected = identifiers[0]
+        menu = report_menu(self.root, {"q": "STRASSE_7", "selected": selected, "page": 50})
+        self.assertEqual((9, 1, 1, 2), (menu["count"], menu["total"], menu["page"], menu["selectedPage"]))
+        self.assertEqual((identifiers[-1], selected), (menu["items"][0]["reportId"], menu["selected"]["reportId"]))
+        self.assertEqual(0, report_menu(self.root, {"q": "STRASSE%"})["total"])
+        restarted = SelectionReview(self.root, self.root, lambda **kwargs: None)
+        with patch("report_store.selection_report", side_effect=AssertionError("Report reparsed")):
+            self.assertEqual(menu, report_menu(self.root, {"q": "STRASSE_7", "selected": selected, "page": 50}))
+            self.assertEqual(1, report_page(restarted, report_id=selected)["cases"][0]["number"])
+            self.assertTrue(restarted.case(selected, 1)["review"]["passed"])
+        file = self.path.parent / f"evaluation-{selected}.json"
+        original = file.read_bytes()
+        file.write_bytes(original.replace(b"Stra", b"TEST"))
+        self.assertEqual("invalid", report_page(restarted, report_id=selected)["status"])
+        self.assertIsNone(report_menu(self.root, {"selected": selected})["selected"])
+        file.write_bytes(original)
+        self.assertEqual("completed", report_page(restarted, report_id=selected)["status"])
 
+    def test_imported_review_revisions_stay_in_postgresql_after_restart(self):
+        decision = dict(revision=1, disposition="pass", note="old decision", updatedAt="archived", judgeRevision=0)
+        history = {"version": 1, "judge": [], "reviews": {self.report_id: {"2": [decision]}}}
+        self.review.path.write_text(json.dumps(history), encoding="utf8")
+        self.assertEqual("old decision", self.review.case(self.report_id, 2)["review"]["note"])
+        changed = self.review.save_review(dict(reportId=self.report_id, row=2, revision=1, note="new", disposition="fail"))
+        self.assertFalse(changed["passed"])
+        restarted = SelectionReview(self.root, self.root, lambda **kwargs: None)
+        self.assertEqual(changed, restarted.case(self.report_id, 2)["review"])
+        self.assertEqual(history, json.loads(self.review.path.read_bytes()))
+
+    def test_comparison_uses_report_identity_and_effective_settings_across_pages(self):
+        save = self.save_modern_report
         good, bad = case(1, calls=1, hit=1), case(1, calls=1, extra=1)
         old = [bad, good, good, bad, good, bad, good, bad, good, bad, good, bad]
         new = [good, bad, *old[2:-1], good]

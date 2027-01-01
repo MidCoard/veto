@@ -137,6 +137,13 @@ class ServiceTest(unittest.TestCase):
         self.manager.close()
         self.temporary.cleanup()
 
+    def saved(self, table, manager=None):
+        query = {"profiles": "SELECT payload FROM profiles WHERE NOT removed",
+                 "customProfiles": "SELECT payload FROM profiles WHERE custom AND NOT removed",
+                 "assets": "SELECT payload FROM assets", "runs": "SELECT payload FROM runs"}[table]
+        with (manager or self.manager).store.transaction() as db:
+            return [row["payload"] for row in db.execute(query + " ORDER BY ordinal")]
+
     def pages(self, kind, **kwargs):
         items = []
         page = 1
@@ -149,7 +156,7 @@ class ServiceTest(unittest.TestCase):
             page += 1
 
     def action(self, route, **values):
-        return self.manager.action(route.split("/"), {"revision": self.manager.state["revision"], **values})
+        return self.manager.action(route.split("/"), {"revision": self.manager.revision, **values})
 
     def test_failed_startup_closes_socket_without_waiting_for_an_unstarted_thread(self):
         with (patch("server.argparse.ArgumentParser.parse_args"),
@@ -210,7 +217,7 @@ class ServiceTest(unittest.TestCase):
         model = self.root / "arbitrary.gguf"
         model.write_bytes(b"GGUF")
         self.action("assets/create", name="Any", kind="model", path=str(model))
-        asset = next(a for a in self.manager.state["assets"] if a["name"] == "Any")
+        asset = next(a for a in self.saved("assets") if a["name"] == "Any")
         with patch.object(self.manager, "evaluation") as evaluation:
             evaluation.active = False
             evaluation.snapshot.return_value = {"status": "idle"}
@@ -221,6 +228,7 @@ class ServiceTest(unittest.TestCase):
             from test_evaluation import create_plan
             saved = create_plan(self.manager.evaluation_plans)
             binding = dict(planId=saved["id"], planRevision=saved["revision"])
+            self.config["stateLimitBytes"] = 999_999
             with self.assertRaisesRegex(ValueError, "运行目录空间不足"):
                 self.action("evaluation/start", asset=asset["id"], confirmed=True, **binding)
             evaluation.start.assert_not_called()
@@ -275,7 +283,7 @@ class ServiceTest(unittest.TestCase):
         settings = self.custom_settings()
         settings["training.data"] = settings["validation.data"] = ""
         self.action("profiles/create", name="From dataset", settings=settings, dataset=identifier, datasetRevision=2)
-        profile = next(p for p in self.manager.profiles.values() if p["name"] == "From dataset")
+        profile = next(p for p in self.saved("profiles") if p["name"] == "From dataset")
         self.assertIn("exports", self.manager.profile_settings(profile)["training.data"])
         rows = {row["id"]: row for row in self.pages("profiles")}
         self.assertEqual(identifier, rows[profile["id"]]["datasetId"])
@@ -295,7 +303,7 @@ class ServiceTest(unittest.TestCase):
         settings = self.custom_settings()
         self.action("profiles/create", name="Uses retired data", settings=settings,
                     dataset=identifier, datasetRevision=2)
-        task = next(profile for profile in self.manager.profiles.values() if profile["name"] == "Uses retired data")
+        task = next(profile for profile in self.saved("profiles") if profile["name"] == "Uses retired data")
         target = self.manager.datasets.directory(identifier)
         self.action(f"datasets/{identifier}/archive", datasetRevision=2)
         route = f"datasets/{identifier}/purge"
@@ -309,17 +317,23 @@ class ServiceTest(unittest.TestCase):
             purge()
         self.action(f"profiles/{task['id']}/remove")
         frozen = dict(id="frozen", name="Frozen run", properties=task["properties"], archived=True)
-        self.manager.state["runs"].append(frozen)
+        frozen.update(profile=task["id"], status="interrupted", progress={}, output=str(self.root / "frozen"))
+        self.manager.catalog.save(frozen)
         with self.assertRaisesRegex(ValueError, "运行.*Frozen run"):
             purge()
-        self.manager.state["runs"].remove(frozen)
-        plans = self.manager.evaluation_plans.path
-        atomic_json(plans, [{"dataset": identifier, "datasetRevision": 2}])
+        with self.manager.store.transaction() as db:
+            db.execute("DELETE FROM runs WHERE id='frozen'")
+        plans = self.manager.evaluation_plans.store
+        payload = json.dumps(dict(id="fixture", name="Retired data", revision=1, dataset=identifier, datasetRevision=2))
+        with plans.transaction() as db:
+            db.execute("""INSERT INTO evaluation_plans (payload, search_text)
+                          VALUES (%s::json, %s)""", (payload, ["retired data"]))
         with self.assertRaisesRegex(ValueError, "评测方案"):
             purge()
-        atomic_json(plans, [])
+        with plans.transaction() as db:
+            db.execute("DELETE FROM evaluation_plans WHERE id = 'fixture'")
         self.assertTrue(target.exists())
-        self.assertTrue(any(Path(asset["path"]).is_relative_to(target) for asset in self.manager.state["assets"]))
+        self.assertTrue(any(Path(asset["path"]).is_relative_to(target) for asset in self.saved("assets")))
         with patch.object(self.manager, "busy", return_value=True):
             with self.assertRaisesRegex(ValueError, "等待当前任务"):
                 purge()
@@ -327,17 +341,17 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertTrue(Path(task["properties"]).exists())
         self.assertTrue(Path(settings["training.data"]).exists())
-        self.assertFalse(any(Path(asset["path"]).is_relative_to(target) for asset in self.manager.state["assets"]))
-        persisted = json.loads(self.manager.path.read_text(encoding="utf-8"))
-        self.assertEqual(persisted["assets"], self.manager.state["assets"])
+        self.assertFalse(any(Path(asset["path"]).is_relative_to(target) for asset in self.saved("assets")))
+        restored = Manager(self.config, FakeChild)
+        self.assertEqual(self.saved("assets", restored), self.saved("assets"))
 
     def test_download_pause_resume_and_register(self):
-        self.manager.downloads.rows.extend(dict(id=str(i), repo="old/model", requestedRevision="main",
-                                               status="completed", registered=True) for i in range(100))
         row = self.action("downloads/create", repo="org/model", revisionName="main", token="hf_testing")
         worker = self.manager.downloads.worker
         self.assertEqual("hf_testing", worker.args[2]["HF_TOKEN"])
-        self.assertNotIn("hf_testing", self.manager.downloads.path.read_text())
+        self.assertNotIn("hf_testing", json.dumps(self.manager.downloads.active()))
+        command_file = Path(worker.args[0][-1])
+        self.assertNotIn("hf_testing", command_file.read_text(encoding="utf-8"))
         self.action(f"downloads/{row['id']}/pause")
         self.assertTrue(worker.closed)
         self.action(f"downloads/{row['id']}/resume")
@@ -347,15 +361,15 @@ class ServiceTest(unittest.TestCase):
         self.manager.downloads.worker.progress('{"status":"completed","total":5,"downloaded":5}')
         self.manager.downloads.worker.code = 0
         self.manager.tick()
-        self.assertTrue(any(a["path"] == model.as_posix() for a in self.manager.state["assets"]))
+        self.assertTrue(any(a["path"] == model.as_posix() for a in self.saved("assets")))
         self.assertEqual([], self.pages("downloads"))
 
     def test_model_used_by_task_can_be_removed_with_confirmation(self):
         path = self.root / "base-model"
-        asset = next(a for a in self.manager.state["assets"] if a["kind"] == "model" and Path(a["path"]) == path)
+        asset = next(a for a in self.saved("assets") if a["kind"] == "model" and Path(a["path"]) == path)
         self.action(f"assets/{asset['id']}/remove", confirmed=True)
         self.assertFalse(path.exists())
-        self.assertIn("secret", self.manager.profiles)
+        self.assertIsNotNone(self.manager.catalog.get("profiles", "secret"))
 
     def test_runtime_exception_survives_progress_shutdown_and_exit(self):
         run = self.start()
@@ -431,6 +445,7 @@ class ServiceTest(unittest.TestCase):
         self.manager.tick()
         previous = dict(run["diagnostic"])
         self.action(f"runs/{run['id']}/resume", checkpoint=checkpoint.name, confirmed=True)
+        run = self.manager.worker_run
         self.assertEqual(previous, run["previousDiagnostic"])
         self.assertNotIn("diagnostic", run)
         self.assertNotIn("monitorStatus", run)
@@ -502,9 +517,9 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual("interrupted", run["status"])
         self.assertTrue(checkpoint.exists())
         self.action(f"runs/{run['id']}/archive")
-        self.assertTrue(run["archived"])
+        self.assertTrue(self.manager.catalog.get("runs", run["id"])["archived"])
         self.action(f"runs/{run['id']}/restore")
-        self.assertFalse(run["archived"])
+        self.assertFalse(self.manager.catalog.get("runs", run["id"])["archived"])
 
     def test_asset_registration_removal_preserves_files_and_tasks(self):
         self.custom_settings()
@@ -512,42 +527,42 @@ class ServiceTest(unittest.TestCase):
         path.write_text('{"messages":[{"role":"assistant","content":"done"}],"tools":[]}\n')
         original = path.read_bytes()
         self.action("assets/create", kind="dataset", name="Training", path=str(path))
-        asset = self.manager.state["assets"][-1]
+        asset = self.saved("assets")[-1]
         self.assertEqual("native_tools", asset["format"])
         with self.assertRaises(ValueError):
             self.action("assets/create", kind="dataset", name="Duplicate", path=str(path))
         self.action("assets/" + asset["id"] + "/remove")
         self.assertEqual(original, path.read_bytes())
-        self.assertIn("secret", self.manager.profiles)
+        self.assertIsNotNone(self.manager.catalog.get("profiles", "secret"))
         restored = Manager(self.config, FakeChild)
-        self.assertNotIn(asset["id"], [a["id"] for a in restored.state["assets"]])
+        self.assertNotIn(asset["id"], [a["id"] for a in self.saved("assets", restored)])
         restored.close()
 
     def test_task_removal_retains_registered_assets(self):
-        assets = list(self.manager.state["assets"])
+        assets = list(self.saved("assets"))
         self.action("profiles/secret/remove", confirmed=True)
-        self.assertEqual(assets, self.manager.state["assets"])
+        self.assertEqual(assets, self.saved("assets"))
         self.assertTrue(self.profile.exists())
 
     def test_asset_formats_and_references(self):
-        from assets import describe_assets, register
+        from assets import describe, register
         self.custom_settings()
-        model = register(self.root, [], {"kind":"model", "name":"Base", "path":"base-model"})
-        row, = describe_assets([model], [("tasks", "Task", {"base.model":model["path"]})])
+        model = register(self.root, {"kind":"model", "name":"Base", "path":"base-model"})
+        row = describe(model)
         self.assertTrue(row["trainable"])
-        self.assertEqual(["Task"], row["tasks"])
+        self.assertEqual(["Secret"], self.pages("modelTasks", owner=self.pages("models")[0]["id"]))
         gguf = self.root / "model.gguf"
         gguf.write_bytes(b"GGUFfixture")
-        model = register(self.root, [], {"kind":"model", "name":"Inference", "path":str(gguf)})
-        self.assertFalse(describe_assets([model], [])[0]["trainable"])
+        model = register(self.root, {"kind":"model", "name":"Inference", "path":str(gguf)})
+        self.assertFalse(describe(model)["trainable"])
         invalid = self.root / "invalid.jsonl"
         invalid.write_text('{"text":"unsupported"}', encoding="utf-8")
         with self.assertRaises(ValueError):
-            register(self.root, [], {"kind":"dataset", "name":"Bad", "path":str(invalid)})
+            register(self.root, {"kind":"dataset", "name":"Bad", "path":str(invalid)})
 
     def start(self):
         self.action("profiles/secret/start", confirmed=True)
-        return self.manager.state["runs"][-1]
+        return self.manager.worker_run
 
     def test_architecture_is_checked_again_before_creating_a_run(self):
         self.assertTrue(self.action("profiles/secret/check")["ready"])
@@ -566,14 +581,14 @@ class ServiceTest(unittest.TestCase):
             return child
 
         self.manager.factory = incompatible
-        before = list(self.manager.state["runs"])
+        before = list(self.saved("runs"))
         result = self.action("profiles/secret/check")
         self.assertFalse(result["ready"])
         self.assertIn("Transformers 4.1.0", result["issues"][0])
         self.assertNotIn("private", str(result))
         with self.assertRaisesRegex(ValueError, "another_model"):
             self.start()
-        self.assertEqual(before, self.manager.state["runs"])
+        self.assertEqual(before, self.saved("runs"))
         self.assertEqual(2, len(checks))
         self.assertTrue(all(child.closed for child in checks))
 
@@ -628,7 +643,7 @@ class ServiceTest(unittest.TestCase):
                     self.assertFalse(self.manager.busy())
                 else:
                     self.assertIsNotNone(self.manager.worker)
-                    self.assertEqual(1, len(self.manager.state["runs"]))
+                    self.assertEqual(1, len(self.saved("runs")))
 
     def test_stop_during_preflight_prevents_late_launch(self):
         def stop(*_):
@@ -639,7 +654,7 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(self.manager.stopping)
         self.assertFalse(self.manager.busy())
         self.assertIsNone(self.manager.worker)
-        self.assertEqual([], self.manager.state["runs"])
+        self.assertEqual([], self.saved("runs"))
 
     def custom_settings(self):
         model = self.root / "base-model"
@@ -659,15 +674,17 @@ class ServiceTest(unittest.TestCase):
             (path / "config.json").write_text('{}')
             (path / "model.safetensors").write_bytes(b'fixture')
         self.action("assets/create", kind="model", name="Managed", path=str(managed))
-        asset = self.manager.state["assets"][-1]
-        self.manager.downloads.rows.append({"id": "download", "repo": "org/model", "requestedRevision": "main",
-            "status": "completed", "registered": True, "path": str(managed), "downloaded": 1, "total": 1})
-        self.manager.downloads.save()
+        asset = self.saved("assets")[-1]
+        downloads = self.manager.downloads
+        with downloads.store.transaction() as db:
+            downloads.insert(db, dict(id="download", repo="org/model", requestedRevision="main",
+                                      status="completed", registered=True, path=str(managed), downloaded=1, total=1))
         self.action(f"assets/{asset['id']}/remove", confirmed=True)
         self.assertFalse(managed.exists())
-        self.assertEqual([], self.manager.downloads.rows)
+        with downloads.store.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM download_jobs WHERE id = 'download'").fetchone())
         self.action("assets/create", kind="model", name="External", path=str(external))
-        asset = self.manager.state["assets"][-1]
+        asset = self.saved("assets")[-1]
         self.action(f"assets/{asset['id']}/remove", confirmed=True)
         self.assertFalse(external.exists())
         snapshot = self.root / "cache/models--org--model/snapshots/abc"
@@ -675,7 +692,7 @@ class ServiceTest(unittest.TestCase):
         (snapshot / "config.json").write_text('{}')
         (snapshot / "model.safetensors").write_bytes(b'fixture')
         self.action("assets/create", kind="model", name="Cached", path=str(snapshot))
-        asset = self.manager.state["assets"][-1]
+        asset = self.saved("assets")[-1]
         self.action(f"assets/{asset['id']}/remove", confirmed=True)
         self.assertFalse((self.root / "cache/models--org--model").exists())
 
@@ -706,7 +723,7 @@ class ServiceTest(unittest.TestCase):
         self.config["profiles"].append({"id":"renamed-core","name":"Renamed template",
                                         "properties":"core.properties","enabled":False})
         self.action("profiles/create", name="Core run", template="renamed-core", settings=settings)
-        profile = next(p for p in self.manager.profiles.values() if p["name"] == "Core run")
+        profile = next(p for p in self.saved("profiles") if p["name"] == "Core run")
         recipe = Path(profile["properties"]).read_text(encoding="utf-8")
         self.assertIn("model.name=veto-slm", recipe)
         self.assertEqual("renamed-core", profile["purpose"])
@@ -725,10 +742,10 @@ class ServiceTest(unittest.TestCase):
         validation.write_text(valid, encoding="utf-8")
         with self.assertRaises(ValueError):
             self.action("profiles/" + profile["id"] + "/start", confirmed=True)
-        self.assertEqual([], self.manager.state["runs"])
+        self.assertEqual([], self.saved("runs"))
         with patch("server.check", return_value={"ready":True,"issues":[],"counts":{}}):
             self.action("profiles/" + profile["id"] + "/start", confirmed=True)
-        self.assertIn("model.name=veto-slm", Path(self.manager.state["runs"][-1]["properties"]).read_text())
+        self.assertIn("model.name=veto-slm", Path(self.saved("runs")[-1]["properties"]).read_text())
 
     def test_template_labels_are_explicit_and_independent_of_identity(self):
         settings = self.custom_settings()
@@ -740,7 +757,7 @@ class ServiceTest(unittest.TestCase):
         template.write_text("python=unused\nllama.cpp=fake-llama\nmodel.name=any\n", encoding="utf8")
         self.config["profiles"].append(dict(id="screening", name="Any", properties=template.name))
         self.action("profiles/create", name="Any task", template="screening", settings=settings)
-        profile = self.manager.state["customProfiles"][-1]
+        profile = self.saved("customProfiles")[-1]
         check = f"profiles/{profile['id']}/check"
         self.assertTrue(self.action(check)["ready"])
         template.write_text('preflight.output.fields={"sku":["x"]}\n', encoding="utf8")
@@ -751,19 +768,61 @@ class ServiceTest(unittest.TestCase):
             template.write_text("preflight.output.fields=" + schema, encoding="utf8")
             self.assertFalse(self.action(check)["ready"])
 
+    def test_state_import_is_atomic_and_source_is_retired_after_commit(self):
+        from assets import entry
+        from catalog import Catalog
+        from store import database
+        project = self.root / "import"
+        project.mkdir()
+        path = project / "state.json"
+        profile = dict(id="starter", name="Template", properties=str(self.profile))
+        asset = entry(self.root / "base-model", "model")
+        history = dict(revision=38, runs=[dict(id="prior", profile="starter", properties=str(self.profile),
+                       output=str(project), status="running", progress={})], removedProfiles=["starter"])
+        atomic_json(path, dict(history, assets=[asset, dict(asset, id="other")]))
+        with self.assertRaisesRegex(ValueError, "重复"):
+            Catalog(project, path, [profile], lambda: "now")
+        with database(project).transaction() as db:
+            for table in ("runs", "assets", "trainer_state"):
+                self.assertIsNone(db.execute(f"SELECT 1 FROM {table}").fetchone())
+        atomic_json(path, dict(history, assets=[asset]))
+        catalog = Catalog(project, path, [profile], lambda: "now")
+        self.assertEqual(39, catalog.bump())
+        self.assertEqual("interrupted", catalog.get("runs", "prior")["status"])
+        self.assertIsNone(catalog.get("profiles", "starter"))
+        path.write_text("invalid after successful import", encoding="utf8")
+        reopened = Catalog(project, path, [profile], lambda: "now")
+        self.assertEqual(asset, reopened.get("assets", asset["id"]))
+        self.assertEqual(40, reopened.bump())
+
+    def test_deep_profile_page_projects_only_the_page_and_explicit_selection(self):
+        with self.manager.store.transaction() as db:
+            db.execute("""INSERT INTO profiles (id, name, terms, custom, enabled, payload)
+                SELECT 'copy-'||n, 'Same', ARRAY['same','copy-'||n], true, true,
+                       json_build_object('id','copy-'||n,'name','Same','properties','profile.properties','scope','S')
+                FROM generate_series(1,10001) AS n ORDER BY n""")
+        with patch.object(self.manager, "describe_profile", wraps=self.manager.describe_profile) as project:
+            page = records(self.manager, dict(kind="profiles", q="SAME", page=1667, selected="secret"))
+            self.assertEqual((10002, 10001, 5, 6), (page["count"], page["total"], len(page["items"]), project.call_count))
+            self.assertTrue(all(row["duplicateName"] for row in page["items"]))
+            self.assertEqual("copy-10001", page["items"][-1]["id"])
+            self.assertEqual("secret", page["selected"]["id"])
+        for query in ("%", "_", "same copy-1"):
+            self.assertEqual(0, records(self.manager, dict(kind="profiles", q=query))["total"])
+
     def test_large_lists_allow_create_start_restore_and_restart(self):
         for number in range(12):
             self.action("profiles/create", name=f"Task {number}", settings=self.custom_settings())
-        task = next(p for p in self.manager.profiles.values() if p["name"] == "Task 11")
-        history = self.manager.state["runs"]
+        task = next(p for p in self.saved("profiles") if p["name"] == "Task 11")
         for number in range(21):
-            history.append(dict(id=f"past-{number}", name="Repeat", profile=task["id"], status="interrupted",
+            self.manager.catalog.save(dict(id=f"past-{number}", name="Repeat", profile=task["id"], status="interrupted",
                                 progress={}, properties=task["properties"], output=str(self.root / "previous")))
         self.action("runs/past-0/archive")
         self.action("runs/past-0/restore")
-        self.assertFalse(history[0]["archived"])
+        self.assertFalse(self.saved("runs")[0]["archived"])
         with patch("server.check", return_value={"ready": True, "issues": [], "counts": {}}):
             self.action(f"profiles/{task['id']}/start", confirmed=True)
+        history = self.saved("runs")
         self.assertEqual(22, len(history))
         self.action(f"runs/{history[-1]['id']}/stop", confirmed=True)
         self.manager.close()
@@ -792,24 +851,27 @@ class ServiceTest(unittest.TestCase):
             self.action("profiles/create", name="Other", template="another", settings=settings)
         recipe.write_text("python=other-python\nllama.cpp=other-converter\ntimeout.seconds=1234\n", encoding="utf8")
         self.action("profiles/create", name="Other", template="another", settings=settings)
-        identifier = next(p["id"] for p in self.manager.profiles.values() if p["name"] == "Other")
+        identifier = next(p["id"] for p in self.saved("profiles") if p["name"] == "Other")
         recipe.write_text("python=new-python\nllama.cpp=new-converter\n", encoding="utf8")
         self.action(f"profiles/{identifier}/update", name="Renamed", settings=settings)
-        current = self.manager.profiles[identifier]
+        current = self.manager.catalog.get("profiles", identifier)
         saved = Path(current["properties"]).read_text(encoding="utf8").splitlines()
         self.assertIn("python=other-python", saved)
         self.assertIn("llama.cpp=other-converter", saved)
         self.assertIn("timeout.seconds=1234", saved)
         current.pop("purpose")
+        from catalog import set_profile
+        with self.manager.store.transaction() as db:
+            set_profile(db, self.root, current, True)
         with self.assertRaisesRegex(ValueError, "模板"):
             self.action(f"profiles/{identifier}/update", name="Again", settings=settings)
 
     def test_edit_keeps_frozen_run_recipe(self):
         settings = self.custom_settings()
         self.action("profiles/create", name="Original", settings=settings)
-        profile = next(p for p in self.manager.profiles.values() if p["name"] == "Original")
+        profile = next(p for p in self.saved("profiles") if p["name"] == "Original")
         self.action("profiles/" + profile["id"] + "/start", confirmed=True)
-        run = self.manager.state["runs"][-1]
+        run = self.saved("runs")[-1]
         original = Path(run["properties"]).read_bytes()
         with self.assertRaises(ValueError):
             self.action("profiles/" + profile["id"] + "/update", name="Edited", settings=settings)
@@ -818,32 +880,39 @@ class ServiceTest(unittest.TestCase):
         settings["epochs"] = "5"
         self.action("profiles/" + profile["id"] + "/update", name="Edited", settings=settings)
         self.assertEqual(original, Path(run["properties"]).read_bytes())
-        self.assertEqual("5", self.manager.profile_settings(self.manager.profiles[profile["id"]])["epochs"])
+        self.assertEqual("5", self.manager.profile_settings(self.manager.catalog.get("profiles", profile["id"]))["epochs"])
 
     def test_training_policy_persists_fixed_and_dynamic_patience(self):
         settings = self.custom_settings()
         settings["early.stopping.patience"] = "0"
         self.action("profiles/create", name="Fixed policy", settings=settings)
-        profile = next(p for p in self.manager.profiles.values() if p["name"] == "Fixed policy")
+        profile = next(p for p in self.saved("profiles") if p["name"] == "Fixed policy")
         recipe = Path(profile["properties"]).read_text(encoding="utf-8")
         self.assertIn("early.stopping.patience=0", recipe)
         settings["early.stopping.patience"] = "3"
         self.action("profiles/" + profile["id"] + "/update", name="Dynamic policy", settings=settings)
-        updated = self.manager.profiles[profile["id"]]
+        updated = self.manager.catalog.get("profiles", profile["id"])
         self.assertIn("early.stopping.patience=3", Path(updated["properties"]).read_text(encoding="utf-8"))
         settings["early.stopping.patience"] = "-1"
         with self.assertRaises(ValueError):
             self.action("profiles/" + profile["id"] + "/update", name="Invalid policy", settings=settings)
 
     def test_all_exports_are_registered_beyond_previous_catalog_and_output_limits(self):
-        from assets import entry, include_references, register, record_count
+        from assets import entry, register, record_count, references
+        from catalog import add_asset
         assets = [entry(self.root / str(i), "model") for i in range(200)]
-        self.manager.state["assets"] = assets
+        with self.manager.store.transaction() as db:
+            db.execute("DELETE FROM assets")
+            for asset in assets:
+                add_asset(db, asset)
         sample = self.root / "large.jsonl"
         sample.write_bytes(b'{"instruction":"x","output":"ok"}\n' * 200001)
         self.assertEqual(200001, record_count(sample))
-        assets.append(register(self.root, assets, dict(kind="dataset", name="Long", path=str(sample))))
-        self.assertEqual(202, len(include_references(self.root, assets, {"base.model": "renamed"})))
+        with self.manager.store.transaction() as db:
+            add_asset(db, register(self.root, dict(kind="dataset", name="Long", path=str(sample))))
+            for asset in references(self.root, {"base.model": "renamed"}):
+                add_asset(db, asset)
+        self.assertEqual(202, len(self.saved("assets")))
         run = self.start()
         output = Path(run["output"])
         (output / "gguf").mkdir(parents=True)
@@ -873,7 +942,7 @@ class ServiceTest(unittest.TestCase):
         self.manager.tick()
         self.assertEqual("completed", run["status"])
         self.assertIn(artifact.as_posix(), run["artifacts"])
-        self.assertTrue(any(a["path"] == artifact.as_posix() for a in self.manager.state["assets"]))
+        self.assertTrue(any(a["path"] == artifact.as_posix() for a in self.saved("assets")))
         atomic_json(output / "quality-evaluation.json",
                     dict(model=artifact.name, status="running", total=2, completed=0))
         for bad_header in (b"", b"broken"):
@@ -886,7 +955,11 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual({"status": "unavailable"}, row["qualityReport"])
         artifact.write_bytes(b"GGUFfixture")
         self.assertEqual("running", self.pages("runs")[0]["qualityReport"]["status"])
+        with patch("server.quality_report", side_effect=AssertionError("reopened quality report")):
+            self.assertEqual([artifact.as_posix()], self.pages("artifacts", owner=run["id"]))
+        self.assertTrue(self.pages("evaluationModels", q="model.gguf"))
         artifact.unlink()
+        self.assertEqual([], self.pages("evaluationModels", q="model.gguf"))
         self.assertEqual([], self.pages("artifacts", owner=run["id"]))
 
     def test_export_retry_uses_completed_adapter_without_training_resume(self):
@@ -904,6 +977,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual([], checkpoints(output))
         self.assertTrue(self.pages("runs")[0]["exportReady"])
         self.action(f"runs/{run['id']}/export", confirmed=True)
+        run = self.manager.worker_run
         command_file = Path(self.manager.worker.args[0][-1])
         command = command_file.read_text()
         self.assertIn("action=export", command)
@@ -934,6 +1008,7 @@ class ServiceTest(unittest.TestCase):
         (merged / "part-b.safetensors").write_bytes(b"weights")
         self.assertTrue(self.pages("runs")[0]["exportReady"])
         self.action(f"runs/{run['id']}/export", confirmed=True)
+        run = self.manager.worker_run
         self.assertEqual("exporting", run["status"])
 
     def test_partial_gguf_from_failed_export_is_never_a_completion_shortcut(self):
@@ -949,6 +1024,7 @@ class ServiceTest(unittest.TestCase):
         gguf.mkdir()
         (gguf / "model-q4_k_m.gguf").write_bytes(b"GGUF-partial")
         self.action(f"runs/{run['id']}/export", confirmed=True)
+        run = self.manager.worker_run
         self.assertEqual("exporting", run["status"])
         self.assertNotIn("artifacts", run)
         self.assertIsNotNone(self.manager.worker)
@@ -957,13 +1033,13 @@ class ServiceTest(unittest.TestCase):
         settings = self.custom_settings()
         self.action("profiles/create", name="我的训练", settings=settings)
         self.assertIsNone(self.manager.worker)
-        self.assertEqual([], self.manager.state["runs"])
+        self.assertEqual([], self.saved("runs"))
         restored = Manager(self.config, FakeChild)
-        profile = next(p for p in restored.profiles.values() if p["name"] == "我的训练")
+        profile = next(p for p in self.saved("profiles", restored) if p["name"] == "我的训练")
         self.assertEqual("16", restored.profile_settings(profile)["lora.rank"])
         identifier = profile["id"]
         self.action(f"profiles/{identifier}/start", confirmed=True)
-        run = self.manager.state["runs"][-1]
+        run = self.saved("runs")[-1]
         self.assertEqual((self.root / "chosen-output" / run["id"]).as_posix(), Path(run["output"]).as_posix())
         self.assertNotEqual(profile["properties"], run["properties"])
         self.assertIn("learning.rate=0.0001", Path(run["properties"]).read_text())
@@ -976,26 +1052,27 @@ class ServiceTest(unittest.TestCase):
         self.manager.tick()
         self.action("profiles/secret/remove")
         restored = Manager(self.config, FakeChild)
-        self.assertNotIn("secret", restored.profiles)
-        self.assertEqual(run["id"], restored.state["runs"][0]["id"])
+        self.assertIsNone(restored.catalog.get("profiles", "secret"))
+        self.assertEqual(run["id"], self.saved("runs", restored)[0]["id"])
         self.assertTrue(point.exists())
         self.assertTrue(Path(run["properties"]).exists())
         self.action(f"runs/{run['id']}/resume", checkpoint=point.name, confirmed=True)
+        run = self.manager.worker_run
         self.assertIsNotNone(self.manager.worker)
 
     def test_remove_running_task_is_rejected(self):
         self.start()
         with self.assertRaisesRegex(ValueError, "暂停"):
             self.action("profiles/secret/remove")
-        self.assertIn("secret", self.manager.profiles)
+        self.assertIsNotNone(self.manager.catalog.get("profiles", "secret"))
 
     def test_removed_custom_task_no_longer_uses_capacity_or_name(self):
         settings = self.custom_settings()
         self.action("profiles/create", name="temporary", settings=settings)
-        identifier = next(k for k in self.manager.profiles if k.startswith("custom-"))
+        identifier = self.saved("customProfiles")[0]["id"]
         self.action(f"profiles/{identifier}/remove")
         self.action("profiles/create", name="temporary", settings=settings)
-        self.assertEqual(1, len(self.manager.state["customProfiles"]))
+        self.assertEqual(1, len(self.saved("customProfiles")))
 
     def test_custom_recipe_rejects_command_injection_and_invalid_parameters(self):
         settings = self.custom_settings()
@@ -1025,7 +1102,7 @@ class ServiceTest(unittest.TestCase):
         self.action("profiles/create",name="任务",settings=settings)
         with self.assertRaises(InvalidProfile):
             self.action("profiles/create",name="任务",settings=settings)
-        self.assertEqual(1,len(self.manager.state["customProfiles"]))
+        self.assertEqual(1,len(self.saved("customProfiles")))
 
     def checkpoint(self, run):
         point = Path(run["output"]) / "checkpoint-100"
@@ -1045,7 +1122,7 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(Path(run["properties"]).is_file())
         with self.assertRaises(ValueError):
             self.start()
-        self.assertEqual(1, len(self.manager.state["runs"]))
+        self.assertEqual(1, len(self.saved("runs")))
 
     def test_resume_uses_same_output_and_selected_checkpoint(self):
         run = self.start()
@@ -1053,10 +1130,11 @@ class ServiceTest(unittest.TestCase):
         self.manager.worker.code = 125
         self.manager.tick()
         self.action(f"runs/{run['id']}/resume", checkpoint=point.name, confirmed=True)
+        run = self.manager.worker_run
         command_file = Path(self.manager.worker.args[0][-1])
         self.assertIn("action=resume", command_file.read_text())
         self.assertIn(point.as_posix(), command_file.read_text())
-        self.assertEqual(1, len(self.manager.state["runs"]))
+        self.assertEqual(1, len(self.saved("runs")))
 
     def test_resume_rejects_foreign_or_incomplete_checkpoint(self):
         run = self.start()
@@ -1103,7 +1181,7 @@ class ServiceTest(unittest.TestCase):
     def test_restart_marks_active_run_interrupted_and_never_restarts_training(self):
         self.start()
         restarted = Manager(self.config, FakeChild)
-        self.assertEqual("interrupted", restarted.state["runs"][0]["status"])
+        self.assertEqual("interrupted", self.saved("runs", restarted)[0]["status"])
         self.assertIsNone(restarted.worker)
 
     def test_finished_optimization_is_not_resumable(self):
@@ -1375,7 +1453,10 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual("exporting", run["status"])
 
     def test_disabled_profile_cannot_launch_through_api(self):
-        self.manager.profiles["secret"]["enabled"] = False
+        from catalog import set_profile
+        profile = self.manager.catalog.get("profiles", "secret")
+        with self.manager.store.transaction() as db:
+            set_profile(db, self.root, dict(profile, enabled=False), True)
         with self.assertRaises(ValueError):
             self.start()
         self.assertIsNone(self.manager.worker)
@@ -1416,7 +1497,7 @@ class ServiceTest(unittest.TestCase):
                     rangeErrors=0, boundaryErrors=0, completed=False)
         atomic_json(report_file, dict(judge="secret-selection-v1", model="example.gguf", modelSha256="0" * 64,
                                      datasetSha256="1" * 64, cases=[case], rows=1))
-        revision = self.manager.state["revision"]
+        revision = self.manager.revision
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.manager))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -1453,7 +1534,7 @@ class ServiceTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as cross_site:
                 urlopen(Request(case_url, headers={"Sec-Fetch-Site": "cross-site"}))
             self.assertEqual(403, cross_site.exception.code)
-            self.assertEqual(revision, self.manager.state["revision"])
+            self.assertEqual(revision, self.manager.revision)
             self.assertFalse(self.manager.busy())
         finally:
             server.shutdown()
@@ -1468,6 +1549,11 @@ class ServiceTest(unittest.TestCase):
             with urlopen(url + "/api/state") as response:
                 state = json.load(response)
             self.assertNotIn("profiles", state)
+            with patch.object(self.manager.store, "transaction", side_effect=ValueError("Database unavailable")):
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(url + "/api/state")
+                self.assertEqual(503, failure.exception.code)
+                self.assertEqual({"error": "Database unavailable"}, json.load(failure.exception))
             with urlopen(url + "/api/records?kind=profiles&q=SECRET&page=2") as response:
                 page = json.load(response)
             self.assertEqual(1, page["page"])
@@ -1646,6 +1732,7 @@ timeout.seconds=60
             time.sleep(.1)
         self.assertEqual("paused", run["status"], (self.manager.state_dir / (run["id"] + ".log")).read_text(encoding="utf-8", errors="replace"))
         self.action(f"runs/{run['id']}/resume", checkpoint="checkpoint-1", confirmed=True)
+        run = self.manager.worker_run
         while self.manager.worker:
             self.assertLess(time.monotonic(), deadline)
             self.manager.tick()

@@ -11,17 +11,13 @@ from uuid import NAMESPACE_URL, uuid5
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "veto-training" / "service"))
 try:
     from eval_engine import preview
-    from evaluation_plans import read_config, validate_plan
+    from evaluation_plans import plan_at_revision, validate_plan
 finally:
     sys.path.pop(0)
 
 
-def saved_plan(path, identifier, revision):
-    plans = read_config(path.absolute(), [])
-    matching = [item for item in plans if item["id"] == identifier and item["revision"] == revision]
-    if len(matching) != 1:
-        raise ValueError("Select one existing web plan and its exact revision")
-    plan = matching[0]
+def saved_plan(root, identifier, revision):
+    plan = plan_at_revision(root, identifier, revision)
     validate_plan(plan)
     judge = plan["judge"]
     if judge["kind"] != "python" or not plan["renderer"]["numberLines"]:
@@ -85,9 +81,8 @@ def export(source, destination, plan):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--plans", type=Path, required=True, help="Trainer evaluation-plans.json")
     parser.add_argument("--plan-id", required=True)
     parser.add_argument("--revision", type=int, required=True)
     options = parser.parse_args()
-    selected = saved_plan(options.plans, options.plan_id, options.revision)
+    selected = saved_plan(Path(__file__).resolve().parents[2], options.plan_id, options.revision)
     print(export(Path(__file__).resolve().parent / "data/secret-agent", options.destination, selected))

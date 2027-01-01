@@ -57,6 +57,15 @@ not require starting another frontend server. This console is developer-only and
 is excluded from release artifacts. See [service/DESIGN.md](service/DESIGN.md) for
 the deliberately separate UI scope.
 
+The console requires PostgreSQL and the Python dependencies in
+`veto-training/service/requirements.txt`. Configure its connection with
+`VETO_TRAINER_DSN` or the repository's core datasource settings. The console
+uses a schema assigned to its repository. The role needs permission to create
+that schema. Install with `python -m pip install -r veto-training/service/requirements.txt`
+in the console environment. Back up PostgreSQL alongside the project files.
+The first launch imports the existing console catalogue and leaves the original
+files in place. New edits are recorded in PostgreSQL.
+
 ### Evaluation plans
 
 On [评测](http://127.0.0.1:8778/?page=evaluations), choose 新建方案.
@@ -106,7 +115,7 @@ what the judge compared.
 To reproduce the training format, select the same saved plan and revision.
 The offline full-data builder
 `veto-secret-protection/training/prepare_full_selections.py` requires a new
-destination plus `--plans <path-to-evaluation-plans.json> --plan-id <id> --revision <n>`.
+destination plus `--plan-id <id> --revision <n>`. It reads the selected revision from the same PostgreSQL schema as the console.
 It requires numbered input and a Python reference function. It uses the saved renderer and tools on the
 training and validation sources only. It never reads the plan's test rows.
 The saved reports and frozen snapshots stay unchanged.
@@ -284,6 +293,13 @@ model directories and must not enter Git or Git LFS.
 subprocesses, including failure, timeout, cancellation and artifact isolation.
 It does not train a model. Python unit tests run with
 `python -B -m unittest discover -s veto-training/python` from the repository root.
+
+Run the Trainer service tests from the repository root with
+`python -B veto-training/service/run_tests.py`. The configured PostgreSQL role
+needs `CREATEDB`. The runner creates a separate database for each invocation and
+drops it after the tests. Add `-k test_name` to run a focused subset.
+Run the data preparation suite with the same isolated test runner and
+`-s veto-secret-protection/training`.
 
 Trainer UI uses Vue 3 + Focess UI, with labeled actions and a persisted light/dark choice. Run details hide artifacts whose files no longer exist and use current recovery state instead of stale historical prose. In `veto-training/service/web`, run `npm ci`, `npm test`, and `npm run build` before starting the service. The service serves `web/dist` at port 8778; Node is needed for builds, not at runtime. Task removal retains run history and model files.
 

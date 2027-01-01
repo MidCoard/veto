@@ -26,16 +26,17 @@ from evaluation_plans import EvaluationPlans, catalog as evaluation_catalog
 from datasets import Datasets
 from downloads import Downloads
 from profiles import DEFAULTS, InvalidProfile, validate
-from assets import entry, identity, include_references, local_path, model_available, register, record_count
+from assets import entry, references, local_path, model_available, register, record_count
 from atomic import replace_with_retry
 from readiness import architecture_issue, check
 from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES
 from selection_review import SelectionReview
 from report_pages import report_page
 from records import records
+from catalog import ACTIVE, Catalog, add_asset, bump, properties, set_profile, stream
 
 ASSETS = Path(__file__).parent / "web" / "dist"
-ACTIVE = {"starting", "running", "pause_pending", "pausing", "exporting"}
+
 # The exporter is a separate CLI. Load its pure merge check without adding its
 # worker directory to the console's module search path.
 complete_merged = runpy.run_path(str(Path(__file__).resolve().parents[1] / "python" / "export.py"))["complete_merged"]
@@ -80,18 +81,6 @@ def atomic_json(path, value):
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     temporary.write_bytes(data)
     replace_with_retry(temporary, path)
-
-
-def properties(path):
-    # Maintainer profiles use ordinary key=value properties, without Java escapes.
-    result = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip() and not line.lstrip().startswith(("#", "!")):
-            key, value = line.split("=", 1)
-            if "\\" in value:
-                raise ValueError("Profile paths must use forward slashes")
-            result[key.strip()] = value.strip()
-    return result
 
 
 def locked(path):
@@ -255,10 +244,9 @@ class Manager:
     def __init__(self, config, child_factory=Child):
         self.config = config
         self.root = Path(config["repository"]).resolve()
-        self.datasets = Datasets(self.root / "work/training-datasets", self.reserve_dataset)
+        self.datasets = Datasets(self.root / "work/training-datasets", self.reserve_dataset, project_root=self.root)
         self.state_dir = Path(config["stateDirectory"]).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.path = self.state_dir / "state.json"
         self.lock = threading.RLock()
         self.factory = child_factory
         self.checking = False
@@ -283,48 +271,26 @@ class Manager:
         self.selection_review = SelectionReview(self.root, self.state_dir, self.storage.require, self.evaluation.temporary_case)
         self.evaluation_revision = 0
         self.datasets.recover()
-        self.profiles = {p["id"]: p for p in config["profiles"]}
-        if any(not k.replace("-", "").isalnum() for k in self.profiles):
-            raise ValueError("Invalid training profile identifier")
-        self.state = read_json(self.path, {"revision": 0, "runs": []})
-        self.state.setdefault("customProfiles", [])
-        self.state.setdefault("removedProfiles", [])
-        self.profiles.update({p["id"]: p for p in self.state["customProfiles"]})
-        for identifier in self.state["removedProfiles"]:
-            self.profiles.pop(identifier, None)
-        for run in self.state["runs"]:
-            if run["status"] in ACTIVE:
-                run.update(status="interrupted", message="服务上次意外退出；可从完整保存点恢复。")
-        if not self.state["runs"]:
-            for profile in self.profiles.values():
-                source = self.root / profile["properties"]
-                output = self.root / properties(source)["output.directory"]
-                if output.exists():
-                    self.state["runs"].append({"id": profile["id"] + "-existing",
-                        "profile": profile["id"], "properties": str(source), "output": str(output),
-                        "status": "interrupted", "message": profile.get("previousStatus", "已有运行目录"),
-                        "updated": stamp(), "progress": {}})
-        if "assets" not in self.state:
-            self.state["assets"] = []
-            for _, _, values in self.asset_references():
-                self.state["assets"] = include_references(self.root, self.state["assets"], values)
-        self.save()
-        self.datasets.recover_purges(self.require_dataset_unused, self.remove_dataset_registrations)
+        self.catalog = Catalog(self.root, self.state_dir / "state.json", config["profiles"], stamp)
+        self.store = self.catalog.store
+        self.datasets.recover_purges(self.require_dataset_unused, self.catalog.purge_registrations)
 
-    def save(self):
-        atomic_json(self.path, self.state)
+    @property
+    def revision(self):
+        with self.store.transaction() as db:
+            return db.execute("SELECT revision FROM trainer_state").fetchone()["revision"]
 
-    def change(self, run, **values):
-        run.update(values, updated=stamp())
-        self.state["revision"] += 1
-        self.save()
+    def change(self, run, *, outputs=(), **values):
+        updated = dict(run, **values, updated=stamp())
+        self.catalog.save(updated, advance=True, outputs=outputs)
+        run.update(updated)
 
     def describe_run(self, run):
         row = dict(run)
-        row["name"] = run.get("name", self.profiles.get(run["profile"], {}).get("name", run["profile"]))
+        row["name"] = run.get("name", run["profile"])
         row.pop("properties", None)
         row["checkpoints"] = checkpoints(Path(run["output"]))
-        row["exportReady"] = run["status"] in ("failed", "interrupted") and export_ready(Path(run["output"]))
+        row.update(self.recovery_info(run, len(row["checkpoints"])))
         row["artifacts"] = []
         row["unavailableArtifacts"] = []
         for artifact in run.get("artifacts", []):
@@ -337,17 +303,24 @@ class Manager:
             output = Path(run["output"])
             row["trainingReport"] = training_report(output, run["progress"].get("completed_step"))
             row["qualityReport"] = quality_report(output, row["artifacts"])
-        if run["status"] in ("failed", "interrupted") and not row["checkpoints"] and not row["exportReady"] and not run.get("diagnostic"):
-            row["message"] = "没有可恢复的保存点或模型，请查看日志。"
         return row
 
+    @staticmethod
+    def recovery_info(run, checkpoint_count):
+        if run["status"] not in ("failed", "interrupted"):
+            return {"exportReady": False}
+        ready = export_ready(Path(run["output"]))
+        if not ready and not checkpoint_count and not run.get("diagnostic"):
+            return {"exportReady": False, "message": "没有可恢复的保存点或模型，请查看日志。"}
+        return {"exportReady": ready}
+
     def snapshot(self):
-        with self.lock:
-            return {"revision": self.state["revision"], "csrf": self.token,
+        with self.lock, self.store.transaction() as db:
+            return {"revision": self.revision, "csrf": self.token,
                 "capacity": self.storage.snapshot(),
                 "evaluation": dict(self.evaluation.snapshot(), revision=self.evaluation_revision),
                 "backend": self.backend_status, "frontend": self.frontend_status, "stopping": self.stopping,
-                "busy": self.busy(), "runCount": len(self.state["runs"]),
+                "busy": self.busy(), "runCount": db.execute("SELECT count(*) AS n FROM runs").fetchone()["n"],
                 "activeDownload": self.downloads.active(),
                 "activeRun": self.worker_run["id"] if self.worker_run else None,
                 "storage": self.storage.volumes(),
@@ -370,20 +343,17 @@ class Manager:
             row["datasetId"] = self.datasets.snapshot_owner(files["training.data"], files["validation.data"])
         return row
 
-    def templates(self):
-        result = []
-        for profile in self.config["profiles"]:
-            settings = self.profile_settings(profile)
-            model = settings["base.model"]
-            if model and not (self.root / model).exists():
-                cache = Path(self.config.get("environment", {}).get("HF_HOME", str(Path.home() / ".cache/huggingface"))) / "hub" / ("models--" + model.replace("/", "--"))
-                ref = cache / "refs/main"
-                if ref.is_file():
-                    snapshot = cache / "snapshots" / ref.read_text().strip()
-                    if (snapshot / "config.json").is_file():
-                        settings["base.model"] = snapshot.as_posix()
-            result.append({"id": profile["id"], "name": profile["name"], "settings": settings})
-        return result
+    def describe_template(self, profile):
+        settings = self.profile_settings(profile)
+        model = settings["base.model"]
+        if model and not (self.root / model).exists():
+            cache = Path(self.config.get("environment", {}).get("HF_HOME", str(Path.home() / ".cache/huggingface"))) / "hub" / ("models--" + model.replace("/", "--"))
+            ref = cache / "refs/main"
+            if ref.is_file():
+                snapshot = cache / "snapshots" / ref.read_text().strip()
+                if (snapshot / "config.json").is_file():
+                    settings["base.model"] = snapshot.as_posix()
+        return {"id": profile["id"], "name": profile["name"], "settings": settings}
 
     def check_profile(self, profile, values):
         template_id = profile.get("purpose", profile["id"])
@@ -411,40 +381,22 @@ class Manager:
         paths = [(p, "gguf") for p in sorted((output / "gguf").glob("*.gguf"))]
         if (output / "merged/config.json").is_file():
             paths.append((output / "merged", "huggingface"))
-        known = {identity(Path(a["path"])) for a in self.state["assets"] if a["kind"] == "model"}
-        for path, format in paths:
-            if identity(path) not in known:
-                self.state["assets"].append(entry(path, "model", run.get("name", run["id"]) + " / " + path.name, format))
-        run["artifacts"] = [p.as_posix() for p, _ in paths]
-
-    def asset_references(self):
-        references = []
-        sources = [("tasks", p["name"], self.root / p["properties"])
-                   for p in self.profiles.values() if p.get("enabled", True)]
-        sources += [("runs", r["id"], Path(r["properties"])) for r in self.state["runs"]]
-        for group, label, source in sources:
-            try:
-                values = properties(source)
-                for key in ("base.model", "training.data", "validation.data"):
-                    if values.get(key):
-                        values[key] = str(local_path(self.root, values[key]))
-                references.append((group, label, values))
-            except (OSError, ValueError):
-                continue
-        for run in self.state["runs"]:
-            for artifact in run.get("artifacts", []):
-                references.append(("runs", run["id"], {"base.model": artifact}))
-        return references
+        self.change(run, outputs=paths, artifacts=[p.as_posix() for p, _ in paths],
+                    status="completed", message="模型已导出，尚未通过质量验收或部署。")
 
     def require_dataset_unused(self, target):
+        with self.store.transaction() as db:
+            self.check_references(db, target)
+
+    def check_references(self, db, target):
         def points_to_dataset(value):
             return bool(value) and local_path(self.root, value).is_relative_to(target)
 
-        sources = [("任务", profile["name"], self.root / profile["properties"])
-                   for profile in self.profiles.values()]
-        sources.extend(("运行", run.get("name", run["id"]), Path(run["properties"]))
-                       for run in self.state["runs"])
-        for group, name, source in sources:
+        for row in stream(db, """SELECT '任务' AS kind, payload FROM profiles WHERE NOT removed
+                                  UNION ALL SELECT '运行', payload FROM runs"""):
+            item = row["payload"]
+            group, name = row["kind"], item.get("name", item["id"])
+            source = self.root / item["properties"]
             try:
                 settings = properties(source)
                 referenced = source.resolve().is_relative_to(target) or any(
@@ -456,31 +408,23 @@ class Manager:
                 if group == "运行":
                     raise ValueError(f"运行「{name}」的冻结输入仍引用此数据集，不能永久删除。")
                 raise ValueError(f"任务「{name}」引用了此数据集，请先为任务选择其他数据集。")
-        if any(points_to_dataset(value) for run in self.state["runs"]
-               for value in [run.get("output"), *run.get("artifacts", [])]):
-            raise ValueError("运行历史引用了此数据集，不能永久删除。")
-        if any(asset["kind"] != "dataset" and points_to_dataset(asset["path"])
-               for asset in self.state["assets"]):
-            raise ValueError("已登记的模型引用了此数据集，不能永久删除。")
-        if any(plan["dataset"] == target.name for plan in self.evaluation_plans.plans()):
+            if group == "运行" and any(points_to_dataset(value) for value in
+                                      (item.get("output"), *item.get("artifacts", []))):
+                raise ValueError("运行历史引用了此数据集，不能永久删除。")
+        for row in stream(db, "SELECT payload FROM assets WHERE kind='model'"):
+            if points_to_dataset(row["payload"]["path"]):
+                raise ValueError("已登记的模型引用了此数据集，不能永久删除。")
+        if self.evaluation_plans.uses_dataset(target.name):
             raise ValueError("已保存的评测方案引用了此数据集，请先将方案改用其他数据集。")
         if any(points_to_dataset(spec["path"]) for spec in evaluation_catalog(self.root)["datasets"]):
             raise ValueError("配置的评测数据源引用了此数据集，不能永久删除。")
         if self.datasets.referenced_by_dataset(target):
             raise ValueError("另一个数据集引用了此数据集，不能永久删除。")
 
-    def remove_dataset_registrations(self, target):
-        assets = [asset for asset in self.state["assets"] if asset["kind"] != "dataset"
-                  or not local_path(self.root, asset["path"]).is_relative_to(target)]
-        if len(assets) != len(self.state["assets"]):
-            next_state = dict(self.state, assets=assets, revision=self.state["revision"] + 1)
-            atomic_json(self.path, next_state)
-            self.state = next_state
-
     def create_profile(self, payload, editing=None):
         templates = {profile["id"]: profile for profile in self.config["profiles"]}
         if editing:
-            recipe = self.profiles[editing]
+            recipe = self.catalog.get("profiles", editing)
             purpose = recipe.get("purpose", editing)
         else:
             purpose = payload.get("template", next(iter(templates), None))
@@ -500,31 +444,30 @@ class Manager:
             snapshots = self.datasets.export(payload["dataset"], {"datasetRevision": payload.get("datasetRevision")})
             settings_input.update({"training.data": snapshots["train"], "validation.data": snapshots["validation"]})
         name, settings = validate(self.root, payload.get("name"), settings_input)
-        if any(p["name"] == name and p["id"] != editing and p.get("enabled", True) for p in self.profiles.values()):
-            raise InvalidProfile("name", "已有同名任务，请换一个名称。")
+        with self.store.transaction() as db:
+            if db.execute("""SELECT 1 FROM profiles WHERE enabled AND NOT removed AND name=%s
+                             AND id IS DISTINCT FROM %s LIMIT 1""", (name, editing)).fetchone():
+                raise InvalidProfile("name", "已有同名任务，请换一个名称。")
         self.storage.require(state_bytes=100_000)
         identifier = editing or "custom-" + secrets.token_hex(6)
         runtime["model.name"] = source.get("model.name", identifier)
         runtime.update(settings)
-        assets = include_references(self.root, self.state["assets"], settings)
         runtime["action"] = "train"
         path = self.state_dir / (identifier + "-recipe-" + secrets.token_hex(4) + ".properties")
         path.write_text("\n".join(f"{k}={v}" for k, v in runtime.items()), encoding="utf-8")
         profile = {"id": identifier, "purpose": purpose, "name": name, "properties": str(path), "enabled": True,
                    "scope": f"{Path(settings['base.model']).name} · {settings['prompt.format']} · {settings['epochs']} 轮"}
-        next_state = dict(self.state,
-            customProfiles=[p for p in self.state["customProfiles"] if p["id"] != identifier] + [profile],
-            assets=assets, revision=self.state["revision"] + 1)
-        atomic_json(self.path, next_state)
-        self.state = next_state
-        self.profiles[identifier] = profile
+        with self.store.transaction() as db:
+            set_profile(db, self.root, profile, True)
+            for asset in references(self.root, settings):
+                add_asset(db, asset)
+            bump(db)
 
     def busy(self):
         return self.checking or self.worker is not None or self.downloads.worker is not None or self.evaluation.active
 
     def evaluation_changed(self):
-        self.state["revision"] += 1
-        self.evaluation_revision = self.state["revision"]
+        self.evaluation_revision = self.catalog.bump()
 
     def evaluation_action(self, operation, payload):
         if operation == "preview":
@@ -538,7 +481,7 @@ class Manager:
         if operation == "start":
             if self.busy():
                 raise ValueError("请等待训练、下载或评测结束。")
-            asset = next((a for a in self.state["assets"] if a["id"] == payload.get("asset")), None)
+            asset = self.catalog.get("assets", payload.get("asset"))
             if not asset or asset["kind"] != "model" or asset["format"] != "gguf":
                 raise ValueError("请选择已登记的 GGUF 模型。")
             snapshot = self.evaluation_plans.snapshot(payload.get("planId"), payload.get("planRevision"))
@@ -559,6 +502,7 @@ class Manager:
     def env(self, training=False):
         result = dict(os.environ)
         result.update(self.config.get("environment", {}))
+        result = {k: v for k, v in result.items() if k.upper() != "VETO_TRAINER_DSN"}
         result.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                       PYTHONUNBUFFERED="1", PYTHONFAULTHANDLER="1",
                       TMP=str(self.state_dir), TEMP=str(self.state_dir))
@@ -575,10 +519,11 @@ class Manager:
 
     def launch(self, run, action, checkpoint=None):
         self.storage.require(output=Path(run["output"]))
-        for other in self.state["runs"]:
-            output = Path(other["output"])
-            if locked(output / "training.lock") or locked(output / "worker.lock"):
-                raise ValueError("已有训练进程；等待它保存并退出后再继续。")
+        with self.store.transaction() as db:
+            for other in stream(db, "SELECT payload->>'output' AS output FROM runs"):
+                output = Path(other["output"])
+                if locked(output / "training.lock") or locked(output / "worker.lock"):
+                    raise ValueError("已有训练进程；等待它保存并退出后再继续。")
         profile = properties(Path(run["properties"]))
         profile["action"] = action
         if checkpoint:
@@ -685,14 +630,14 @@ class Manager:
                 kind = data.get("kind", "unknown")
                 if kind in ("monitor_ended", "windows_monitor_started", "windows_historical_event", "progress_resumed", "windows_monitor_recovered"):
                     run["monitorStatus"] = data
-                    self.save()
+                    self.catalog.save(run)
                     return
                 if kind in ("monitor_unavailable", "monitor_incomplete"):
                     run["monitorStatus"] = dict(data, incomplete=True)
                 # Shutdown/driver/watchdog warnings must not hide the worker's failure.
                 if run.get("diagnostic", {}).get("kind") in ("training_exception", "process_exit"):
                     if kind not in ("training_exception", "process_exit"):
-                        self.save()
+                        self.catalog.save(run)
                         return
                 run["diagnostic"] = data
                 kind = data.get("kind", "unknown")
@@ -723,7 +668,7 @@ class Manager:
                         message = f"正在计算第 {current} 步。" if current > completed else f"已完成第 {completed} 步。"
                     self.change(run, status="running", message=message)
                 else:
-                    self.save()
+                    self.catalog.save(run)
             if event_type == "phase_complete" and data.get("phase") == "training":
                 self.change(run, status="exporting", message="训练完成，正在合并并导出模型。")
 
@@ -762,7 +707,7 @@ class Manager:
         self.storage.require(data_bytes=size)
 
     def require_current(self, payload):
-        if payload.get("revision") != self.state["revision"]:
+        if payload.get("revision") != self.revision:
             raise ValueError("状态已变化，请刷新后重试。")
         if self.stopping:
             raise ValueError("服务正在停止。")
@@ -774,9 +719,9 @@ class Manager:
             self.require_current(payload)
             if self.busy():
                 raise ValueError("请等待当前任务结束后再检查或启动训练。")
-            if identifier not in self.profiles:
+            profile = self.catalog.get("profiles", identifier)
+            if not profile:
                 raise ValueError("任务不存在。")
-            profile = self.profiles[identifier]
             if start:
                 if payload.get("confirmed") is not True:
                     raise ValueError("请确认开始训练。")
@@ -807,7 +752,6 @@ class Manager:
         path.write_text("\n".join(f"{k}={v}" for k, v in values.items()), encoding="utf-8")
         run = {"id": run_id, "name": profile["name"], "profile": identifier, "properties": str(path),
                "output": str(output), "status": "starting", "progress": {}, "updated": stamp()}
-        self.state["runs"].append(run)
         try:
             self.launch(run, "train")
         except (OSError, ValueError):
@@ -850,7 +794,7 @@ class Manager:
                     if self.busy():
                         raise ValueError("请等待当前任务结束后再永久删除数据集。")
                     return self.datasets.purge(identifier, payload, self.require_dataset_unused,
-                                               self.remove_dataset_registrations)
+                                               self.catalog.purge_registrations)
                 source = local_path(self.root, payload.get("path")) if operation == "import" else None
                 return self.datasets.mutate(identifier, operation, payload, source)
             if parts == ["downloads", "create"] or len(parts) == 3 and parts[0] == "downloads":
@@ -872,16 +816,17 @@ class Manager:
                 return
             if parts == ["assets", "create"]:
                 self.storage.require(state_bytes=100_000)
-                asset = register(self.root, self.state["assets"], payload)
-                next_state = dict(self.state, assets=[*self.state["assets"], asset], revision=self.state["revision"] + 1)
-                atomic_json(self.path, next_state)
-                self.state = next_state
+                asset = register(self.root, payload)
+                with self.store.transaction() as db:
+                    if not add_asset(db, asset):
+                        raise ValueError("该路径已经登记。")
+                    bump(db)
                 return
             if parts == ["service", "stop"]:
                 if self.worker_run and self.worker_run["status"] != "exporting":
                     self.pause(self.worker_run)
                 self.stopping = True
-                self.state["revision"] += 1
+                self.catalog.bump()
                 return
             if len(parts) != 3:
                 raise ValueError("未知操作。")
@@ -889,7 +834,7 @@ class Manager:
             if kind == "assets" and action == "remove":
                 if self.evaluation.active:
                     raise ValueError("评测期间无法移除模型。")
-                asset = next((a for a in self.state["assets"] if a["id"] == identifier), None)
+                asset = self.catalog.get("assets", identifier)
                 if asset is None:
                     raise ValueError("模型不存在。")
                 if asset["kind"] == "model":
@@ -907,33 +852,30 @@ class Manager:
                         else:
                             target.unlink()
                     self.downloads.remove(path)
-                next_state = dict(self.state, assets=[a for a in self.state["assets"] if a["id"] != identifier],
-                                  revision=self.state["revision"] + 1)
-                atomic_json(self.path, next_state)
-                self.state = next_state
+                with self.store.transaction() as db:
+                    db.execute("DELETE FROM assets WHERE id=%s", (identifier,))
+                    bump(db)
                 return
             if kind == "profiles" and action == "update":
-                if identifier not in self.profiles:
+                if not self.catalog.get("profiles", identifier):
                     raise ValueError("任务不存在。")
-                if any(r["profile"] == identifier and r["status"] in ACTIVE for r in self.state["runs"]):
+                if self.catalog.active(identifier):
                     raise ValueError("请先暂停该任务的训练。")
                 self.create_profile(payload, identifier)
                 return
             if kind == "profiles" and action == "remove":
-                if identifier not in self.profiles:
+                if not self.catalog.get("profiles", identifier):
                     raise ValueError("任务不存在。")
-                if any(r["profile"] == identifier and r["status"] in ACTIVE for r in self.state["runs"]):
+                if self.catalog.active(identifier):
                     raise ValueError("请先暂停该任务的训练。")
                 # Remove only the saved task from the list. Frozen run recipes,
                 # datasets and all model artifacts retain their current owner.
-                next_state = dict(self.state, removedProfiles=[*self.state["removedProfiles"], identifier],
-                    customProfiles=[p for p in self.state["customProfiles"] if p["id"] != identifier],
-                    revision=self.state["revision"] + 1)
-                atomic_json(self.path, next_state)
-                self.state = next_state
-                del self.profiles[identifier]
+                with self.store.transaction() as db:
+                    db.execute("UPDATE profiles SET removed=true WHERE id=%s", (identifier,))
+                    bump(db)
                 return
-            run = next((r for r in self.state["runs"] if r["id"] == identifier), None)
+            run = (self.worker_run if self.worker_run and self.worker_run["id"] == identifier
+                   else self.catalog.get("runs", identifier))
             if kind != "runs" or run is None:
                 raise ValueError("运行不存在。")
             if action == "logs":
@@ -949,9 +891,7 @@ class Manager:
             if action in ("archive", "restore"):
                 if run["status"] in ACTIVE:
                     raise ValueError("请先暂停训练。")
-                run["archived"] = action == "archive"
-                self.state["revision"] += 1
-                self.save()
+                self.change(run, archived=action == "archive")
             elif action == "stop":
                 if payload.get("confirmed") is not True or run is not self.worker_run or not self.worker:
                     raise ValueError("请确认停止当前训练。")
@@ -1011,16 +951,11 @@ class Manager:
                 self.evaluation.tick()
                 if not self.evaluation.active:
                     self.evaluation_changed()
-            for row in self.downloads.snapshot():
-                if row["status"] == "completed" and self.downloads.worker is None and not row.get("registered"):
-                    path = Path(row["path"])
-                    if not any(identity(Path(a["path"])) == identity(path) for a in self.state["assets"]):
-                        self.state["assets"].append(entry(path, "model", row["repo"], "huggingface"))
-                        self.state["revision"] += 1
-                        self.save()
-                    with self.downloads.lock:
-                        next(r for r in self.downloads.rows if r["id"] == row["id"])["registered"] = True
-                        self.downloads.save()
+            for row in self.downloads.pending_registration():
+                with self.store.transaction() as db:
+                    if add_asset(db, entry(Path(row["path"]), "model", row["repo"], "huggingface")):
+                        bump(db)
+                    self.downloads.mark_registered(row["id"])
             while not self.events.empty():
                 run, generation, line = self.events.get_nowait()
                 self.progress(run, line, generation)
@@ -1049,7 +984,6 @@ class Manager:
                         self.change(run, status="paused", message="状态已保存，可以恢复。")
                     elif code == 0 and any((output / "gguf").glob("*.gguf")):
                         self.register_outputs(run)
-                        self.change(run, status="completed", message="模型已导出；尚未通过质量验收或部署。")
                     else:
                         log_path = self.state_dir / (run["id"] + ".log")
                         if run.get("diagnostic", {}).get("kind") not in ("training_exception", "process_exit"):
@@ -1105,7 +1039,7 @@ class Manager:
                         if run["status"] == "pause_pending" and (Path(run["output"]) / "training.lock").exists():
                             self.pause(run)
                         self.storage.require(output=Path(run["output"]))
-                        self.save()
+                        self.catalog.save(run)
                         run_timeout = self.config.get("runTimeoutSeconds", 172800)
                         if time.monotonic() - self.started > run_timeout:
                             raise ValueError(f"运行已达到 {run_timeout} 秒上限。")
@@ -1202,7 +1136,11 @@ def handler(manager):
             styles = f" 'nonce-{nonce}'" if nonce else ""
             self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'{styles}; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                # The browser cancelled a superseded page or search request.
+                self.close_connection = True
 
         def allowed(self, mutation=False):
             origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -1218,7 +1156,10 @@ def handler(manager):
             target = urlparse(self.path)
             route = target.path
             if route == "/api/state":
-                self.reply(200, manager.snapshot())
+                try:
+                    self.reply(200, manager.snapshot())
+                except ValueError as error:
+                    self.reply(503, {"error": str(error)})
                 return
             if route in ("/api/records", "/api/selection-report", "/api/selection-case"):
                 try:

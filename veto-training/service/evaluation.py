@@ -111,7 +111,8 @@ class Evaluation:
             if not self.binding["evidence"]:
                 self.transfer = TemporaryDetails()
                 command.extend(["--temporary-details", self.transfer.memory.name])
-            child = self.factory(command, self.root, env, self.log,
+            worker_env = {key: value for key, value in env.items() if key.upper() != "VETO_TRAINER_DSN"}
+            child = self.factory(command, self.root, worker_env, self.log,
                                  backend=True, memory_limit=10_000_000_000,
                                  on_line=lambda line: update_progress(state, line))
         except (OSError, RuntimeError, ValueError):

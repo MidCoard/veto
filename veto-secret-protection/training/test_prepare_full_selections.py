@@ -4,6 +4,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from prepare_full_selections import convert, preview, saved_plan
+from evaluation_plans import EvaluationPlans, plan_values
+from store import database
 from prepare_span_trial import calls, span_value
 
 
@@ -35,11 +37,12 @@ class FullSelectionsTest(unittest.TestCase):
     def test_exact_web_revision_supplies_both_sides_without_loading_its_test_split(self):
         plan = selection_plan()
         with TemporaryDirectory() as folder:
-            path = Path(folder) / "plans.json"
-            path.write_text(json.dumps([plan]), encoding="utf8")
+            root = Path(folder)
+            with database(root).transaction() as db:
+                EvaluationPlans.insert(db, plan_values(plan))
             with self.assertRaises(ValueError):
-                saved_plan(path, "projection", 3)
-            selected = saved_plan(path, "projection", 4)
+                saved_plan(root, "projection", 3)
+            selected = saved_plan(root, "projection", 4)
             selected["tools"]["definitions"][0]["function"]["name"] = "find_name"
             selected["renderer"]["template"] = "Text\n{{input}}"
             result = convert(fixture("A=B", "B"), selected)

@@ -181,69 +181,91 @@ def report_paths(root):
     directory = root / REPORT_DIR
     if directory.resolve() != directory:
         raise ValueError("评测报告目录不可用。")
-    paths = [path for path in directory.glob("evaluation-*.json")
-             if re.fullmatch("evaluation-[a-f0-9]{64}[.]json", path.name)]
-    paths.sort(key=lambda path: (path.stat(follow_symlinks=False).st_mtime_ns, path.name), reverse=True)
     previous = archive_path(root)
+    for path in directory.glob("evaluation-*.json"):
+        if re.fullmatch("evaluation-[a-f0-9]{64}[.]json", path.name) and path != previous:
+            yield path
     if previous and previous.is_file():
-        paths.append(previous)
-    return paths
+        yield previous
 
 
-def report_list(root, summaries=None):
-    """Cache menu fields only. Opening a report always checks the actual file and digest."""
-    results, current = [], {}
-    policy = catalog(root).get("archive")
-    for path in report_paths(root):
-        if path.is_symlink() or path.resolve() != path:
-            continue
-        info = path.stat()
-        stamp = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, policy)
-        prior = summaries.get(path) if summaries is not None else None
-        if prior and prior[0] == stamp:
-            entry = prior[1]
-        else:
-            report = selection_report(root, path=path)
-            if report["status"] != "completed":
-                continue
-            entry = dict(reportId=report["reportId"], model=report["model"], rows=len(report["cases"]),
-                         name=report.get("plan", {}).get("name", "历史评测"))
-        current[path] = (stamp, entry)
-        results.append(entry.copy())
-    if summaries is not None:
-        summaries.clear()
-        summaries.update(current)
-    return results
+JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]]')
+JSON_ARRAY = re.compile(r"\s*:\s*\[")
 
 
-def load_report(root, *, path=None, row_number=None, validate_observations=False, report_id=None):
+def evidence_spans(data):
+    """Find byte ranges for individual case objects in the validated JSON document."""
+    encoding = json.detect_encoding(data)
+    text = data.decode(encoding)
+    codec = encoding
+    offset = 0
+    if encoding == "utf-8-sig":
+        codec, offset = "utf-8", 3
+    elif encoding in ("utf-16", "utf-32"):
+        codec = encoding + ("-le" if data[0] == 255 else "-be")
+        offset = 2 if encoding == "utf-16" else 4
+    depth = 0
+    cases = False
+    position = 0
+    start = 0
+    prefix = offset
+    spans = []
+    for token in JSON_TOKENS.finditer(text):
+        symbol = token.group()
+        if (depth == 1 and symbol.startswith('"') and JSON_ARRAY.match(text, token.end())
+                and json.loads(symbol) == "cases"):
+            cases = True
+            spans.clear()
+            position, offset = 0, prefix
+        if cases and depth == 2 and symbol == "{":
+            start = token.start()
+        if cases and depth == 3 and symbol == "}":
+            offset += len(text[position:start].encode(codec))
+            position = token.end()
+            size = len(text[start:position].encode(codec))
+            part = data[offset:offset + size]
+            spans.append((offset, size, digest(part)))
+            offset += size
+        if symbol in ("{", "["):
+            depth += 1
+        elif symbol in ("}", "]"):
+            depth -= 1
+            if cases and depth == 1:
+                cases = False
+    return spans
+
+
+def selection_report(root, *, path=None, validate_observations=False, report_id=None, spans=None):
+    """Verify a report and return counts, metadata and optional evidence offsets."""
     try:
         if report_id is not None:
             if not isinstance(report_id, str) or not re.fullmatch("[a-f0-9]{64}", report_id):
-                return {"status": "invalid"}, None
+                return {"status": "invalid"}
             path = root / REPORT_DIR / f"evaluation-{report_id}.json"
             if not path.exists():
                 path = archive_path(root)
         elif path is None:
-            path = next(iter(report_paths(root)), None)
+            previous = archive_path(root)
+            path = max(report_paths(root), key=lambda item: (item != previous,
+                       item.stat(follow_symlinks=False).st_mtime_ns, item.name), default=None)
         if path is None:
-            return {"status": "missing"}, None
+            return {"status": "missing"}
         if path.resolve() != path or path.is_symlink():
-            return {"status": "invalid"}, None
+            return {"status": "invalid"}
         with path.open("rb") as stream:
             data = stream.read(MAX_REPORT_BYTES + 1)
         if len(data) > MAX_REPORT_BYTES:
-            return {"status": "invalid"}, None
+            return {"status": "invalid"}
         report = json.loads(data)
         identity = digest(data)
         if (report_id is not None and identity != report_id) or (
                 path.name.startswith("evaluation-") and path.name != f"evaluation-{identity}.json"):
-            return {"status": "invalid"}, None
+            return {"status": "invalid"}
         if (not isinstance(report, dict)
                 or any(not re.fullmatch("[0-9a-f]{64}", report[key]) for key in ("modelSha256", "datasetSha256"))
                 or not isinstance(report["cases"], list) or type(report["rows"]) is not int
                 or not 0 < report["rows"] == len(report["cases"])):
-            return {"status": "invalid"}, None
+            return {"status": "invalid"}
         kind = "archive"
         metadata = {}
         if report["judge"] in ("evaluation-v2", "evaluation-v3", "evaluation-v4"):
@@ -265,7 +287,7 @@ def load_report(root, *, path=None, row_number=None, validate_observations=False
             if (not re.fullmatch(r"[^:/\\\x00-\x1f]{1,245}\.gguf", report["model"], re.I)
                     or not re.fullmatch("[a-f0-9]{32}", report["runId"])
                     or not plan["id"] or plan["revision"] < 1):
-                return {"status": "invalid"}, None
+                return {"status": "invalid"}
             kind = plan["judge"]["kind"]
             metadata = dict(plan=plan, evidence=capture)
             if historical:
@@ -278,10 +300,9 @@ def load_report(root, *, path=None, row_number=None, validate_observations=False
                     or not re.fullmatch(r"[\w.+-]{1,160}\.gguf", report["model"], re.ASCII)
                     or capture and (type(report["evidenceVersion"]) is not int or report["evidenceVersion"] != 1
                                     or report["datasetSha256"] != archive_data(root).get("sha256"))):
-                return {"status": "invalid"}, None
+                return {"status": "invalid"}
         cases = []
-        actual = None
-        for index, row in enumerate(report["cases"], 1):
+        for row in report["cases"]:
             if report["judge"] not in ("evaluation-v3", "evaluation-v4"):
                 import_counts(row)
             counts = {key: row[key] for key in COUNTS}
@@ -293,30 +314,26 @@ def load_report(root, *, path=None, row_number=None, validate_observations=False
                     or type(row["completed"]) is not bool or ("plan" not in metadata and row["completed"] and counts["invalid"])
                     or (kind not in ("calls", "archive", "python") and (counts["calls"] != 1 or counts["expected"] != 1))
                     or ("observation" in row) != capture):
-                return {"status": "invalid"}, None
+                return {"status": "invalid"}
             if kind == "python":
                 if (type(row.get("pythonMatched")) is not bool or type(row.get("compared")) is not bool
                         or not row["compared"] and (counts["calls"] or counts["expected"])):
                     raise ValueError("Invalid Python verdict")
                 counts.update(pythonMatched=row["pythonMatched"], compared=row["compared"])
             cases.append(dict(counts, completed=row["completed"]))
-            if capture and (validate_observations or index == row_number):
-                captured = observation(row, plan["judge"] if "plan" in metadata else None)
-                if index == row_number:
-                    actual = captured
+            if capture and validate_observations:
+                observation(row, plan["judge"] if "plan" in metadata else None)
+        if capture and spans is not None:
+            spans.extend(evidence_spans(data))
+            if len(spans) != len(cases):
+                return {"status": "invalid"}
         return {"status": "completed", "judge": report["judge"], "model": report["model"],
                 "modelSha256": report["modelSha256"], "datasetSha256": report["datasetSha256"],
-                "reportId": identity, "cases": cases, **metadata}, actual
+                "reportId": identity, "cases": cases, **metadata}
     except FileNotFoundError:
-        return {"status": "missing"}, None
+        return {"status": "missing"}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
-        return {"status": "invalid"}, None
-
-
-def selection_report(root, *, path=None, validate_observations=False, report_id=None):
-    """Return counts and identifiers only, even for reports with saved outputs."""
-    report, _ = load_report(root, path=path, validate_observations=validate_observations, report_id=report_id)
-    return report
+        return {"status": "invalid"}
 
 
 def verified_targets(root, report, row_number, observation):
@@ -343,7 +360,7 @@ def archived_input(root, report, row_number):
     known = unavailable
     try:
         spec = archive_data(root)
-        if report["datasetSha256"] != spec.get("sha256") or spec["rows"] != len(report["cases"]):
+        if report["datasetSha256"] != spec.get("sha256") or spec["rows"] != report["rows"]:
             return unavailable
         source_id = dict(dataset=spec["id"], datasetRevision=spec["revision"], split=spec["split"])
         row = reference_row(root, source_id, report["datasetSha256"], row_number)

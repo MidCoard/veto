@@ -1,156 +1,183 @@
-"""Bounded views over Trainer records. Call with the manager lock held."""
-import re
-from collections import Counter
+"""PostgreSQL-backed console views, called with the manager lock held."""
 from pathlib import Path
 
-from assets import describe_assets, model_available
-from paging import paginate
-from selection_report import report_list
+from psycopg.types.json import Json
+
+from assets import describe, identity, model_available
+from catalog import terms
+from paging import sql_page
+from report_pages import report_menu
 
 
-RUN_LABELS = dict(starting="加载中", running="训练中", pause_pending="等待暂停", pausing="正在保存",
-                  paused="已暂停", completed="已导出", failed="失败", interrupted="已中断", exporting="导出中")
-DOWNLOAD_LABELS = dict(discovering="读取模型信息", downloading="下载中", paused="已暂停",
-                       failed="下载失败", completed="已下载")
+def file_version(path):
+    try:
+        stat = path.stat()
+        return stat.st_size, stat.st_mtime_ns, stat.st_ino
+    except OSError:
+        return None
 
 
-def by_name(item):
-    parts = re.split(r"([0-9]+)", item["name"].casefold())
-    return tuple((1, int(part)) if part.isascii() and part.isdigit() else (0, part) for part in parts), item["id"]
+def run_version(run):
+    output = Path(run["output"])
+    step = run["progress"].get("completed_step")
+    checkpoint = output / f"checkpoint-{step}"
+    paths = [output, output / "quality-evaluation.json", checkpoint / "complete.json",
+             checkpoint / "trainer_state.json", output / "merged", output / "gguf"]
+    paths.extend(Path(item) if item.lower().endswith(".gguf") else Path(item) / "config.json"
+                 for item in run.get("artifacts", ()))
+    if run["status"] != "completed":
+        paths.append(output / "lora-adapter")
+        for directory in sorted(output.glob("checkpoint-*")):
+            paths.extend((directory, directory / "complete.json"))
+    return repr((run["status"], step, [file_version(path) for path in paths]))
 
 
-def named_page(rows, params, project=dict, *, fields=("name", "id")):
-    names = Counter(row["name"] for row in rows)
-
-    def render(row):
-        item = project(row)
-        if names[row["name"]] > 1:
-            item["duplicateName"] = True
-        return item
-
-    return paginate(rows, params, key=lambda row: row["id"], search=lambda row: (row.get(k) for k in fields),
-                    project=render)
-
-
-def run_summary(manager, run):
+def run_summary(manager, db, run):
+    version = run_version(run)
+    cached = db.execute("SELECT payload FROM run_summary WHERE run_id=%s AND stamp=%s",
+                        (run["id"], version)).fetchone()
+    if cached:
+        result = dict(run, **cached["payload"])
+        if run["status"] in ("failed", "interrupted"):
+            result.update(manager.recovery_info(run, result["checkpointsCount"]))
+        result.pop("properties", None)
+        result.pop("artifacts", None)
+        return result
     row = manager.describe_run(run)
+    if run.get("artifacts"):
+        present = [identity(Path(path)) for path in row["artifacts"]]
+        outputs = [identity(Path(path)) for path in run["artifacts"]]
+        db.execute("""UPDATE assets SET available=(path_key=ANY(%s))
+                      WHERE kind='model' AND path_key=ANY(%s)""", (present, outputs))
+    parts = {}
     for field in ("checkpoints", "artifacts", "unavailableArtifacts"):
-        row[field + "Count"] = len(row.pop(field))
+        parts[field] = row.pop(field)
+        row[field + "Count"] = len(parts[field])
     if training := row.get("trainingReport"):
-        training["validationCount"] = len(training.pop("validations"))
+        parts["validations"] = training.pop("validations")
+        training["validationCount"] = len(parts["validations"])
     quality = row.get("qualityReport")
     if quality and "model" in quality:
-        quality["metricCount"] = len(quality.pop("exported", []))
         quality["hasBaseline"] = "baseline" in quality
-        quality.pop("baseline", None)
+        paired = {metric["label"]: metric for metric in quality.pop("baseline", [])}
+        parts["metrics"] = [dict(metric, baseline=paired.get(metric["label"]))
+                            for metric in quality.pop("exported", [])]
+        quality["metricCount"] = len(parts["metrics"])
+
+    def details():
+        for kind, items in parts.items():
+            for ordinal, item in enumerate(items):
+                if kind == "validations":
+                    key, fields = str(item["step"]), terms(item["step"], item["epoch"])
+                elif kind == "metrics":
+                    key, fields = item["label"], terms(item["label"])
+                else:
+                    key, fields = item, terms(item)
+                yield run["id"], kind, ordinal, key, fields, Json(item)
+
+    db.execute("DELETE FROM run_details WHERE run_id=%s", (run["id"],))
+    with db.cursor() as cursor:
+        cursor.executemany("INSERT INTO run_details VALUES (%s,%s,%s,%s,%s,%s)", details())
+    summary = {key: value for key, value in row.items() if key not in run}
+    db.execute("""INSERT INTO run_summary VALUES (%s,%s,%s) ON CONFLICT (run_id)
+                  DO UPDATE SET stamp=excluded.stamp, payload=excluded.payload""",
+               (run["id"], version, Json(summary)))
     return row
-
-
-def run_parts(manager, kind, owner, params):
-    source = next((row for row in manager.state["runs"] if row["id"] == owner), None)
-    if source is None:
-        raise ValueError("运行记录不存在。")
-    run = manager.describe_run(source)
-    if kind == "validations":
-        return paginate((run.get("trainingReport") or {}).get("validations", []), params,
-                        key=lambda row: str(row["step"]), search=lambda row: (row["step"], row["epoch"]))
-    if kind == "metrics":
-        report = run.get("qualityReport") or {}
-        paired = {metric["label"]: metric for metric in report.get("baseline", [])}
-        return paginate(report.get("exported", []), params, key=lambda row: row["label"],
-                        search=lambda row: (row["label"],),
-                        project=lambda row: dict(row, baseline=paired.get(row["label"])))
-    return strings(run[kind], params)
-
-
-def strings(values, params):
-    return paginate(values, params, key=str, search=lambda value: (value,))
-
-
-def model_links(manager, owner):
-    model = next((row for row in manager.state["assets"] if row["kind"] == "model" and row["id"] == owner), None)
-    if not model:
-        raise ValueError("模型不存在。")
-    return describe_assets([model], manager.asset_references())[0]
 
 
 def records(manager, params):
     if (params.keys() - {"kind", "owner", "archived", "selected", "q", "page"}
             or params.get("archived", "false") not in ("true", "false")):
         raise ValueError("列表查询参数无效。")
-    kind, owner = params.get("kind"), params.get("owner")
-    archived = params.get("archived") == "true"
-    if kind == "profiles":
-        rows = [item for item in manager.profiles.values() if item.get("enabled", True)]
-        active = {r["profile"] for r in manager.state["runs"] if r["status"] in
-                  ("starting", "running", "pause_pending", "pausing", "exporting")}
-
-        def profile(item):
-            row = manager.describe_profile(item)
-            row["active"] = item["id"] in active
-            if row.get("datasetId"):
-                _, meta = manager.datasets.metadata(row["datasetId"])
-                row["datasetArchived"] = meta.get("archived", False)
-            return row
-        return named_page(rows, params, profile)
-    if kind == "templates":
-        datasets = [row for row in manager.datasets.catalog() if not row["archived"]]
-
-        def template(item):
-            candidates = [d for d in datasets if d["format"] == item["settings"]["prompt.format"]]
-            return dict(item, defaultDataset=candidates[0] if len(candidates) == 1 else None)
-        return named_page(manager.templates(), params, template)
-    if kind in ("runs", "modelRuns"):
-        identifiers = set(model_links(manager, owner)["runs"]) if kind == "modelRuns" else None
-        rows = [row for row in reversed(manager.state["runs"]) if
-                (row["id"] in identifiers if identifiers is not None else bool(row.get("archived")) == archived)]
-
-        def fields(row):
-            name = row.get("name", manager.profiles.get(row["profile"], {}).get("name"))
-            return name, row["profile"], row["id"], row["status"], RUN_LABELS.get(row["status"])
-        return paginate(rows, params, key=lambda row: row["id"], search=fields,
-                        project=lambda row: run_summary(manager, row))
-    if kind in ("artifacts", "unavailableArtifacts", "checkpoints", "metrics", "validations"):
-        return run_parts(manager, kind, owner, params)
+    kind = params.get("kind")
     if kind == "downloads":
-        rows = [row for row in manager.downloads.snapshot() if row["status"] not in ("discovering", "downloading")]
-        return paginate(rows, params, key=lambda row: row["id"], search=lambda row:
-                        (row["id"], row["repo"], row["status"], DOWNLOAD_LABELS.get(row["status"])))
-    if kind == "modelTasks":
-        return strings(model_links(manager, owner)["tasks"], params)
+        return manager.downloads.menu(params)
+    if kind in ("datasets", "evaluationDatasets"):
+        extra = manager.evaluation_plans.choices() if kind == "evaluationDatasets" else ()
+        return manager.datasets.menu(params, extra)
+    if kind == "plans":
+        return manager.evaluation_plans.menu(params)
+    if kind == "reports":
+        return report_menu(manager.root, params)
+    with manager.store.transaction() as db:
+        return catalog_page(manager, db, kind, params)
+
+
+def catalog_page(manager, db, kind, params):
+    owner = params.get("owner")
+    base = dict(key="id", search="terms", search_array=True, order="ordinal", fields="payload")
+    visible = "enabled AND NOT removed"
+    if kind == "profiles":
+        def profile(item):
+            row = manager.describe_profile(item["payload"])
+            row["active"] = item["active"]
+            if row.get("datasetId"):
+                row["datasetArchived"] = manager.datasets.summary(row["datasetId"])["archived"]
+            return row
+        base["fields"] += ", EXISTS (SELECT 1 FROM runs WHERE profile=profiles.id AND active) AS active"
+        return sql_page(db, params, **base, source="profiles", where=visible, name="name", project=profile)
+    if kind == "templates":
+        def template(item):
+            row = manager.describe_template(item["payload"])
+            return dict(row, defaultDataset=manager.datasets.default_dataset(row["settings"]["prompt.format"]))
+        return sql_page(db, params, **base, source="templates", name="name", project=template)
+    if kind in ("modelTasks", "modelRuns"):
+        model = db.execute("SELECT path_key FROM assets WHERE kind='model' AND id=%s", (owner,)).fetchone()
+        if not model:
+            raise ValueError("模型不存在。")
+        path = model["path_key"]
+        if kind == "modelTasks":
+            return sql_page(db, params, source="profiles", key="name", search="terms[1]", order="ordinal",
+                            fields="name", where=visible + " AND model_key=%s", args=(path,),
+                            project=lambda row: row["name"])
+    if kind in ("runs", "modelRuns"):
+        base["order"] = "ordinal DESC"
+        if kind == "modelRuns":
+            where = "model_key=%s OR id IN (SELECT run_id FROM outputs WHERE path_key=%s)"
+            args = (path, path)
+        else:
+            where, args = "archived=%s", (params.get("archived") == "true",)
+        return sql_page(db, params, **base, source="runs", where=where, args=args,
+                        project=lambda row: run_summary(manager, db, row["payload"]))
+    if kind in ("artifacts", "unavailableArtifacts", "checkpoints", "metrics", "validations"):
+        run = manager.catalog.get("runs", owner)
+        if not run:
+            raise ValueError("运行记录不存在。")
+        run_summary(manager, db, run)
+        return sql_page(db, params, **base, source="run_details", where="run_id=%s AND kind=%s",
+                        args=(owner, kind), project=lambda row: row["payload"])
     if kind == "paths":
-        return strings([a["path"] for a in manager.state["assets"] if a["kind"] == "dataset"], params)
-    if kind in ("models", "trainingModels", "evaluationModels"):
-        rows = [row for row in manager.state["assets"] if row["kind"] == "model"]
-        if kind == "models":
-            page = named_page(rows, params, fields=("name", "path", "id"))
-            page["items"] = describe_assets(page["items"], manager.asset_references())
-            for row in page["items"]:
-                row["taskCount"] = len(row.pop("tasks"))
-                row["runCount"] = len(row.pop("runs"))
-            return page
+        return sql_page(db, params, source="assets", where="kind='dataset'", fields="payload->>'path' AS path",
+                        key="payload->>'path'", search="path_term", order="ordinal", project=lambda row: row["path"])
+    if kind == "models":
+        def model_row(item):
+            row = describe(item["payload"])
+            if row["available"] != item["available"]:
+                db.execute("UPDATE assets SET available=%s WHERE id=%s", (row["available"], row["id"]))
+            return dict(row, taskCount=item["tasks"], runCount=item["runs"])
+        base["fields"] += """, available,
+            (SELECT count(*) FROM profiles WHERE enabled AND NOT removed AND model_key=assets.path_key) AS tasks,
+            (SELECT count(*) FROM (
+                SELECT id FROM runs WHERE model_key=assets.path_key
+                UNION SELECT run_id FROM outputs WHERE path_key=assets.path_key
+            ) linked) AS runs"""
+        return sql_page(db, params, **base, source="assets", where="kind='model'", name="name", project=model_row)
+    if kind in ("trainingModels", "evaluationModels"):
         fmt = "gguf" if kind == "evaluationModels" else "huggingface"
-        rows = [row for row in rows if row["format"] == fmt and model_available(Path(row["path"]), fmt)]
         if kind == "trainingModels" and params.get("selected"):
-            selected = params["selected"].replace("\\", "/")
-            match = next((row for row in rows if row["path"].replace("\\", "/") == selected), None)
+            selected = identity(Path(params["selected"].replace(chr(92), "/")))
+            match = db.execute("SELECT id FROM assets WHERE kind='model' AND path_key=%s", (selected,)).fetchone()
             if match:
                 params = dict(params, selected=match["id"])
-        return named_page(rows, params, fields=("name", "path", "id"))
-    if kind in ("datasets", "evaluationDatasets"):
-        rows = (manager.evaluation_plans.choices() if kind == "evaluationDatasets" else
-                [row for row in manager.datasets.catalog() if row["archived"] == archived])
-        rows.sort(key=by_name)
-        page = named_page(rows, params)
-        if kind == "evaluationDatasets":
-            page["defaultDataset"] = next((d for d in rows if any(d["counts"].values())), rows[0] if rows else None)
-        return page
-    if kind == "plans":
-        return named_page(manager.evaluation_plans.plans(), params)
-    if kind == "reports":
-        rows = report_list(manager.root, manager.selection_review.summaries)
-        page = paginate(rows, params, key=lambda row: row["reportId"],
-                        search=lambda row: (row["reportId"], row["model"], row["name"], row["rows"]))
-        page["latestReportId"] = rows[0]["reportId"] if rows else ""
-        return page
+        # A model can disappear outside Trainer. Never offer missing files, and
+        # refill the requested page after retiring any stale availability flags.
+        while True:
+            page = sql_page(db, params, **base, source="assets", name="name",
+                            where="kind='model' AND available AND format=%s", args=(fmt,),
+                            project=lambda row: row["payload"])
+            missing = [item["id"] for item in (*page["items"], page["selected"])
+                       if item and not model_available(Path(item["path"]), fmt)]
+            if not missing:
+                return page
+            db.execute("UPDATE assets SET available=false WHERE id=ANY(%s)", (missing,))
     raise ValueError("列表类型无效。")

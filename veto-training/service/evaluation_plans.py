@@ -1,17 +1,16 @@
 """Versioned local evaluation plans with explicit review-data retention."""
 import hashlib
 import json
-from pathlib import Path
 import re
 import secrets
-from tempfile import NamedTemporaryFile
 
-from atomic import replace_with_retry
 from datasets import MAX_RECORD, SPLITS
 import eval_engine
+from paging import sql_page
+from store import database
 
 MAX_DATA_BYTES = 64_000_000
-MAX_PLANS_BYTES = 1_500_000
+MAX_CONFIG_BYTES = 1_500_000
 MAX_PLAN_BYTES = 128_000
 
 
@@ -24,8 +23,8 @@ def read_config(path, default):
         raise ValueError("评测配置路径不可用。")
     try:
         with path.open("rb") as stream:
-            data = stream.read(MAX_PLANS_BYTES + 1)
-        if len(data) <= MAX_PLANS_BYTES:
+            data = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(data) <= MAX_CONFIG_BYTES:
             return json.loads(data)
     except FileNotFoundError:
         return default
@@ -36,6 +35,12 @@ def read_config(path, default):
 
 def catalog(root):
     return read_config(root / "config/evaluation-catalog.json", {"datasets": []})
+
+
+def plan_values(plan):
+    data = encode(plan)
+    search = [plan[key].casefold() for key in ("name", "id")]
+    return data.decode(), search
 
 
 def validate_plan(plan, *, preview=False):
@@ -69,30 +74,95 @@ def trusted_source(root, spec):
     return path
 
 
+def source_version(path, spec):
+    info = path.stat()
+    return json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, spec["sha256"], spec["rows"]])
+
+
+def verified_reference(root, spec, number):
+    path = trusted_source(root, spec)
+    if type(number) is not int or not 1 <= number <= spec["rows"]:
+        raise ValueError("预览行号超出范围。")
+    key = spec["path"]
+    with database(root).transaction() as db, path.open("rb") as source:
+        db.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext(%s))", (key,))
+        version = source_version(path, spec)
+        cached = db.execute("SELECT version FROM reference_sources WHERE path=%s", (key,)).fetchone()
+        if not cached or cached["version"] != version:
+            db.execute("DELETE FROM reference_sources WHERE path=%s", (key,))
+            db.execute("INSERT INTO reference_sources VALUES (%s,%s)", (key, version))
+            digest = hashlib.sha256()
+            position = count = 0
+            with db.cursor().copy("COPY reference_rows FROM STDIN") as rows:
+                while raw := source.readline(MAX_RECORD + 1):
+                    if len(raw) > MAX_RECORD or not raw.strip() or position + len(raw) > MAX_DATA_BYTES:
+                        raise ValueError("参考文件超过容量或含空行。")
+                    digest.update(raw)
+                    count += 1
+                    rows.write_row((key, count, position, len(raw), hashlib.sha256(raw).digest()))
+                    position += len(raw)
+            if digest.hexdigest() != spec["sha256"] or count != spec["rows"]:
+                raise ValueError("数据行数或参考文件摘要不匹配。")
+        item = db.execute("""SELECT start_byte,length,sha FROM reference_rows
+                             WHERE path=%s AND number=%s""", (key, number)).fetchone()
+        source.seek(item["start_byte"])
+        data = source.read(item["length"])
+        if source_version(path, spec) != version or hashlib.sha256(data).digest() != item["sha"]:
+            raise ValueError("原始参考数据集无法核验。")
+        return expand(data, {})
+
+
 def reference_row(root, plan, sha, number):
     for spec in catalog(root)["datasets"]:
         if (spec["id"], spec["revision"], spec["split"], spec["sha256"]) == (
                 plan["dataset"], plan["datasetRevision"], plan["split"], sha):
-            with trusted_source(root, spec).open("rb") as stream:
-                data = stream.read(MAX_DATA_BYTES + 1)
-            if len(data) <= MAX_DATA_BYTES and hashlib.sha256(data).hexdigest() == sha:
-                return expand(data.split(b"\n")[number - 1], {})
+            return verified_reference(root, spec, number)
     raise ValueError("原始参考数据集无法核验。")
+
+
+def plan_at_revision(root, identifier, revision):
+    if isinstance(identifier, str) and type(revision) is int and 0 < revision < 2**63:
+        with database(root).transaction() as db:
+            row = db.execute("SELECT payload FROM evaluation_plans WHERE id = %s AND revision = %s",
+                             (identifier, revision)).fetchone()
+            if row:
+                return row["payload"]
+    raise ValueError("请保存方案并确认当前版本。")
 
 
 class EvaluationPlans:
     def __init__(self, root, state, datasets, reserve):
         self.root = root
-        self.path = state / "evaluation-plans.json"
         self.datasets = datasets
         self.reserve = reserve
+        self.store = database(root)
+        with self.store.transaction() as db:
+            migrated = db.execute("""INSERT INTO job_migrations (name) VALUES ('evaluation_plans')
+                                     ON CONFLICT DO NOTHING RETURNING name""").fetchone()
+            if migrated:
+                for plan in reversed(read_config(state / "evaluation-plans.json", [])):
+                    validate_plan(plan)
+                    self.insert(db, plan_values(plan))
 
-    def plans(self):
-        return read_config(self.path, [])
+    @staticmethod
+    def insert(db, values):
+        db.execute("""INSERT INTO evaluation_plans (payload, search_text)
+                      VALUES (%s::json, %s)""", values)
+
+    def menu(self, params):
+        with self.store.transaction() as db:
+            return sql_page(db, params, source="evaluation_plans", key="id", search="search_text", search_array=True,
+                            order="position DESC", fields="payload", name="name",
+                            project=lambda row: row["payload"])
+
+    def uses_dataset(self, identifier):
+        with self.store.transaction() as db:
+            return db.execute("SELECT 1 FROM evaluation_plans WHERE dataset = %s LIMIT 1",
+                              (identifier,)).fetchone() is not None
 
     def choices(self):
         config = catalog(self.root)
-        choices = [item for item in self.datasets.catalog(with_counts=True) if not item["archived"]]
+        choices = []
         for spec in config["datasets"]:
             counts = dict.fromkeys(SPLITS, 0)
             counts[spec["split"]] = spec["rows"]
@@ -100,14 +170,18 @@ class EvaluationPlans:
                                 format=spec["format"], counts=counts))
         return choices
 
-    def selection(self, plan, *, preview):
-        validate_plan(plan, preview=preview)
+    def selection(self, plan, row):
+        validate_plan(plan, preview=row is not None)
         identifier, split = plan["dataset"], plan["split"]
         for spec in catalog(self.root)["datasets"]:
             if spec["id"] == identifier:
                 if split != spec["split"] or plan["datasetRevision"] != spec["revision"]:
                     raise ValueError("参考数据集版本或划分已变化。")
+                if row is not None:
+                    return verified_reference(self.root, spec, row), spec["rows"]
                 return [trusted_source(self.root, spec)], {}, spec["rows"], spec["sha256"]
+        if row is not None:
+            return self.datasets.preview(identifier, plan["datasetRevision"], split, row, MAX_DATA_BYTES)
         if self.datasets.active_job(identifier):
             raise ValueError("请等待数据集批量操作完成。")
         path, meta = self.datasets.metadata(identifier)
@@ -126,9 +200,10 @@ class EvaluationPlans:
         return paths, tools, count, None
 
     def read(self, plan, row=None, *, trial=None):
-        paths, tools, total, approved = self.selection(plan, preview=row is not None)
-        if row is not None and (type(row) is not int or not 1 <= row <= total):
-            raise ValueError("预览行号超出范围。")
+        if row is not None:
+            selected, total = self.selection(plan, row)
+            return dict(eval_engine.preview(plan, selected, trial=trial), total=total)
+        paths, tools, total, approved = self.selection(plan, None)
         data = bytearray()
         number = 0
         for path in paths:
@@ -139,16 +214,12 @@ class EvaluationPlans:
                     if len(raw) > MAX_RECORD or not raw.strip() or len(data) + len(raw) + 1 > MAX_DATA_BYTES:
                         raise ValueError("样本为空、单条超过 1 MB 或划分超过 64 MB。")
                     number += 1
-                    if number == row:
-                        selected = expand(raw, tools)
                     data.extend(raw)
                     if not raw.endswith(b"\n") and not approved:
                         data.extend(b"\n")
         sha = hashlib.sha256(data).hexdigest()
         if number != total or (approved and sha != approved):
             raise ValueError("数据行数或参考文件摘要不匹配。")
-        if row is not None:
-            return dict(eval_engine.preview(plan, selected, trial=trial), total=total)
         header = encode(dict(plan=plan, definitions=tools, total=total, datasetSha256=sha))
         if len(header) > 2_000_000:
             raise ValueError("工具定义过大。")
@@ -157,31 +228,29 @@ class EvaluationPlans:
     def save(self, plan):
         validate_plan(plan)
         self.read(plan, 1)
-        plans = read_config(self.path, [])
-        current = next((item for item in plans if item["id"] == plan["id"]), None)
-        if (plan["id"] and not current) or plan["revision"] != (current["revision"] if current else 0):
-            raise ValueError("方案版本已变化，请刷新后重试。")
         saved = dict(plan, name=plan["name"].strip(), id=plan["id"] or secrets.token_hex(8),
                      revision=plan["revision"] + 1)
-        others = [item for item in plans if item["id"] != saved["id"]]
-        if any(item["name"] == saved["name"] for item in others):
-            raise ValueError("请使用不同的方案名称。")
-        data = encode([saved, *others])
-        if len(data) > MAX_PLANS_BYTES:
-            raise ValueError("评测方案已达到容量上限。")
-        self.reserve(state_bytes=len(data))
-        stream = NamedTemporaryFile(prefix=".evaluation-plans-", dir=self.path.parent, delete=False)
-        pending = Path(stream.name)
-        try:
-            with stream:
-                stream.write(data)
-            replace_with_retry(pending, self.path)
-        finally:
-            pending.unlink(missing_ok=True)
+        values = plan_values(saved)
+        with self.store.transaction() as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext(%s))", (saved["name"],))
+            current = db.execute("SELECT revision FROM evaluation_plans WHERE id = %s FOR UPDATE",
+                                 (plan["id"],)).fetchone()
+            if (plan["id"] and not current) or plan["revision"] != (current["revision"] if current else 0):
+                raise ValueError("方案版本已变化，请刷新后重试。")
+            if db.execute("SELECT 1 FROM evaluation_plans WHERE name = %s AND id <> %s",
+                          (saved["name"], saved["id"])).fetchone():
+                raise ValueError("请使用不同的方案名称。")
+            self.reserve(state_bytes=len(values[0].encode("utf-8")))
+            if current:
+                db.execute("""UPDATE evaluation_plans
+                              SET payload = %s::json, search_text = %s, position = DEFAULT
+                              WHERE id = %s""", (*values, saved["id"]))
+            else:
+                self.insert(db, values)
         return saved
 
+    def get(self, identifier, revision):
+        return plan_at_revision(self.root, identifier, revision)
+
     def snapshot(self, identifier, revision):
-        for plan in read_config(self.path, []):
-            if plan["id"] == identifier and type(revision) is int and plan["revision"] == revision:
-                return self.read(plan)
-        raise ValueError("请保存方案并确认当前版本。")
+        return self.read(self.get(identifier, revision))
