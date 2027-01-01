@@ -41,23 +41,23 @@ class RequestAuthorizationTest {
                                 ResponseStatusException.class,
                                 () ->
                                         RequestAuthorization.requireAgentId(
-                                                "shared-name", sessions, vault))
+                                                "session-id", sessions, vault))
                         .getStatusCode());
         verifyNoInteractions(sessions);
         when(vault.currentUser()).thenReturn(ALICE);
-        when(sessions.primaryAgentIdFor("shared-name", ALICE)).thenReturn(Optional.empty());
+        when(sessions.primaryAgentIdFor("session-id", ALICE)).thenReturn(Optional.empty());
         assertEquals(
                 HttpStatus.NOT_FOUND,
                 assertThrows(
                                 ResponseStatusException.class,
                                 () ->
                                         RequestAuthorization.requireAgentId(
-                                                "shared-name", sessions, vault))
+                                                "session-id", sessions, vault))
                         .getStatusCode());
-        when(sessions.primaryAgentIdFor("shared-name", ALICE))
+        when(sessions.primaryAgentIdFor("session-id", ALICE))
                 .thenReturn(Optional.of("alice-agent"));
         assertEquals(
-                "alice-agent", RequestAuthorization.requireAgentId("shared-name", sessions, vault));
+                "alice-agent", RequestAuthorization.requireAgentId("session-id", sessions, vault));
     }
 
     @Test

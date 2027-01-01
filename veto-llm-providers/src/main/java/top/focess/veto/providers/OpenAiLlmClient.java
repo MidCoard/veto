@@ -18,6 +18,7 @@ import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 import com.openai.models.chat.completions.ChatCompletionUserMessageParam;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.llm.ChatMessage;
@@ -60,12 +61,17 @@ final class OpenAiLlmClient implements LlmClient {
     @Override
     public @NonNull RawCompletion complete(@NonNull ResolvedRequest resolved) {
         VetoRequest request = resolved.request();
-        String systemPrompt = NativeToolResponses.prompt(prompts, request);
+        boolean localNative = request.options().localNative();
+        String systemPrompt =
+                localNative ? request.systemPrompt() : NativeToolResponses.prompt(prompts, request);
 
         ChatCompletionCreateParams.Builder builder =
                 ChatCompletionCreateParams.builder().model(ChatModel.of(request.modelName()));
 
         if (NativeToolResponses.enabled(request)) {
+            if (request.allowsEmptyStop())
+                builder.putAdditionalBodyProperty(
+                        "chat_template_kwargs", JsonValue.from(Map.of("enable_thinking", false)));
             for (var tool : request.tools()) {
                 var parameters = FunctionParameters.builder();
                 tool.inputSchema()
@@ -73,16 +79,14 @@ final class OpenAiLlmClient implements LlmClient {
                                 (key, value) ->
                                         parameters.putAdditionalProperty(
                                                 key, JsonValue.from(value)));
+                var function =
+                        FunctionDefinition.builder()
+                                .name(tool.name())
+                                .description(tool.description())
+                                .parameters(parameters.build());
+                if (!localNative) function.strict(false);
                 builder.addTool(
-                        ChatCompletionFunctionTool.builder()
-                                .function(
-                                        FunctionDefinition.builder()
-                                                .name(tool.name())
-                                                .description(tool.description())
-                                                .parameters(parameters.build())
-                                                .strict(false)
-                                                .build())
-                                .build());
+                        ChatCompletionFunctionTool.builder().function(function.build()).build());
             }
             builder.putAdditionalBodyProperty("tool_choice", JsonValue.from("auto"));
         }
@@ -128,7 +132,7 @@ final class OpenAiLlmClient implements LlmClient {
         if (completion.choices().isEmpty())
             throw new ModelCapabilityException(providerName + " returned no choices");
         if (Set.of("length", "content_filter")
-                .contains(completion.choices().getFirst().finishReason().toString()))
+                .contains(completion.choices().getFirst().finishReason().asString()))
             throw new ModelSchemaException(
                     "OpenAI returned an incomplete response; no calls were executed");
         var message = completion.choices().getFirst().message();
@@ -147,7 +151,7 @@ final class OpenAiLlmClient implements LlmClient {
         String content =
                 NativeToolResponses.normalize(
                         request, message.content().orElse(message.refusal().orElse("")), calls);
-        if (content.isBlank() && calls.isEmpty())
+        if (content.isBlank() && calls.isEmpty() && !explicitLocalStop(request, completion))
             throw new ModelCapabilityException(providerName + " returned empty content");
 
         String summary =
@@ -158,6 +162,16 @@ final class OpenAiLlmClient implements LlmClient {
                         + ", jsonSchema="
                         + supportsJsonSchema;
         return NativeToolResponses.completion(objectMapper, summary, content, calls, List.of());
+    }
+
+    /** A local native tool loop can finish without a user-facing answer. */
+    private static boolean explicitLocalStop(
+            @NonNull VetoRequest request, @NonNull ChatCompletion completion) {
+        if (!request.allowsEmptyStop() || completion.choices().size() != 1) return false;
+        var choice = completion.choices().getFirst();
+        return "stop".equals(choice.finishReason().asString())
+                && choice.message().content().isPresent()
+                && choice.message().refusal().isEmpty();
     }
 
     private void applyOptions(

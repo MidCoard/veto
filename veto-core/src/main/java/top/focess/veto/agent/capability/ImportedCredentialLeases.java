@@ -1,16 +1,17 @@
 package top.focess.veto.agent.capability;
 
 import java.util.Arrays;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 import top.focess.veto.agent.tool.ToolCallContext;
+import top.focess.veto.api.agent.tool.CredentialReference;
 import top.focess.veto.api.agent.tool.ToolCapability;
-import top.focess.veto.api.credentials.ImportedCredentialLease;
+import top.focess.veto.api.credentials.CredentialLease;
 import top.focess.veto.api.plugin.PluginState;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.integration.plugins.IsolatedExecutions;
 import top.focess.veto.integration.plugins.PluginManager;
 import top.focess.veto.integration.plugins.SessionPlugins;
@@ -20,7 +21,7 @@ import top.focess.veto.vault.KeysteadVault;
 /** Host authority for cooperative, invocation-confined access to imported credentials. */
 @Component
 public final class ImportedCredentialLeases {
-    private static final @NonNull ConcurrentHashMap<ToolCallContext, Set<InvocationCredentialLease>>
+    private static final @NonNull ConcurrentHashMap<ToolCallContext, InvocationCredentialLease>
             ACTIVE = new ConcurrentHashMap<>();
     private final @NonNull KeysteadVault vault;
     private final @NonNull SessionRepository sessions;
@@ -39,33 +40,40 @@ public final class ImportedCredentialLeases {
         this.selections = selections;
     }
 
-    /** Opens an invocation-confined lease for the credential reference in the named argument. */
-    public @NonNull ImportedCredentialLease open(
-            @NonNull String argument, @NonNull String service) {
+    /** Resolve only a complete reference in the exact screened credential parameter. */
+    public @NonNull CredentialLease open(@NonNull String argument) {
         var context = CapabilityAccess.require(ToolCapability.NETWORK_EGRESS);
         IsolatedExecutions.requireNonIsolatedParent(context);
-        var reference = context.executionPermit().call().args().get(argument);
-        if (!(reference instanceof String ref)
-                || !ref.matches("cred_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
-                || !service.matches("[a-z][a-z0-9._-]{0,63}"))
-            throw new SecurityException("No approved imported credential binding");
-        var lease = new InvocationCredentialLease(context, ref, service);
+        var permit = context.executionPermit();
+        var binding = permit.credential();
+        var supplied = permit.call().args().get(argument);
+        if (binding == null
+                || !binding.argument().equals(argument)
+                || !(supplied instanceof String text)
+                || !text.matches(CredentialReference.PATTERN))
+            throw new SecurityException("No approved credential binding");
+        String reference =
+                text.startsWith("[SECRET_REF:")
+                        ? text.substring("[SECRET_REF:".length(), text.length() - 1)
+                        : text;
+        var lease = new InvocationCredentialLease(context, reference, binding.service());
         lease.check();
-        ACTIVE.computeIfAbsent(context, ignored -> ConcurrentHashMap.newKeySet()).add(lease);
+        if (ACTIVE.putIfAbsent(context, lease) != null)
+            throw new SecurityException("Credential already leased for this call");
         return lease;
     }
 
     /** Closes every lease still open for a finished invocation. */
     public static void releaseInvocation(ToolCallContext context) {
         if (context == null) return;
-        var leases = ACTIVE.remove(context);
-        if (leases != null) leases.forEach(InvocationCredentialLease::close);
+        var lease = ACTIVE.remove(context);
+        if (lease != null) lease.close();
     }
 
     /**
      * Invocation-thread-confined credential access; concurrent closure revokes subsequent checks.
      */
-    private final class InvocationCredentialLease implements ImportedCredentialLease {
+    private final class InvocationCredentialLease implements CredentialLease {
         private final @NonNull ToolCallContext context;
         private final @NonNull String reference;
         private final @NonNull String service;
@@ -116,29 +124,36 @@ public final class ImportedCredentialLeases {
         @Override
         public void use(@NonNull Consumer<char @NonNull []> operation) {
             check();
-            vault.withImportedCredential(
-                    context.userId(),
-                    reference,
-                    service,
-                    value -> {
-                        check();
-                        char[] copy = value.clone();
-                        try {
-                            operation.accept(copy);
-                        } finally {
-                            Arrays.fill(copy, '\0');
-                        }
-                    });
+            var session = context.sessionId();
+            if (session == null) throw new SecurityException("Missing credential session");
+            var owner =
+                    new Scope.AgentScope(context.userId(), session.toString(), context.agentId());
+            if (reference.startsWith("s_")) {
+                var selected = selections.getIfAvailable();
+                if (selected == null)
+                    throw new SecurityException("Temporary credential unavailable");
+                consume(selected.copyTemporaryCredential(owner, reference, service), operation);
+            } else {
+                vault.withImportedCredential(
+                        owner, reference, service, value -> consume(value.clone(), operation));
+            }
+        }
+
+        private void consume(char @NonNull [] copy, @NonNull Consumer<char @NonNull []> operation) {
+            try {
+                check();
+                // Consume before invoking the tool so even reentrant use cannot repeat approval.
+                closed = true;
+                operation.accept(copy);
+            } finally {
+                Arrays.fill(copy, '\0');
+            }
         }
 
         @Override
         public void close() {
             closed = true;
-            var leases = ACTIVE.get(context);
-            if (leases != null) {
-                leases.remove(this);
-                if (leases.isEmpty()) ACTIVE.remove(context, leases);
-            }
+            // Keep the claim until releaseInvocation so closing cannot mint a second lease.
         }
     }
 }

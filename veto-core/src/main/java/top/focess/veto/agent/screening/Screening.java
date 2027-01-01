@@ -2,7 +2,6 @@ package top.focess.veto.agent.screening;
 
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.agent.intercept.HitlRegistry;
-import top.focess.veto.agent.intercept.VetoScenario;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.screening.Relevance;
 
@@ -16,5 +15,4 @@ public record Screening(
         @NonNull Relevance relevance,
         @NonNull Danger danger,
         boolean slmEvaluated,
-        @NonNull VetoScenario scenario,
         @NonNull String reason) {}

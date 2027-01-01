@@ -103,12 +103,12 @@ public final class InstalledPluginLoader {
                 } else loaded.add(loadPackage(directory, manifest));
             }
             return new Discovery(List.copyOf(loaded), List.copyOf(disabled));
-        } catch (IOException | RuntimeException failure) {
+        } catch (Throwable failure) {
             for (InstalledPlugin plugin : loaded.reversed()) {
                 try {
                     plugin.close();
-                } catch (RuntimeException ignored) {
-                    // The original package failure remains the startup diagnosis.
+                } catch (Throwable cleanup) {
+                    if (failure != cleanup) failure.addSuppressed(cleanup);
                 }
             }
             throw failure;

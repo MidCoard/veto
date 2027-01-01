@@ -25,6 +25,7 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.bus.WebSocketServer;
 import top.focess.veto.command.PromptHandler;
 import top.focess.veto.controller.AuthController;
@@ -460,6 +461,6 @@ class AuthControllerTest {
                         vault,
                         lifecycle,
                         accounts,
-                        new SignupPolicy("public", "LOCAL")));
+                        new SignupPolicy("public", new DeployerPolicyConfiguration())));
     }
 }

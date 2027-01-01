@@ -4,12 +4,15 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
+import top.focess.veto.api.agent.tool.DeploymentCapabilities;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.plugin.PluginContext;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.PluginIdentity;
@@ -39,7 +42,11 @@ class BuiltinPluginTest {
                         () -> {
                             throw new IllegalStateException("Plugin context is not bound");
                         },
-                        Map.of(PluginHost.class, mock(PluginHost.class)),
+                        Map.of(
+                                PluginHost.class,
+                                mock(PluginHost.class),
+                                DeploymentCapabilities.class,
+                                new DeploymentCapabilities(EnumSet.allOf(ToolCapability.class))),
                         handlers);
         var configuration = new JsonValue.ObjectValue(Map.of());
         var plugin = new BuiltinPlugin(context, configuration);

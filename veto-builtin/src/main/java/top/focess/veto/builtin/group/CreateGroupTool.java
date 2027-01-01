@@ -34,13 +34,12 @@ import top.focess.veto.api.agent.tool.ToolResultFormat;
         resultContract =
                 """
                 Success returns empty text. Failures: - Blank brief (failure, INVALID_ARGUMENTS): `Group not \
-                created: blank brief. Pass a real description of the work.` - No session (failure, \
-                NO_SESSION_CONTEXT): `Group not created: no authenticated session userId is available.`\
+                created: blank brief. Pass a real description of the work.` \
                 """,
         errorsAndEdgeCases =
                 """
-                A blank brief and a missing authenticated session userId are the only creation failures; both \
-                leave the group uncreated.\
+                Group creation requires an active authenticated agent. An existing group must be \
+                disbanded before the leader can create another one in the same session. \
                 """,
         security =
                 """

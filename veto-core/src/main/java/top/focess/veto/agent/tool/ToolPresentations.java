@@ -17,6 +17,8 @@ public final class ToolPresentations {
      */
     public static ToolPresentation.@NonNull State inspect(
             @NonNull ToolDefinition definition, @NonNull List<@NonNull Path> roots) {
+        if (roots.isEmpty() && definition.capability().requiresWorkspace())
+            return new ToolPresentation.State(false, Map.of());
         if (!(definition instanceof LocalToolDefinition local))
             return new ToolPresentation.State(true, Map.of());
         var callback = local.presentation();

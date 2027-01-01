@@ -30,6 +30,7 @@ import top.focess.veto.api.plugin.contract.JsonValues;
 import top.focess.veto.llm.core.ToolResultPresenter;
 import top.focess.veto.secret.ImportCredentialTool;
 import top.focess.veto.secret.SecretAgent;
+import top.focess.veto.secret.SourceSelection;
 
 /** Exports native tool-call training targets using the actual Agent prompt and tool schema. */
 public final class SecretSftTool {
@@ -98,6 +99,9 @@ public final class SecretSftTool {
                     throw new IllegalArgumentException("Unknown source_kind");
                 boolean userInput = sourceKind.equals("user");
                 var profile = SecretAgent.profile(userInput);
+                var model = profile.model();
+                if (model == null) throw new IllegalStateException("Missing model binding");
+                var invocation = model.options().invocation();
                 var reference = profile.prompt();
                 if (reference == null)
                     throw new IllegalStateException("Missing Secret Agent prompt");
@@ -109,7 +113,11 @@ public final class SecretSftTool {
                                 .text();
                 var system =
                         compiler.linkSystemSource(
-                                persona, workspace, guidance, ToolResultPresentationMode.BASIC);
+                                persona,
+                                workspace,
+                                guidance,
+                                ToolResultPresentationMode.BASIC,
+                                invocation);
                 if (system.text().isBlank())
                     throw new IllegalStateException("Missing Agent system prompt");
                 var compiled =
@@ -131,7 +139,8 @@ public final class SecretSftTool {
                                                 null)),
                                 1.0,
                                 ToolResultPresentationMode.BASIC,
-                                12288L);
+                                12288L,
+                                invocation);
                 var result = mapper.createObjectNode();
                 result.set("id", row.path("id"));
                 var tools = result.putArray("tools");
@@ -154,14 +163,18 @@ public final class SecretSftTool {
                                     .putArray("tool_calls");
                     int count = 0;
                     for (JsonNode item : row.path("imports")) {
-                        var value = item.path("value").asText();
-                        var visibility = item.path("visibility").asText();
-                        if (value.isEmpty()
-                                || !text.contains(value)
-                                || !(visibility.equals("PRIVATE") || visibility.equals("PUBLIC"))
-                                || (!userInput && visibility.equals("PUBLIC")))
-                            throw new IllegalArgumentException(
-                                    "Invalid exact-value or disclosure annotation");
+                        var selection =
+                                Objects.requireNonNull(
+                                        mapper.treeToValue(item, ImportCredentialTool.Args.class));
+                        SourceSelection.resolve(
+                                text,
+                                selection.startLine(),
+                                selection.endLine(),
+                                selection.startText(),
+                                selection.endText());
+                        if (!userInput
+                                && selection.visibility() == ImportCredentialTool.Visibility.PUBLIC)
+                            throw new IllegalArgumentException("Invalid disclosure annotation");
                         var call =
                                 calls.addObject()
                                         .put("id", "import_" + count++)

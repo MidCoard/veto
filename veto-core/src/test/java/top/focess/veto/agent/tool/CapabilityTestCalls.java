@@ -55,7 +55,6 @@ public final class CapabilityTestCalls {
                                 old.executionRoot(),
                                 old.deployerPolicy(),
                                 old.protectedPaths(),
-                                old.preparation(),
                                 tool instanceof NativeTool<?> nativeTool
                                         ? ToolExecutionPermit.capture(
                                                         new ToolCall(
@@ -64,7 +63,8 @@ public final class CapabilityTestCalls {
                                                                 nativeTool),
                                                         Workspace.fromConfig("", "", "REAL"))
                                                 .httpDestinations()
-                                        : Map.of())
+                                        : Map.of(),
+                                old.preparation())
                         .withCaller(previous.agentId(), previous.userId(), previous.sessionId());
         ToolCallContextHolder.set(
                 new ToolCallContext(
@@ -73,7 +73,8 @@ public final class CapabilityTestCalls {
                         previous.sessionId(),
                         previous.toolResultPresentation(),
                         permit,
-                        previous.requestId()));
+                        previous.requestId(),
+                        previous.readHistory()));
         ToolCallContextHolder.setCurrentCallId(callId);
         try {
             if (tool instanceof WorkspaceReadTool<?> read)

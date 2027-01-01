@@ -8,6 +8,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
+import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.api.agent.tool.ToolResult;
 import top.focess.veto.api.event.AfterModelEvent;
 import top.focess.veto.api.event.AfterToolEvent;
@@ -102,6 +103,11 @@ final class AgentPluginHooks {
         var event = new BeforeInputEvent(scope, text);
         dispatch(manager, event);
         return event.text();
+    }
+
+    void checkToolCall(@NonNull ToolCall call, ToolDefinition definition) {
+        var selected = plugins.get();
+        if (selected != null) selected.checkToolCall(scope, call, definition);
     }
 
     /** Returns the final tool event, or null when plugin delivery is detached. */

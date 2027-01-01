@@ -47,6 +47,11 @@ cancellation sends `Cancel` and waits up to 30 more seconds for its matching fin
 Answer text and rejected cancellation do not prove settlement. Unconfirmed timeout
 preserves the failure and workspace; it never reports cancellation success.
 
+The client prefers the correlated completion text, then matching session completion
+text. When both are empty it joins message fragments for the settled agent and
+turn in arrival order. Other agents, earlier turns and thoughts do not contribute
+to the answer. A streamed message alone never completes a sample.
+
 ## What the scores mean
 
 | Task | What is independently checked |

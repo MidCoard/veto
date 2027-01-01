@@ -33,6 +33,7 @@ import top.focess.veto.agent.intercept.HitlRegistry;
 import top.focess.veto.agent.intercept.IngressDefenseTestSupport;
 import top.focess.veto.agent.loop.ContextBudgetConfiguration;
 import top.focess.veto.agent.loop.PromptCompiler;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.tool.ToolEngine;
@@ -82,7 +83,8 @@ class AgentRunnerTest {
                         List.of(),
                         spring,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         ReflectionTestUtils.invokeMethod(engine, "init");
         return engine;
     }
@@ -1472,6 +1474,8 @@ class AgentRunnerTest {
     void repeatedBreakerContinuePersistsCumulativeBudgetBeforeEachModelCall() throws Exception {
         RequestContinuationRepository repository =
                 Mockito.mock(RequestContinuationRepository.class);
+        Mockito.when(repository.lockSession(Mockito.anyString()))
+                .thenAnswer(invocation -> Optional.ofNullable(invocation.getArgument(0)));
         Map<String, RequestContinuationEntity> durable = new ConcurrentHashMap<>();
         Mockito.when(repository.findById(Mockito.anyString()))
                 .thenAnswer(

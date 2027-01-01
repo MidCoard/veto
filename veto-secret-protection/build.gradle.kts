@@ -41,6 +41,8 @@ tasks.register<JavaExec>("secretSft") {
     description = "Export annotated native tool conversations with production prompt and schema."
     classpath = sft.runtimeClasspath
     mainClass.set("top.focess.veto.secret.training.SecretSftTool")
+    inputs.file(project.providers.gradleProperty("secretSftInput").map { rootProject.file(it) })
+    outputs.file(project.providers.gradleProperty("secretSftOutput").map { rootProject.file(it) })
     workingDir(rootProject.projectDir)
     val scratch = rootProject.file("work/tmp/secret-sft")
     systemProperty("java.io.tmpdir", scratch.absolutePath)

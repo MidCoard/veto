@@ -189,6 +189,10 @@ public final class McpJsonRpcClient {
             throw new IOException(
                     "MCP endpoint must be an absolute HTTP or HTTPS URL without user information or a fragment");
         }
+        String authToken = transport.authToken();
+        if (!authToken.isBlank() && !"https".equalsIgnoreCase(endpoint.getScheme())) {
+            throw new IOException("MCP bearer authentication requires an HTTPS endpoint");
+        }
         HttpClient client =
                 HttpClient.newBuilder()
                         .connectTimeout(Duration.ofMillis(timeoutMs))
@@ -201,7 +205,6 @@ public final class McpJsonRpcClient {
                             .timeout(Duration.ofMillis(timeoutMs))
                             .header("Content-Type", "application/json")
                             .header("Accept", "text/event-stream, application/json");
-            String authToken = transport.authToken();
             if (!authToken.isBlank()) requestBuilder.header("Authorization", "Bearer " + authToken);
             HttpRequest request =
                     requestBuilder.POST(HttpRequest.BodyPublishers.ofString(body)).build();

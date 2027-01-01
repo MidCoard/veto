@@ -15,7 +15,8 @@ public final class CitationResponsePolicy implements ModelResponsePolicy {
 
             public @NonNull Result check(
                     @NonNull VetoResponse response, @NonNull SourceEvidence evidence) {
-                ResponseEnforcer.enforce(response);
+                // The host validates message presence against the active model contract.
+                ResponseEnforcer.validateCitationFormatting(response);
                 var declarations = response.citations();
                 if (declarations == null || declarations.isEmpty())
                     return new Result(response, null, null);

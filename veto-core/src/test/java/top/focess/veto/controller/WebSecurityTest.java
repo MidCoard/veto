@@ -39,9 +39,9 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import top.focess.veto.model.SessionEntity;
 import top.focess.veto.session.QuoteCheckService;
 import top.focess.veto.session.SessionService;
-import top.focess.veto.session.SessionService.SessionConfig;
 import top.focess.veto.vault.CurrentUser;
 import top.focess.veto.vault.ExecutionSecurity;
 import top.focess.veto.vault.KeysteadVault;
@@ -95,9 +95,9 @@ class WebSecurityTest {
         controller.result = new CompletableFuture<>();
         reset(quoteSessions, vault, quotes);
         when(vault.currentUser()).thenAnswer(invocation -> CurrentUser.id());
-        var session = mock(SessionConfig.class);
-        when(session.sessionId()).thenReturn("owned-session");
-        when(quoteSessions.resolveByName("private", TestUsers.OWNER))
+        var session = mock(SessionEntity.class);
+        when(session.getId()).thenReturn("owned-session");
+        when(quoteSessions.findOwned("owned-session", TestUsers.OWNER))
                 .thenReturn(Optional.of(session));
     }
 
@@ -292,7 +292,7 @@ class WebSecurityTest {
         try {
             var initial =
                     mvc.perform(
-                                    post("/api/sessions/private/agents/agent/records/2/quote-check")
+                                    post("/api/sessions/owned-session/agents/agent/records/2/quote-check")
                                             .header("X-Veto-Session-Token", token)
                                             .contentType("application/json")
                                             .content("{\"body\":\"> quote\"}"))

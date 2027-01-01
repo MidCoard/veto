@@ -7,12 +7,10 @@ import java.util.UUID;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 import org.jspecify.annotations.NonNull;
-import top.focess.veto.agent.AgentService;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.api.plugin.PluginBinding;
 import top.focess.veto.integration.plugins.PluginBindingsConverter;
 import top.focess.veto.llm.core.ToolResultPresentationModeConverter;
-import top.focess.veto.session.SessionService;
 
 /**
  * A session - the conversation container a terminal/frontend attaches to. Holds a primary agent and
@@ -52,10 +50,8 @@ public class SessionEntity {
     private @NonNull String name = "";
 
     /**
-     * CSV of host paths backing the session's workspace (the roots the session's agents resolve
-     * paths against). Nullable in the schema so existing rows survive a {@code ddl-auto=update}
-     * add-column; {@link SessionService#createSession} enforces it non-blank at creation (the "path
-     * required" contract).
+     * CSV of host paths backing the session's workspace. Empty denotes an unmounted session. Null
+     * and older whitespace bindings use the configured default workspace.
      */
     @Column(name = "workspace_roots")
     private String workspaceRoots;
@@ -89,8 +85,8 @@ public class SessionEntity {
     /**
      * @param userId the account ID
      * @param name the session name
-     * @param workspaceRoots CSV of host paths backing the session's workspace; null/blank falls
-     *     back to the JVM working dir at activation (see {@link AgentService})
+     * @param workspaceRoots CSV of host paths, empty for no workspace, or null for the configured
+     *     default
      */
     public SessionEntity(@NonNull UUID userId, @NonNull String name, String workspaceRoots) {
         this(userId, name, workspaceRoots, ToolResultPresentationMode.BASIC);
@@ -150,10 +146,6 @@ public class SessionEntity {
 
     public String getWorkspaceRoots() {
         return workspaceRoots;
-    }
-
-    public void setWorkspaceRoots(String workspaceRoots) {
-        this.workspaceRoots = workspaceRoots;
     }
 
     /** Index of the workspace root used for relative paths; legacy null rows mean index 0. */

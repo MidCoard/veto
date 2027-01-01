@@ -194,4 +194,22 @@ class PathResolverTest {
         assertFalse(res.inScope());
         assertEquals(-1, res.rootIndex());
     }
+
+    @Test
+    void danglingSymlinkCannotBecomeAnInScopeCreationTarget() throws Exception {
+        Path root = Files.createDirectory(tmp.resolve("workspace"));
+        Path link = root.resolve("unavailable");
+        try {
+            Files.createSymbolicLink(link, tmp.resolve("missing"));
+        } catch (UnsupportedOperationException | IOException e) {
+            Assumptions.assumeTrue(
+                    false, "symlinks not supported on this filesystem: " + e.getMessage());
+        }
+        Resolution resolution =
+                Workspace.single(root, PathMode.VIRTUAL)
+                        .pathResolver()
+                        .resolveToHost("unavailable/child");
+        assertFalse(resolution.inScope());
+        assertNull(resolution.hostPath());
+    }
 }

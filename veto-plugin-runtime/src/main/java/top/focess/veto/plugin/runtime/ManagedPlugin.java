@@ -46,6 +46,7 @@ import top.focess.veto.api.plugin.contribution.ContributionPoint;
  */
 public final class ManagedPlugin implements AutoCloseable {
     private VetoPlugin plugin;
+    private volatile @NonNull Set<@NonNull String> historicalIds = Set.of();
     private final InstalledPlugin installed;
     // Volatile for status readers; admission reads it under the same monitor as revocation.
     private volatile @NonNull PluginState state = PluginState.NEW;
@@ -193,6 +194,16 @@ public final class ManagedPlugin implements AutoCloseable {
         return new PluginBinding(identity.id(), identity.version(), revision);
     }
 
+    /**
+     * Checks the session pin against this activation's registered identity and artifact revision.
+     */
+    public boolean matchesBinding(@NonNull PluginBinding selected) {
+        var current = binding();
+        return (current.id().equals(selected.id()) || historicalIds().contains(selected.id()))
+                && current.version().equals(selected.version())
+                && current.revision().equals(selected.revision());
+    }
+
     /** Manages an implementation whose state transitions run on the given control executor. */
     public ManagedPlugin(@NonNull VetoPlugin plugin, @NonNull ExecutorService control) {
         this.plugin = plugin;
@@ -228,10 +239,9 @@ public final class ManagedPlugin implements AutoCloseable {
         return descriptor == null ? implementation().displayName() : descriptor.displayName();
     }
 
-    /** Returns historical identities after construction; none are available from a bare package. */
+    /** Returns the historical identities registered during construction. */
     public @NonNull Set<@NonNull String> historicalIds() {
-        VetoPlugin current = plugin;
-        return current == null ? Set.of() : current.historicalIds();
+        return historicalIds;
     }
 
     /** Returns a tool-name preference without requiring construction. */
@@ -290,6 +300,7 @@ public final class ManagedPlugin implements AutoCloseable {
                                             PluginFailure.Code.INVALID_CONFIGURATION);
                                 if (current instanceof ScriptPlugin script)
                                     script.bind(bound, configuration);
+                                historicalIds = Set.copyOf(current.historicalIds());
                                 state = PluginState.INITIALIZED;
                                 return Boolean.TRUE;
                             } catch (PluginDeclinedException declined) {
@@ -369,14 +380,23 @@ public final class ManagedPlugin implements AutoCloseable {
         inInvocation.set(true);
         invoking.set(true);
         T result;
+        Throwable primary = null;
         try {
             result = operation.run();
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
         } finally {
             invoking.remove();
             if (nestedInvocation) inInvocation.set(true);
             else inInvocation.remove();
             // The executor stays available until every admitted call releases its slot.
-            releaseSlot();
+            try {
+                releaseSlot();
+            } catch (Throwable cleanup) {
+                if (primary == null) throw cleanup;
+                if (primary != cleanup) primary.addSuppressed(cleanup);
+            }
         }
         if (state == PluginState.FAILED) throw new PluginFailure(PluginFailure.Code.NOT_READY);
         return result;
@@ -400,15 +420,16 @@ public final class ManagedPlugin implements AutoCloseable {
         requireExternalControl();
         if (closed.isDone()) return;
         submit(
-                () -> {
-                    synchronized (lock) {
-                        if (state != PluginState.CLOSED && state != PluginState.FAILED)
-                            state = PluginState.STOPPING;
-                    }
-                    signalStopping();
-                    finishClose();
-                    return true;
-                });
+                        () -> {
+                            synchronized (lock) {
+                                if (state != PluginState.CLOSED && state != PluginState.FAILED)
+                                    state = PluginState.STOPPING;
+                            }
+                            signalStopping();
+                            finishClose();
+                            return true;
+                        })
+                .join();
         // Do not block the control thread: completions must still be able to release their slots.
         closed.join();
     }

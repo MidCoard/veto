@@ -113,6 +113,9 @@ public final class SearchHub extends PluginService {
                         SearchPolicy.apply(
                                 builtin.search(parsed.query(), parsed.options()),
                                 parsed.options()));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new ServiceException(ServiceException.Code.FAILED);
             } catch (HttpTimeoutException failure) {
                 throw new ServiceException(ServiceException.Code.TIMEOUT);
             } catch (Exception failure) {

@@ -205,17 +205,25 @@ class PromptCompileRenderTest {
 
     @Test
     void virtualPathModeDoesNotClaimUnrestrictedHostReachability() {
-        String workspace =
-                PromptBlocks.workspace(
-                        Workspace.single(
-                                Path.of(System.getProperty("user.dir", ".")), PathMode.VIRTUAL));
-        String boundaries = PromptBlocks.boundaries(DeployerPolicy.FULL_ACCESS, PathMode.VIRTUAL);
+        var mounted =
+                Workspace.single(Path.of(System.getProperty("user.dir", ".")), PathMode.VIRTUAL);
+        String workspace = PromptBlocks.workspace(mounted);
+        String boundaries = PromptBlocks.boundaries(DeployerPolicy.FULL_ACCESS, mounted);
 
         assertTrue(workspace.contains("mounted workspace roots"));
         assertTrue(boundaries.contains("only the mounted workspace roots"));
         assertFalse(workspace.contains("Path mode:"));
         assertFalse(workspace.contains("VIRTUAL"));
         assertFalse(boundaries.contains("FULL_ACCESS"));
+        assertFalse(boundaries.contains("any absolute host path"));
+    }
+
+    @Test
+    void noWorkspaceOmitsPathsAndExplainsHostRestrictions() {
+        var workspace = Workspace.unmounted();
+        var boundaries = PromptBlocks.boundaries(DeployerPolicy.FULL_ACCESS, workspace);
+        assertTrue(PromptBlocks.workspace(workspace).isBlank());
+        assertTrue(boundaries.contains("No host workspace is mounted"));
         assertFalse(boundaries.contains("any absolute host path"));
     }
 

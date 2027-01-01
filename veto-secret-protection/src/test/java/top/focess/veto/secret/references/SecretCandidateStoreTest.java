@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
@@ -78,11 +79,19 @@ class SecretCandidateStoreTest {
                         new Scope.AgentScope(OWNER.userId(), "other", OWNER.agent()),
                         new Scope.AgentScope(OWNER.userId(), OWNER.session(), "other"))) {
             assertTrue(store.reveal(other, ref).isEmpty());
+            assertTrue(store.copyTemporary(other, ref, "github").isEmpty());
             assertThrows(
-                    IllegalStateException.class, () -> store.recordImport(other, ref, receipt));
+                    IllegalStateException.class,
+                    () -> store.recordImport(other, ref, null, previous -> receipt));
         }
-        store.recordImport(OWNER, ref, receipt);
-        store.recordImport(OWNER, ref, receipt);
+        var copy = store.copyTemporary(OWNER, ref, "github").orElseThrow();
+        assertEquals("secret", new String(copy));
+        copy[0] = '!';
+        assertEquals("secret", store.reveal(OWNER, ref).orElseThrow());
+        store.recordImport(OWNER, ref, null, previous -> receipt);
+        assertTrue(store.copyTemporary(OWNER, ref, "github").isEmpty());
+        assertTrue(store.copyTemporary(OWNER, "cred_example", "github").isEmpty());
+        store.recordImport(OWNER, ref, null, previous -> receipt);
         assertEquals("secret", store.reveal(OWNER, "cred_example").orElseThrow());
         assertEquals(
                 SecretCandidateStore.State.IMPORTED,
@@ -93,11 +102,15 @@ class SecretCandidateStoreTest {
                         store.recordImport(
                                 OWNER,
                                 ref,
-                                new SecretCandidateStore.ImportReceipt(
-                                        "cred_other", "service", "label")));
+                                null,
+                                previous ->
+                                        new SecretCandidateStore.ImportReceipt(
+                                                "cred_other", "service", "label")));
         store.discardAgent(OWNER);
         assertTrue(store.reveal(OWNER, ref).isEmpty());
-        assertThrows(IllegalStateException.class, () -> store.recordImport(OWNER, ref, receipt));
+        assertThrows(
+                IllegalStateException.class,
+                () -> store.recordImport(OWNER, ref, null, previous -> receipt));
     }
 
     @Test
@@ -123,6 +136,114 @@ class SecretCandidateStoreTest {
     }
 
     @Test
+    void rulesUseCredentialContextAcrossDifferentNamesAndPreserveDigests() {
+        var value = "0123abcd".repeat(8);
+        for (var name :
+                List.of("api_key", "SERVICE_API_KEY", "clientSecret", "access-token", "password")) {
+            var store = new SecretCandidateStore();
+            var source = "{\"" + name + "\": \"" + value + "\"}";
+            var masked = store.maskForPublication(OWNER, "input", source, false, Set.of());
+            assertTrue(masked.startsWith("{\"" + name + "\": \"[SECRET_REF:s_"));
+            assertTrue(masked.endsWith("]\"}"));
+            assertFalse(masked.contains(value));
+            var repeat = store.maskForPublication(OWNER, "input", masked, false, Set.of());
+            assertEquals(masked, repeat);
+        }
+        var digest = "checksum=" + value;
+        assertEquals(
+                digest,
+                new SecretCandidateStore()
+                        .maskForPublication(OWNER, "input", digest, false, Set.of()));
+    }
+
+    @Test
+    void proseRequiresAnExplicitCredentialLabelAndQuotedValue() {
+        for (var label :
+                List.of("API key", "access_token", "Session-Token", "password", "client secret")) {
+            assertEquals(Set.of("two words"), CredentialRules.find(label + " 'two words'."));
+            assertEquals(Set.of("a\\\"b"), CredentialRules.find(label + " is \"a\\\"b\""));
+            assertTrue(CredentialRules.find(label + " is needed to continue.").isEmpty());
+            assertTrue(CredentialRules.find(label + " reset instructions 'help'").isEmpty());
+        }
+        var digest = "acde".repeat(16);
+        assertTrue(CredentialRules.find("Public checksum '" + digest + "'").isEmpty());
+        assertTrue(CredentialRules.find("The parser emits token 'identifier'.").isEmpty());
+        assertTrue(CredentialRules.find("password 'unterminated\n'next line'").isEmpty());
+        assertEquals(Set.of(digest), CredentialRules.find("Auth token '" + digest + "'"));
+    }
+
+    @Test
+    void aValidatedVaultMarkerIsOneReferenceWhenProtectedAgain() {
+        var store = new SecretCandidateStore();
+        var captured = store.captureExact(OWNER, "file", "material", "material");
+        var receipt = new SecretCandidateStore.ImportReceipt("cred_opaque", "service", "label");
+        store.recordImport(
+                OWNER, captured.candidates().getFirst().reference(), null, prior -> receipt);
+        for (var source :
+                List.of(
+                        "token=[SECRET_REF:cred_opaque]",
+                        "api_key=\"[SECRET_REF:cred_opaque]\"",
+                        "password=cred_opaque")) {
+            assertEquals(
+                    source,
+                    store.maskForPublication(OWNER, "observation", source, false, Set.of()));
+        }
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        store.maskForPublication(
+                                OWNER, "file", "token=[SECRET_REF:unknown]", false, Set.of()));
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        store.maskForPublication(
+                                OWNER, "file", "token=prefix-cred_opaque", false, Set.of()));
+    }
+
+    @Test
+    void quotedSecretsAndRepeatedCredentialsAreMaskedWithoutASecondImport() {
+        var store = new SecretCandidateStore();
+        var source = "password='two words' Authorization: Basic ZXhhbXBsZQ== / two words";
+        var masked = store.maskForPublication(OWNER, "input", source, false, Set.of());
+        assertFalse(masked.contains("two words"));
+        assertFalse(masked.contains("ZXhhbXBsZQ=="));
+        assertEquals(2, store.knownReferences(OWNER, "input", source).size());
+        assertEquals(
+                masked.substring(masked.indexOf('['), masked.indexOf(']') + 1),
+                masked.substring(masked.lastIndexOf('[')));
+    }
+
+    @Test
+    void partialModelSelectionCannotHideTheFullKeyFromTheSecondPass() {
+        var store = new SecretCandidateStore();
+        var body = "PartialSelection";
+        var key = "-----BEGIN RSA PRIVATE KEY-----\n" + body + "\n-----END RSA PRIVATE KEY-----";
+        var partial = store.captureExact(OWNER, "tool", key, body).candidates().getFirst();
+        var masked =
+                store.maskForPublication(OWNER, "tool", key, false, Set.of(partial.reference()));
+        assertTrue(masked.matches("\\[SECRET_REF:s_[a-f0-9]{32}]"));
+        var ref = masked.substring("[SECRET_REF:".length(), masked.length() - 1);
+        assertEquals(key, store.reveal(OWNER, ref).orElseThrow());
+        assertEquals("rule-detected", store.describe(OWNER, ref).orElseThrow().category());
+    }
+
+    @Test
+    void expiryDuringInferenceAndPartialOverlapsFailClosed() {
+        var clock = new MutableClock();
+        var store = new SecretCandidateStore(clock, Duration.ofSeconds(1), 4, 64, 32);
+        var source = "password=abcdef";
+        store.captureExact(OWNER, "s", source, "word=abc");
+        var refs = store.knownReferences(OWNER, "s", source);
+        assertThrows(
+                IllegalStateException.class,
+                () -> store.maskForPublication(OWNER, "s", source, false, refs));
+        clock.current = Instant.EPOCH.plusSeconds(1);
+        assertThrows(
+                IllegalStateException.class,
+                () -> store.maskForPublication(OWNER, "s", source, false, refs));
+    }
+
+    @Test
     void expiresValuesAtTheDeadline() {
         var clock = new MutableClock();
         var store = new SecretCandidateStore(clock, Duration.ofSeconds(1), 4, 64, 32);
@@ -132,10 +253,63 @@ class SecretCandidateStoreTest {
                         .getFirst()
                         .reference();
         clock.current = Instant.EPOCH.plusSeconds(1);
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        store.recordImport(
+                                OWNER,
+                                ref,
+                                null,
+                                previous -> {
+                                    throw new AssertionError("Expired import reached vault");
+                                }));
         assertTrue(store.reveal(OWNER, ref).isEmpty());
         assertEquals(
                 SecretCandidateStore.State.EXPIRED,
                 store.describe(OWNER, ref).orElseThrow().state());
+    }
+
+    @Test
+    void explicitTemporaryChoiceSurvivesExpiryAndAgentReplacementButNotSessionEnd() {
+        var clock = new MutableClock();
+        var store = new SecretCandidateStore(clock, Duration.ofSeconds(1), 8, 1024, 512);
+        var ref =
+                store.captureExact(OWNER, "source", "synthetic", "synthetic")
+                        .candidates()
+                        .getFirst()
+                        .reference();
+        store.saveTemporary(OWNER, ref, "github");
+        clock.current = Instant.EPOCH.plusSeconds(3600);
+        store.discardAgent(OWNER);
+        var peer = new Scope.AgentScope(OWNER.userId(), OWNER.session(), "replacement");
+        assertEquals(
+                "synthetic", new String(store.copyTemporary(peer, ref, "github").orElseThrow()));
+        assertTrue(store.copyTemporary(peer, ref, "other").isEmpty());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        store.recordImport(
+                                peer,
+                                ref,
+                                null,
+                                previous -> {
+                                    throw new AssertionError("Changed service reached vault");
+                                }));
+        assertTrue(
+                store.copyTemporary(
+                                new Scope.AgentScope(OWNER.userId(), "other", OWNER.agent()),
+                                ref,
+                                "github")
+                        .isEmpty());
+        assertTrue(
+                store.copyTemporary(
+                                new Scope.AgentScope(
+                                        UUID.randomUUID(), OWNER.session(), OWNER.agent()),
+                                ref,
+                                "github")
+                        .isEmpty());
+        store.retireSession(OWNER.userId(), OWNER.session());
+        assertTrue(store.reveal(peer, ref).isEmpty());
     }
 
     private static final class MutableClock extends Clock {

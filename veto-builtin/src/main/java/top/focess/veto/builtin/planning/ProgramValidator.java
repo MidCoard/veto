@@ -27,6 +27,9 @@ import org.jspecify.annotations.NonNull;
  */
 public final class ProgramValidator {
 
+    private static final @NonNull Pattern PROMPT_VARIABLE =
+            Pattern.compile("\\$\\$|\\$[A-Za-z_][A-Za-z0-9_]*");
+
     private ProgramValidator() {}
 
     /** Validates; throws {@link InvalidProgramException} on failure. */
@@ -66,14 +69,8 @@ public final class ProgramValidator {
                         && (!Double.isFinite(temperature) || temperature < 0 || temperature > 2))
                     throw new InvalidProgramException("temperature must be between 0 and 2");
                 String tier = g.modelTier();
-                if (tier != null) {
-                    try {
-                        if (!PlanProgramSchema.MODEL_TIERS.contains(tier))
-                            throw new IllegalArgumentException(tier);
-                    } catch (IllegalArgumentException e) {
-                        throw new InvalidProgramException("Unknown model_tier: " + tier);
-                    }
-                }
+                if (tier != null && !PlanProgramSchema.MODEL_TIERS.contains(tier))
+                    throw new InvalidProgramException("Unknown model_tier: " + tier);
                 validateBindings(new HashSet<>(g.inputs().keySet()), g.outputs());
                 for (String field : g.outputs().values())
                     if (!Set.of("message", "thought").contains(field))
@@ -170,8 +167,7 @@ public final class ProgramValidator {
             if (action instanceof GenerateAction gen) {
                 collectInputs(mapper.valueToTree(gen.inputs()), needed);
                 Set<String> promptVars = new HashSet<>();
-                var matcher =
-                        Pattern.compile("\\$\\$|\\$[A-Za-z_][A-Za-z0-9_]*").matcher(gen.prompt());
+                var matcher = PROMPT_VARIABLE.matcher(gen.prompt());
                 while (matcher.find())
                     if (!matcher.group().equals("$$")) promptVars.add(matcher.group().substring(1));
                 promptVars.removeAll(gen.inputs().keySet());
@@ -206,8 +202,8 @@ public final class ProgramValidator {
             throw new InvalidProgramException("Unknown numeric comparison: " + numeric.op());
         if (check instanceof Check.Matches matches) {
             try {
-                Pattern.compile(matches.regex());
-            } catch (PatternSyntaxException e) {
+                CheckEvaluator.compileRegex(matches.regex());
+            } catch (PatternSyntaxException | StackOverflowError e) {
                 throw new InvalidProgramException("Invalid regex");
             }
         }

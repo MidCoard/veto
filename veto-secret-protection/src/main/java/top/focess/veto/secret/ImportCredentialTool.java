@@ -1,12 +1,19 @@
 package top.focess.veto.secret;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.agent.screening.Danger;
+import top.focess.veto.api.agent.tool.ContextualInputSchemaSource;
 import top.focess.veto.api.agent.tool.Doc;
 import top.focess.veto.api.agent.tool.PreparedTool;
+import top.focess.veto.api.agent.tool.Required;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolDoc;
+import top.focess.veto.api.agent.tool.ToolInputSchema;
 import top.focess.veto.api.agent.tool.ToolPreparation;
 import top.focess.veto.api.agent.tool.ToolResultFormat;
 import top.focess.veto.api.agent.tool.ToolSecurity;
@@ -22,11 +29,11 @@ import top.focess.veto.api.plugin.contract.JsonValue;
 @ToolDoc(
         description =
                 """
-        Import one exact credential from the current source; public disclosure requires approval.
+        Select one exact credential in numbered source lines.\
         """,
         behavior =
                 """
-        Store an exact source value and return its credential reference.\
+        Resolve one contiguous selection from the numbered source and store its exact value.\
         """,
         whenToUse =
                 """
@@ -42,7 +49,9 @@ import top.focess.veto.api.plugin.contract.JsonValue;
         """,
         errorsAndEdgeCases =
                 """
-        Preserve the exact case and complete private-key block. Metadata must not contain the secret.\
+        For whole lines omit both text fields. For a partial single line give the same exact text in both fields. \
+        For multiple lines, a supplied startText must reach the first line's end, and a supplied endText must start \
+        at the last line's beginning. Import repeated exact values once. Partial overlaps and gaps are invalid.\
         """,
         security =
                 """
@@ -50,14 +59,14 @@ import top.focess.veto.api.plugin.contract.JsonValue;
         """,
         resultFormats = {ToolResultFormat.PLAINTEXT},
         examples = {
-            "{\"value\":\"AbC123!\",\"visibility\":\"PRIVATE\",\"service\":\"database\",\"label\":\"Login\"}",
-            "{\"value\":\"AbC123!\",\"visibility\":\"PUBLIC\",\"service\":\"database\",\"label\":\"Login\"}",
-            "{\"value\":\"absent-value\",\"visibility\":\"PRIVATE\",\"service\":\"database\",\"label\":\"Login\"}"
+            "{\"startLine\":11,\"endLine\":13,\"visibility\":\"PRIVATE\",\"service\":\"signing\",\"label\":\"Private key\"}",
+            "{\"startLine\":2,\"endLine\":2,\"startText\":\"AbC123!\",\"endText\":\"AbC123!\",\"visibility\":\"PUBLIC\",\"service\":\"database\",\"label\":\"Login\"}",
+            "{\"startLine\":0,\"endLine\":0,\"visibility\":\"PRIVATE\",\"service\":\"database\",\"label\":\"Login\"}"
         },
         returnExamples = {
             "cred_example_private",
             "cred_example_public",
-            "Tool execution failed: Credential must be an exact nonempty source value"
+            "Invalid arguments for import_credential: parameter 'endLine' is below its minimum; parameter 'startLine' is below its minimum"
         })
 public final class ImportCredentialTool extends PreparedTool<ImportCredentialTool.Args> {
     private final @NonNull SecretAgent agent;
@@ -82,29 +91,25 @@ public final class ImportCredentialTool extends PreparedTool<ImportCredentialToo
     public @NonNull ToolPreparation prepare(
             @NonNull Args args, PluginHost.@NonNull Invocation invocation) {
         return new ToolPreparation(
-                new ToolPreparation.DisclosureIntent(args.visibility() == Visibility.PUBLIC),
-                new JsonValue.ObjectValue(Map.of()));
+                agent.prepareImport(invocation, args), new JsonValue.ObjectValue(Map.of()));
     }
 
     @Override
     public @NonNull String execute(@NonNull Args args) {
-        var handle =
-                vault.open(
-                        Map.of(
-                                "value",
-                                args.value(),
-                                "visibility",
-                                args.visibility().name(),
-                                "service",
-                                args.service(),
-                                "label",
-                                args.label()));
-        return agent.importValue(
-                handle,
-                args.value(),
-                args.visibility() == Visibility.PUBLIC,
-                args.service(),
-                args.label());
+        Map<@NonNull String, @NonNull Object> arguments = new LinkedHashMap<>();
+        arguments.put("startLine", args.startLine());
+        arguments.put("endLine", args.endLine());
+        var startText = args.startText();
+        if (startText != null) arguments.put("startText", startText);
+        var endText = args.endText();
+        if (endText != null) arguments.put("endText", endText);
+        var visibility = args.visibility();
+        var service = args.service();
+        var label = args.label();
+        if (visibility != null) arguments.put("visibility", visibility.name());
+        if (service != null) arguments.put("service", service);
+        if (label != null) arguments.put("label", label);
+        return agent.importValue(vault.open(arguments), args);
     }
 
     /** Whether the primary model may read the imported value. */
@@ -113,16 +118,57 @@ public final class ImportCredentialTool extends PreparedTool<ImportCredentialToo
         PUBLIC
     }
 
-    /** Exact value and nonsecret descriptive metadata. */
+    /** One closed object keeps the native selector available without requiring metadata. */
+    public static final class SelectionSchema implements ContextualInputSchemaSource {
+        /** The frozen locator selects text only. Retention is chosen by the owner. */
+        @Override
+        public @NonNull JsonNode schema(@NonNull Context context) {
+            var schema = JsonNodeFactory.instance.objectNode().put("type", "object");
+            schema.put("additionalProperties", false);
+            schema.putArray("required").add("startLine").add("endLine");
+            var properties = schema.putObject("properties");
+            properties.putObject("startLine").put("type", "integer").put("minimum", 1);
+            properties.putObject("endLine").put("type", "integer").put("minimum", 1);
+            properties.putObject("startText").put("type", "string").put("minLength", 1);
+            properties.putObject("endText").put("type", "string").put("minLength", 1);
+            return schema;
+        }
+
+        @Override
+        public @NonNull JsonNode schema() {
+            var schema = JsonNodeFactory.instance.objectNode().put("type", "object");
+            schema.put("additionalProperties", false);
+            schema.putArray("required").add("startLine").add("endLine");
+            var properties = schema.putObject("properties");
+            for (var field : Args.class.getRecordComponents()) {
+                var property = properties.putObject(field.getName());
+                var doc = Objects.requireNonNull(field.getAnnotation(Doc.class));
+                property.put("description", doc.value());
+                if (field.getType() == int.class) {
+                    property.put("type", "integer").put("minimum", 1);
+                } else {
+                    property.put("type", "string").put("minLength", 1);
+                    if (field.getType() == Visibility.class)
+                        property.putArray("enum")
+                                .add(Visibility.PRIVATE.name())
+                                .add(Visibility.PUBLIC.name());
+                }
+            }
+            return schema;
+        }
+    }
+
+    /** One source selection and nonsecret descriptive metadata. */
+    @ToolInputSchema(SelectionSchema.class)
     public record Args(
-            @NonNull
-                    @Doc(
-                            "Exact source substring, copied verbatim including delimiters and newlines.")
-                    String value,
-            @NonNull
-                    @Doc(
-                            "PRIVATE hides the value from the main model; PUBLIC requires host approval.")
+            @Required @Doc("First line of the selection, numbered from one.") int startLine,
+            @Required @Doc("Last line of the selection, inclusive.") int endLine,
+            @Doc("Exact selected text on the first line. Omit when that whole line is selected.")
+                    String startText,
+            @Doc("Exact selected text on the last line. Omit when that whole line is selected.")
+                    String endText,
+            @Doc("PRIVATE hides the value from the main model; PUBLIC requires host approval.")
                     Visibility visibility,
-            @NonNull @Doc("Nonsecret service name, up to 80 characters.") String service,
-            @NonNull @Doc("Nonsecret purpose, up to 80 characters.") String label) {}
+            @Doc("Nonsecret service name, up to 80 characters.") String service,
+            @Doc("Nonsecret purpose, up to 80 characters.") String label) {}
 }

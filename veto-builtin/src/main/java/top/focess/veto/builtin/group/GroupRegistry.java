@@ -7,6 +7,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.jspecify.annotations.NonNull;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.plugin.contract.JsonValue;
@@ -24,6 +26,8 @@ import top.focess.veto.api.plugin.contract.JsonValues;
  * releasing the registry monitor so those predicates cannot invert the lock order.
  */
 public class GroupRegistry {
+    private static final @NonNull Logger log =
+            LoggerFactory.getLogger("top.focess.veto.builtin.group.GroupRegistry");
 
     private final @NonNull ConcurrentMap<UUID, Group> groups = new ConcurrentHashMap<>();
     private final @NonNull ObjectMapper mapper = new ObjectMapper();
@@ -59,6 +63,18 @@ public class GroupRegistry {
         } finally {
             group.blackboard().signalChange();
         }
+    }
+
+    Group leaderGroup(Scope.@NonNull AgentScope scope) {
+        for (Group group : groups.values()) {
+            UUID session = group.sessionId();
+            if (scope.agent().equals(group.leaderId())
+                    && scope.userId().equals(group.userId())
+                    && session != null
+                    && scope.session().equals(session.toString())
+                    && group.state() != GroupState.DISBANDED) return group;
+        }
+        return null;
     }
 
     /** Returns the registered group, or {@code null} when the id is unknown. */
@@ -128,10 +144,14 @@ public class GroupRegistry {
                 .put("createdAt", group.createdAt().toString())
                 .put("briefLength", group.contextBrief().length())
                 .put("nodeCount", group.dag().nodes().size());
-        publisher.publish(
-                new Scope.SessionScope(group.userId(), session.toString()),
-                "group_changed",
-                (JsonValue.ObjectValue) JsonValues.from(data));
+        try {
+            publisher.publish(
+                    new Scope.SessionScope(group.userId(), session.toString()),
+                    "group_changed",
+                    (JsonValue.ObjectValue) JsonValues.from(data));
+        } catch (RuntimeException failure) {
+            log.debug("Group change publication unavailable for {}", group.groupId(), failure);
+        }
     }
 
     /** Immutable copy of all registered groups keyed by id. */

@@ -40,7 +40,7 @@ public final class ProtectedWorkspaceReadCapabilityImpl implements WorkspaceRead
                 new BeforeTextCommitEvent(
                         new Scope.AgentScope(userId, session.toString(), context.agentId()),
                         BeforeTextCommitEvent.Phase.FILE_CAPTURE,
-                        UUID.randomUUID().toString(),
+                        context.executionPermit().call().callId(),
                         input);
         events.submit(event);
         if (event.isCancelled()) throw new IllegalStateException("File capture cancelled");

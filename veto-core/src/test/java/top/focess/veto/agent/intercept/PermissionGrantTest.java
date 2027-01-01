@@ -2,6 +2,7 @@ package top.focess.veto.agent.intercept;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -12,13 +13,11 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
-import top.focess.veto.agent.screening.Screening;
 import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.screening.Danger;
-import top.focess.veto.api.agent.screening.Relevance;
 import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.llm.ToolCall;
@@ -251,7 +250,6 @@ class PermissionGrantTest {
 
     @Test
     void scenarioForReadToolIsRead() {
-        HitlRegistry registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         NativeToolDefinition readDef =
                 new NativeToolDefinition(
                         "view_file",
@@ -262,15 +260,11 @@ class PermissionGrantTest {
                         Object.class,
                         Object.class,
                         Map.of("path", ParamCategory.FILESYSTEM_PATH));
-        ToolCall call = new ToolCall("view_file", Map.of("path", "/x"));
-        var screening =
-                new Screening(Relevance.HIGH, Danger.ELEVATED, false, VetoScenario.READ, "test");
-        assertEquals(VetoScenario.READ, registry.scenarioFor(call, readDef, screening));
+        assertEquals(VetoScenario.READ, HitlRegistry.scenarioFor(readDef, Danger.ELEVATED));
     }
 
     @Test
     void scenarioForShellExecCriticalIsExecDeterministic() {
-        HitlRegistry registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         NativeToolDefinition execDef =
                 new NativeToolDefinition(
                         "run_command",
@@ -281,21 +275,13 @@ class PermissionGrantTest {
                         Object.class,
                         Object.class,
                         Map.of());
-        ToolCall call = new ToolCall("run_command", Map.of());
-        var screening =
-                new Screening(
-                        Relevance.LOW,
-                        Danger.CRITICAL,
-                        false,
-                        VetoScenario.EXEC_DETERMINISTIC,
-                        "test");
         assertEquals(
-                VetoScenario.EXEC_DETERMINISTIC, registry.scenarioFor(call, execDef, screening));
+                VetoScenario.EXEC_DETERMINISTIC,
+                HitlRegistry.scenarioFor(execDef, Danger.CRITICAL));
     }
 
     @Test
     void scenarioForShellExecDangerousIsExecSemantic() {
-        HitlRegistry registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         NativeToolDefinition execDef =
                 new NativeToolDefinition(
                         "run_command",
@@ -306,16 +292,12 @@ class PermissionGrantTest {
                         Object.class,
                         Object.class,
                         Map.of());
-        ToolCall call = new ToolCall("run_command", Map.of());
-        var screening =
-                new Screening(
-                        Relevance.LOW, Danger.DANGEROUS, true, VetoScenario.EXEC_SEMANTIC, "test");
-        assertEquals(VetoScenario.EXEC_SEMANTIC, registry.scenarioFor(call, execDef, screening));
+        assertEquals(
+                VetoScenario.EXEC_SEMANTIC, HitlRegistry.scenarioFor(execDef, Danger.DANGEROUS));
     }
 
     @Test
     void scenarioForAgentToolIsGeneric() {
-        HitlRegistry registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         AgentToolDefinition agentDef =
                 new AgentToolDefinition(
                         "create_group",
@@ -325,9 +307,43 @@ class PermissionGrantTest {
                         Object.class,
                         Object.class,
                         Map.of());
-        ToolCall call = new ToolCall("create_group", Map.of());
-        var screening =
-                new Screening(Relevance.HIGH, Danger.SAFE, false, VetoScenario.GENERIC, "test");
-        assertEquals(VetoScenario.GENERIC, registry.scenarioFor(call, agentDef, screening));
+        assertEquals(VetoScenario.GENERIC, HitlRegistry.scenarioFor(agentDef, Danger.SAFE));
+    }
+
+    @Test
+    void commandApprovalRecordsFlagsAndRejectsBlankExecutables(@TempDir @NonNull Path tmp) {
+        var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
+        var workspace = Workspace.single(tmp, PathMode.REAL);
+        registry.setWorkspace("agent", workspace);
+        var definition =
+                new NativeToolDefinition(
+                        "run_command",
+                        "exec",
+                        ToolCapability.PROCESS_EXECUTION,
+                        Danger.DANGEROUS,
+                        false,
+                        Object.class,
+                        Object.class,
+                        Map.of());
+        var command =
+                new ToolCall(
+                        "run_command",
+                        Map.of(
+                                "commands",
+                                List.of(
+                                        Map.of(
+                                                "executable",
+                                                "git",
+                                                "args",
+                                                List.of("status", "-s")))));
+        var approval = new InterceptResolution(VetoOption.ACCEPT_COMMAND_AS_SESSION_RULE, null);
+        var grant = registry.buildGrant("agent", command, definition, approval);
+        assertEquals(
+                new PermissionGrant.CommandGrant("git", List.of("status"), List.of("-s")), grant);
+        if (grant == null) throw new AssertionError("Missing command grant");
+        assertTrue(grant.matches(MatchKeyExtractor.extract(command, definition, workspace)));
+        var malformed =
+                new ToolCall("run_command", Map.of("commands", List.of(Map.of("executable", " "))));
+        assertNull(registry.buildGrant("agent", malformed, definition, approval));
     }
 }

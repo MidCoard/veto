@@ -55,7 +55,7 @@ public class ScopedPluginStorage implements PluginStorageFactory {
             PluginStorage.@NonNull Grant<Scope.@NonNull SessionScope> grant) {
         if (!(storage instanceof PluginStorageBinding bound))
             throw new SecurityException("Unrecognized storage binding");
-        return transaction(transactions, () -> bound.validate(grant, PluginScope.SESSION).userId());
+        return transaction(transactions, () -> bound.validate(grant, PluginScope.SESSION));
     }
 
     @Override
@@ -64,7 +64,7 @@ public class ScopedPluginStorage implements PluginStorageFactory {
             PluginStorage.@NonNull Grant<Scope.@NonNull UserScope> grant) {
         if (!(storage instanceof PluginStorageBinding bound))
             throw new SecurityException("Unrecognized storage binding");
-        return transaction(transactions, () -> bound.validate(grant, PluginScope.USER).userId());
+        return transaction(transactions, () -> bound.validate(grant, PluginScope.USER));
     }
 
     @Override
@@ -77,9 +77,7 @@ public class ScopedPluginStorage implements PluginStorageFactory {
             throw new SecurityException("Unrecognized storage binding");
         return transaction(
                 transactions,
-                () ->
-                        providerBound.issueUser(
-                                callerBound.validate(grant, PluginScope.USER).userId()));
+                () -> providerBound.issueUser(callerBound.validate(grant, PluginScope.USER)));
     }
 
     @Override
@@ -94,7 +92,7 @@ public class ScopedPluginStorage implements PluginStorageFactory {
                 transactions,
                 () ->
                         providerBound.issueSession(
-                                callerBound.validate(grant, PluginScope.SESSION).userId(),
+                                callerBound.validate(grant, PluginScope.SESSION),
                                 grant.scope().session()));
     }
 

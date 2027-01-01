@@ -15,6 +15,7 @@ import java.util.function.BooleanSupplier;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import top.focess.veto.agent.AgentService;
 import top.focess.veto.agent.RequestHandle;
 import top.focess.veto.agent.intercept.VetoOption;
 import top.focess.veto.agent.intercept.VetoPrompt;
@@ -23,6 +24,7 @@ import top.focess.veto.api.llm.LlmBinding;
 import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.command.SessionCommandService;
 import top.focess.veto.contract.Frame;
+import top.focess.veto.model.SessionRepository;
 import top.focess.veto.vault.TestUsers;
 
 @Timeout(10)
@@ -69,19 +71,32 @@ class AgentSessionsTest {
     @Test
     void disconnectAndDeletionRevokeQueuedFramesAndLatePublications() {
         var browser = new Connection(TestUsers.ALICE);
-        sessions.connectBrowser(browser.connection);
-        sessions.session(first).send(event(first));
-        sessions.disconnect(browser.connection);
-        sessions.connectBrowser(browser.connection);
+        var registry =
+                TestAgentSessions.create(mock(SessionRepository.class), mock(AgentService.class));
+        registry.connectBrowser(browser.connection);
+        var publisher = registry.session(first);
+        publisher.send(event(first));
+        registry.disconnect(browser.connection);
+        registry.connectBrowser(browser.connection);
         assertTrue(browser.delivered().isEmpty());
-        sessions.session(first).send(event(first));
-        sessions.close(first);
-        sessions.session(first).send(event(first));
+        publisher.send(event(first));
+        registry.close(first);
+        publisher.send(event(first));
         assertTrue(browser.delivered().isEmpty());
-        assertThrows(IllegalStateException.class, () -> sessions.select("terminal", first));
-        sessions.close(second); // Deletion also precedes the first publication.
-        sessions.session(second).send(event(second));
+        assertThrows(IllegalStateException.class, () -> publisher.primary(TestUsers.ALICE));
+        assertTrue(registry.findOwned(first).isEmpty());
+        registry.close(second);
+        assertTrue(registry.findOwned(second).isEmpty());
         assertTrue(browser.delivered().isEmpty());
+    }
+
+    @Test
+    void foreignPrimaryLookupNeverCallsAgentService() {
+        var agents = mock(AgentService.class);
+        var registry = TestAgentSessions.create(mock(SessionRepository.class), agents);
+        var session = registry.session(first);
+        assertThrows(IllegalStateException.class, () -> session.primary(TestUsers.BOB));
+        verifyNoInteractions(agents);
     }
 
     @Test

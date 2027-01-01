@@ -16,15 +16,14 @@ class SessionRepositoryTest {
     @Autowired @NonNull SessionRepository repo;
 
     @Test
-    void findByUserIdAndName() {
-        SessionEntity s = new SessionEntity(TestUsers.ALICE, "coder");
-        s = repo.save(s);
+    void resolvesSameNameSessionsOnlyByExactIdAndOwner() {
+        var first = repo.save(new SessionEntity(TestUsers.ALICE, "coder", "/one"));
+        var second = repo.save(new SessionEntity(TestUsers.ALICE, "coder", "/two"));
 
         List<SessionEntity> owned = repo.findByUserId(TestUsers.ALICE);
-        assertEquals(1, owned.size());
-
-        var found = repo.findByNameAndUserId("coder", TestUsers.ALICE);
-        assertTrue(found.isPresent());
-        assertEquals(s.getId(), found.get().getId());
+        assertEquals(2, owned.size());
+        assertEquals(first, repo.findByIdAndUserId(first.getId(), TestUsers.ALICE).orElseThrow());
+        assertEquals(second, repo.findByIdAndUserId(second.getId(), TestUsers.ALICE).orElseThrow());
+        assertTrue(repo.findByIdAndUserId(first.getId(), TestUsers.BOB).isEmpty());
     }
 }

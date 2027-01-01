@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Assumptions;
@@ -18,14 +19,35 @@ import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSet;
 import top.focess.veto.agent.screening.ProtectedSetResolver;
 import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.controller.dto.DirectoryCreatedResponse;
 import top.focess.veto.controller.dto.DirectoryListingResponse;
-import top.focess.veto.model.SessionRepository;
 import top.focess.veto.session.SessionService;
 import top.focess.veto.vault.KeysteadVault;
 import top.focess.veto.vault.TestUsers;
 
 class FsControllerTest {
+    @Test
+    void directRequestsCannotBrowseOrCreateWithoutDeploymentAccess(@TempDir @NonNull Path base) {
+        var vault = mock(KeysteadVault.class);
+        when(vault.currentUser()).thenReturn(TestUsers.ALICE);
+        var configuration = new DeployerPolicyConfiguration();
+        configuration.setAllowedCapabilities(Set.of());
+        var fs = controller(vault, configuration, List.of());
+        var denied = assertThrows(ResponseStatusException.class, () -> fs.browse(null));
+        assertEquals(403, denied.getStatusCode().value());
+
+        configuration.setAllowedCapabilities(Set.of(ToolCapability.WORKSPACE_READ));
+        var listing = (DirectoryListingResponse) fs.browse(base.toString()).getBody();
+        if (listing == null) throw new AssertionError("Missing directory listing");
+        assertFalse(listing.canCreate());
+        var request = new FsController.CreateDirectoryRequest(base.toString(), "child");
+        var readOnly =
+                assertThrows(ResponseStatusException.class, () -> fs.createDirectory(request));
+        assertEquals(403, readOnly.getStatusCode().value());
+        assertFalse(Files.exists(base.resolve("child")));
+    }
+
     private static @NonNull FsController authenticated() {
         KeysteadVault vault = mock(KeysteadVault.class);
         when(vault.currentUser())
@@ -40,24 +62,13 @@ class FsControllerTest {
         var resolver = mock(ProtectedSetResolver.class);
         when(resolver.resolve(any(), any(UUID.class), any())).thenReturn(ProtectedSet.empty());
         var policy = new WorkspaceAdmissionPolicy(configuration, resolver, TestUsers.registry());
-        var sessions = mock(SessionRepository.class);
-        when(sessions.claimedRootsExcept(any(UUID.class))).thenReturn(occupied);
-        var service = mock(SessionService.class);
-        try {
-            when(service.createWorkspaceDirectory(any(UUID.class), any(), anyString()))
-                    .thenAnswer(
-                            call -> {
-                                Path parent = call.getArgument(1);
-                                String name = call.getArgument(2);
-                                if (parent == null || name == null)
-                                    throw new AssertionError("missing directory arguments");
-                                Files.createDirectories(parent);
-                                return Files.createDirectory(parent.resolve(name));
-                            });
-        } catch (IOException e) {
-            throw new AssertionError(e);
-        }
-        return new FsController(vault, policy, sessions, service);
+        var service =
+                spy(
+                        new SessionService(
+                                mock(), mock(), mock(), mock(), mock(), mock(), mock(), policy,
+                                mock(), mock(), mock(), mock(), mock(), mock(), mock()));
+        doReturn(occupied).when(service).claimedWorkspaceRootsExcept(any(UUID.class));
+        return new FsController(vault, policy, service);
     }
 
     private static @NonNull FsController scoped(

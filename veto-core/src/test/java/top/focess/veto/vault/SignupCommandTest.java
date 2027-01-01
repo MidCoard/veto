@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import top.focess.command.CommandManager;
 import top.focess.command.CommandPermission;
 import top.focess.command.CommandResult;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.command.VetoCommandSender;
 import top.focess.veto.command.commands.SignupCommand;
 import top.focess.veto.security.SignupPolicy;
@@ -52,7 +53,7 @@ class SignupCommandTest {
                                 mock(KeysteadVault.class),
                                 auth,
                                 accounts,
-                                new SignupPolicy(mode, "LOCAL"))));
+                                new SignupPolicy(mode, new DeployerPolicyConfiguration()))));
         return manager;
     }
 

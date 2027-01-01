@@ -64,7 +64,7 @@ veto:
 
   security:
     # Install-time deployer policy: FULL_ACCESS (no path is CRITICAL) | PROTECTED (deny-list) | SANDBOXED (scoped to root) | TENANT (multi-user workspace).
-    # Runtime screening matrix: STRICT | BALANCED | PERMISSIVE. Legacy BYPASS_ALL maps to PERMISSIVE.
+    # Runtime screening matrix: STRICT | BALANCED | PERMISSIVE.
     deployer-policy: FULL_ACCESS
     screening-mode: STRICT
     # FULL_ACCESS needs no extra block: selecting it is the complete configuration.

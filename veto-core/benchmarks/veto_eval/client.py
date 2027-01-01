@@ -81,7 +81,7 @@ class VetoSession:
         self.cancelled = cancelled
         self.sequence = 1
         self.last_sent = time.monotonic()
-        self.path = "/api/sessions/" + quote(session["name"], safe="")
+        self.path = "/api/sessions/" + quote(session["id"], safe="")
 
     def api(self, method: str, path: str, body=None):
         response = self.http.request(method, path, json=body)
@@ -116,6 +116,7 @@ class VetoSession:
         approvals, questions = [], []
         answered, resolved = set(), set()
         responses = {}
+        messages = {}
         while True:
             now = time.monotonic()
             if failure is None and (now >= deadline or self.cancelled.is_set()):
@@ -140,10 +141,18 @@ class VetoSession:
                 raise ConnectionError("Veto terminated the evaluation connection")
             if kind == "error" and frame["seq"] == 0 and not scope.get("session"):
                 raise RuntimeError("Veto connection error: " + frame["content"])
-            if kind == "done" and frame["seq"] == 0 and frame.get("requestId"):
-                # Session output carries the answer; the correlated completion
-                # below confirms settlement and normally has no additional text.
-                responses[frame["requestId"]] = frame.get("content") or ""
+            agent = scope.get("agent")
+            if kind == "delta":
+                # Delta sequence is independent of request seq. The final Done
+                # identifies which agent turn supplied this invocation's answer.
+                data = frame["data"]
+                if (scope.get("session") == self.session["id"] and agent
+                        and data["type"] == "message" and data["turnNumber"] >= 0):
+                    messages.setdefault((agent, data["turnNumber"]), []).append(data["text"])
+                continue
+            if (kind == "done" and frame["seq"] == 0 and frame.get("requestId")
+                    and scope.get("session") == self.session["id"] and frame.get("content")):
+                responses[agent, frame["requestId"], frame.get("turnNumber")] = frame["content"]
             if kind == "request_accepted" and frame["seq"] == seq:
                 request_id = frame.get("requestId")
             cancelled = (kind == "cancel_result" and cancel_seq is not None
@@ -151,7 +160,11 @@ class VetoSession:
             if cancelled or (kind in {"done", "error"} and frame["seq"] == seq):
                 if not cancelled:
                     request_id = frame.get("requestId")
-                response = "" if cancelled else frame.get("content") or responses.get(request_id, "")
+                response = "" if cancelled else frame.get("content") or ""
+                if kind == "done" and not response:
+                    turn = frame.get("turnNumber")
+                    response = responses.get((agent, request_id, turn)) or "".join(
+                        messages.get((agent, turn), ()))
                 run = Run(response, self.api("GET", self.path + "/records")["records"],
                           approvals, questions, time.monotonic() - started, request_id)
                 if failure is not None:

@@ -3,7 +3,9 @@ package top.focess.veto.builtin;
 import java.util.List;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.agent.tool.CapabilityTool;
+import top.focess.veto.api.agent.tool.DeploymentCapabilities;
 import top.focess.veto.api.agent.tool.Tool;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.plugin.PluginContext;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.PluginIdentity;
@@ -12,12 +14,13 @@ import top.focess.veto.api.plugin.agent.AgentHost;
 import top.focess.veto.api.plugin.contract.JsonValue;
 import top.focess.veto.api.plugin.contract.StandardContributionPoints;
 import top.focess.veto.api.util.Resources;
-import top.focess.veto.builtin.group.*;
 import top.focess.veto.builtin.group.CancelGroupTaskTool;
 import top.focess.veto.builtin.group.CreateGroupTaskTool;
 import top.focess.veto.builtin.group.CreateGroupTool;
 import top.focess.veto.builtin.group.CreateMateTool;
 import top.focess.veto.builtin.group.DisbandGroupTool;
+import top.focess.veto.builtin.group.GroupFrontend;
+import top.focess.veto.builtin.group.GroupRuntime;
 import top.focess.veto.builtin.group.InspectGroupTool;
 import top.focess.veto.builtin.group.PostGroupMessageTool;
 import top.focess.veto.builtin.group.RemoveGroupNodeTool;
@@ -165,8 +168,16 @@ public final class BuiltinPlugin extends VetoPlugin {
                 StandardContributionPoints.FRONTEND, "questions", new QuestionsFrontend(questions));
         context.register(StandardContributionPoints.FRONTEND, "tools", new ToolsFrontend());
         context.register(StandardContributionPoints.LISTENERS, "tasks-lifecycle", processes);
-        context.register(
-                StandardContributionPoints.FRONTEND, "tasks", new TasksFrontend(processes.tasks()));
+        if (context.service(DeploymentCapabilities.class)
+                .filter(
+                        policy ->
+                                policy.allows(ToolCapability.PROCESS_EXECUTION)
+                                        && policy.allows(ToolCapability.TASK_CONTROL))
+                .isPresent())
+            context.register(
+                    StandardContributionPoints.FRONTEND,
+                    "tasks",
+                    new TasksFrontend(processes.tasks()));
     }
 
     @Override
@@ -194,6 +205,9 @@ public final class BuiltinPlugin extends VetoPlugin {
                 });
     }
 
+    /**
+     * Stops processes while TaskEvents and Monitor resources can still handle their observations.
+     */
     @Override
     public void stopping() {
         try {

@@ -141,15 +141,33 @@ class SessionAgentsTest {
         when(session.getId()).thenReturn("session-id");
         when(session.getPrimaryAgentId()).thenReturn("primary");
         when(vault.currentUser()).thenReturn(TestUsers.OWNER);
-        when(sessions.findByName("session", TestUsers.OWNER)).thenReturn(Optional.of(session));
-        when(sessions.resolveByName("session", TestUsers.OWNER))
-                .thenThrow(new IllegalStateException("Model tier is no longer configured"));
+        when(sessions.findOwned(session.getId(), TestUsers.OWNER)).thenReturn(Optional.of(session));
         when(history.load("session-id", "primary")).thenReturn(List.of());
-        mvc.perform(get("/api/sessions/session/history")).andExpect(status().isOk());
+        mvc.perform(get("/api/sessions/{sessionId}/history", session.getId()))
+                .andExpect(status().isOk());
         verify(history).load("session-id", "primary");
         verify(history, never()).load(anyString());
-        verify(sessions, never()).resolveByName(anyString(), any());
         verify(sessions, never()).primaryAgentIdFor(anyString(), any());
+    }
+
+    @Test
+    void historyAddressesEachSameNamedConversationById() throws Exception {
+        var first = new SessionEntity(TestUsers.OWNER, "shared");
+        var second = new SessionEntity(TestUsers.OWNER, "shared");
+        first.setPrimaryAgentId("first-agent");
+        second.setPrimaryAgentId("second-agent");
+        when(vault.currentUser()).thenReturn(TestUsers.OWNER);
+        when(sessions.findOwned(first.getId(), TestUsers.OWNER)).thenReturn(Optional.of(first));
+        when(sessions.findOwned(second.getId(), TestUsers.OWNER)).thenReturn(Optional.of(second));
+
+        mvc.perform(get("/api/sessions/{sessionId}/history", first.getId()))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/sessions/{sessionId}/history", second.getId()))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/sessions/shared/history")).andExpect(status().isNotFound());
+
+        verify(history).load(first.getId(), "first-agent");
+        verify(history).load(second.getId(), "second-agent");
     }
 
     @Test
@@ -158,8 +176,7 @@ class SessionAgentsTest {
         mvc.perform(get("/api/sessions/private/agents")).andExpect(status().isUnauthorized());
         when(vault.currentUser())
                 .thenReturn(UUID.fromString("2170d64e-a3ea-5061-9454-b8ddb9127653"));
-        when(sessions.findByName(
-                        "private", UUID.fromString("2170d64e-a3ea-5061-9454-b8ddb9127653")))
+        when(sessions.findOwned("private", UUID.fromString("2170d64e-a3ea-5061-9454-b8ddb9127653")))
                 .thenReturn(Optional.empty());
         mvc.perform(get("/api/sessions/private/agents")).andExpect(status().isNotFound());
         mvc.perform(get("/api/sessions/private/execution")).andExpect(status().isNotFound());
@@ -173,12 +190,12 @@ class SessionAgentsTest {
         var agent = mock(VetoAgent.class);
         when(session.getId()).thenReturn(sessionId.toString());
         when(vault.currentUser()).thenReturn(TestUsers.OWNER);
-        when(sessions.findByName("session", TestUsers.OWNER)).thenReturn(Optional.of(session));
+        when(sessions.findOwned(session.getId(), TestUsers.OWNER)).thenReturn(Optional.of(session));
         when(agent.id()).thenReturn("primary");
         when(agent.hasPendingWork()).thenReturn(true);
         when(registry.agents(sessionId))
                 .thenReturn(List.of(new SessionAgentRegistry.Entry(sessionId, null, null, agent)));
-        mvc.perform(get("/api/sessions/session/execution"))
+        mvc.perform(get("/api/sessions/{sessionId}/execution", session.getId()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].agentId").value("primary"))
                 .andExpect(jsonPath("$[0].busy").value(true));
@@ -191,7 +208,7 @@ class SessionAgentsTest {
         var session = mock(SessionEntity.class);
         when(session.getId()).thenReturn(sessionId.toString());
         when(vault.currentUser()).thenReturn(TestUsers.OWNER);
-        when(sessions.findByName("session", TestUsers.OWNER)).thenReturn(Optional.of(session));
+        when(sessions.findOwned(session.getId(), TestUsers.OWNER)).thenReturn(Optional.of(session));
         when(registry.records(sessionId))
                 .thenReturn(
                         List.of(
@@ -209,7 +226,7 @@ class SessionAgentsTest {
                                         null,
                                         false,
                                         null)));
-        mvc.perform(get("/api/sessions/session/agents"))
+        mvc.perform(get("/api/sessions/{sessionId}/agents", session.getId()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].parentAgentId").value("mate"))
                 .andExpect(jsonPath("$[0].parentCallId").value("read-call"))
@@ -218,6 +235,7 @@ class SessionAgentsTest {
                 .andExpect(jsonPath("$[0].userInteractionEnabled").value(false))
                 .andExpect(jsonPath("$[0].history").doesNotExist());
         when(registry.records(sessionId)).thenReturn(List.of());
-        mvc.perform(get("/api/sessions/session/agents")).andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/sessions/{sessionId}/agents", session.getId()))
+                .andExpect(jsonPath("$.length()").value(0));
     }
 }

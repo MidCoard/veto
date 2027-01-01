@@ -1,13 +1,14 @@
 package top.focess.veto.model;
 
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
-import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
 
 /** Spring Data JPA access to {@link SessionEntity} (per-user conversation sessions). */
 @Repository
@@ -16,46 +17,22 @@ public interface SessionRepository extends JpaRepository<SessionEntity, String> 
     /** All sessions owned by {@code userId}. */
     @NonNull List<SessionEntity> findByUserId(@NonNull UUID userId);
 
-    /** Existing sessions whose filesystem roots belong to another userId. */
-    @NonNull List<@NonNull SessionEntity> findByUserIdNot(@NonNull UUID userId);
-
-    /** Canonical persisted claims, including the backend default used by older sessions. */
-    default @NonNull List<@NonNull Path> claimedRootsExcept(@NonNull UUID userId) {
-        return findByUserIdNot(userId).stream()
-                .flatMap(
-                        session -> {
-                            String roots = session.getWorkspaceRoots();
-                            return WorkspaceAdmissionPolicy.canonicalRoots(
-                                    roots == null || roots.isBlank()
-                                            ? System.getProperty("user.dir", ".")
-                                            : roots)
-                                    .stream();
-                        })
-                .distinct()
-                .toList();
-    }
+    /** Distinct mounted bindings owned by other users. Null denotes the configured default. */
+    @Query(
+            """
+            select distinct s.workspaceRoots from SessionEntity s
+            where s.userId <> :userId and (s.workspaceRoots is null or s.workspaceRoots <> '')
+            """)
+    @NonNull List<@Nullable String> findMountedWorkspaceBindingsExcept(
+            @Param("userId") @NonNull UUID userId);
 
     /**
      * The user's most-recently-active session (max lastActiveAt); used to auto-resume on reconnect.
      */
     @NonNull Optional<SessionEntity> findFirstByUserIdOrderByLastActiveAtDesc(@NonNull UUID userId);
 
-    /**
-     * The user's session with the given name; throws {@code NonUniqueResultException} if legacy
-     * rows share the {@code (userId, name)} pair (see {@link
-     * #findFirstByNameAndUserIdOrderByLastActiveAtDesc}).
-     */
-    @NonNull Optional<SessionEntity> findByNameAndUserId(
-            @NonNull String name, @NonNull UUID userId);
-
-    /**
-     * Duplicate-tolerant variant of {@link #findByNameAndUserId}: when legacy rows share an {@code
-     * (userId, name)} pair (same name across workspaces), the most-recently-active one wins instead
-     * of throwing {@code NonUniqueResultException}. Used by the REST path, which has no workspace
-     * context to disambiguate with.
-     */
-    @NonNull Optional<SessionEntity> findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-            @NonNull String name, @NonNull UUID userId);
+    /** Finds one exact conversation owned by this account. */
+    @NonNull Optional<SessionEntity> findByIdAndUserId(@NonNull String id, @NonNull UUID userId);
 
     /**
      * Returns the user's session whose {@code name} and {@code workspaceRoots} both match exactly

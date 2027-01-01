@@ -29,7 +29,11 @@ public final class ResponseEnforcer {
     public static @NonNull VetoResponse enforce(
             @NonNull VetoResponse response, @NonNull Set<@NonNull String> allowedToolNames) {
         validateCalls(response, allowedToolNames);
-        return validateMessage(response);
+        validateCitationFormatting(response);
+        var message = response.message();
+        if (response.calls() == null && (message == null || message.isBlank()))
+            throw new ModelSchemaException("message required (no native tool calls to execute)");
+        return response;
     }
 
     private static void validateCalls(
@@ -49,8 +53,7 @@ public final class ResponseEnforcer {
         }
     }
 
-    private static @NonNull VetoResponse validateMessage(@NonNull VetoResponse response) {
-        var calls = response.calls();
+    static void validateCitationFormatting(@NonNull VetoResponse response) {
         String message = response.message();
         String prose = message == null ? "" : CODE.matcher(message).replaceAll("");
         if (BARE_CITATION.matcher(prose).find())
@@ -71,9 +74,6 @@ public final class ResponseEnforcer {
                             "A [label](cite:id) link requires a verified source declaration. Call answer_with_citations with message and citations containing exact source quotes, or answer in ordinary text without a cite: link. Handwritten links alone cannot create source metadata.");
             }
         }
-        if (calls == null && (message == null || message.isBlank()))
-            throw new ModelSchemaException("message required (no native tool calls to execute)");
-        return response;
     }
 
     private static @NonNull Set<@NonNull String> collectLinkedIds(@NonNull String prose) {

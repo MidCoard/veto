@@ -116,7 +116,8 @@ class GitHubRepositoryReaderTest {
                             new ObjectMapper(),
                             List.of(tool),
                             Mockito.mock(SessionPlugins.class),
-                            Mockito.mock(EventManager.class));
+                            Mockito.mock(EventManager.class),
+                            permit.capability());
             var definition = engine.getActiveTools(null).getFirst();
             String result = engine.execute(call, definition).content();
             assertTrue(result.contains("[REDACTED_CREDENTIAL]"), result);

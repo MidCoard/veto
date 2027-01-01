@@ -18,7 +18,6 @@ public final class GroupProfiles {
             Set.of(
                     "create_mate",
                     "create_task",
-                    "create_node",
                     "remove_node",
                     "remove_mate",
                     "cancel_group_task",

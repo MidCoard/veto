@@ -26,6 +26,7 @@ import top.focess.veto.model.AgentInstanceRepository;
 import top.focess.veto.model.AgentPatternRepository;
 import top.focess.veto.model.SessionEntity;
 import top.focess.veto.model.SessionRepository;
+import top.focess.veto.session.AgentSessions;
 
 /**
  * Admin operations on user accounts: provisioning, deletion (with cascade), password reset, and
@@ -41,6 +42,7 @@ public class UserAdminService {
     private final @NonNull ScopedPluginStorage pluginStorage;
     private final @NonNull HitlRecordRepository hitlRecords;
     private final @NonNull RequestContinuationStore continuations;
+    private final @NonNull AgentSessions runtime;
 
     private static final @NonNull Logger log =
             LoggerFactory.getLogger("top.focess.veto.vault.UserAdminService");
@@ -66,6 +68,7 @@ public class UserAdminService {
             @NonNull ScopedPluginStorage pluginStorage,
             @NonNull HitlRecordRepository hitlRecords,
             @NonNull RequestContinuationStore continuations,
+            @NonNull AgentSessions runtime,
             @NonNull PlatformTransactionManager transactions) {
         this.users = users;
         this.patterns = patterns;
@@ -78,6 +81,7 @@ public class UserAdminService {
         this.pluginStorage = pluginStorage;
         this.hitlRecords = hitlRecords;
         this.continuations = continuations;
+        this.runtime = runtime;
         this.accountTransactions = new TransactionTemplate(transactions);
         this.accountTransactions.setPropagationBehavior(
                 TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -137,11 +141,12 @@ public class UserAdminService {
                     safe(e.getMessage()));
         }
         for (SessionEntity s : sessions.findByUserId(userId)) {
+            var scope = new Scope.SessionScope(userId, s.getId());
             Runnable notifyDeleted =
-                    () ->
-                            eventManager.submit(
-                                    new SessionDeletedEvent(
-                                            new Scope.SessionScope(userId, s.getId())));
+                    () -> {
+                        runtime.close(scope);
+                        eventManager.submit(new SessionDeletedEvent(scope));
+                    };
             if (TransactionSynchronizationManager.isSynchronizationActive())
                 TransactionSynchronizationManager.registerSynchronization(
                         new TransactionSynchronization() {

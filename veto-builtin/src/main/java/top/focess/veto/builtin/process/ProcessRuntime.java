@@ -52,6 +52,7 @@ public final class ProcessRuntime implements Listener {
     public void onSessionDeleted(@NonNull SessionDeletedEvent event) {
         events.sessionDeleted(event.scope());
         tasks.onSessionDeleted(event.scope());
+        events.sessionStopped(event.scope());
     }
 
     @EventHandler
@@ -98,8 +99,7 @@ public final class ProcessRuntime implements Listener {
             @Override
             public @NonNull TaskInfo start(
                     @NonNull Command command, int timeoutSeconds, boolean network) {
-                scope(tool);
-                return tasks.start();
+                return tasks.start(scope(tool));
             }
 
             @Override

@@ -271,8 +271,8 @@ class ProcessHostAuthorityTest {
                 fixture.admitted.set(false);
                 assertThrows(IOException.class, retainedOutput::available);
                 assertThrows(SecurityException.class, write::write);
-                fixture.admitted.set(true);
             } finally {
+                // Cleanup of the exact process handle must work with the session grant revoked.
                 second.close();
                 // Windows retains the process working directory until the child has exited.
                 assertTrue(second.awaitExit(Duration.ofSeconds(20)));

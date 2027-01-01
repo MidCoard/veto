@@ -26,6 +26,7 @@ import top.focess.veto.agent.identity.*;
 import top.focess.veto.agent.intercept.*;
 import top.focess.veto.agent.loop.ContextBudgetConfiguration;
 import top.focess.veto.agent.loop.PromptCompiler;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.tool.*;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.agent.tool.builtin.*;
@@ -39,6 +40,7 @@ import top.focess.veto.api.llm.ProviderType;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.api.llm.VetoResponse;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.builtin.tools.ReadGitHubRepositoryTool;
 import top.focess.veto.bus.SessionActions;
 import top.focess.veto.integration.plugins.HostResourceConfiguration;
@@ -159,7 +161,8 @@ class CredentialJourneyTest {
                         List.of(new ReadGitHubRepositoryTool(network, client)),
                         toolContext,
                         sessionPlugins,
-                        eventManager) {
+                        eventManager,
+                        new DeployerPolicyConfiguration()) {
                     @Override
                     public @NonNull List<ToolDefinition> getActiveTools(Set<String> whitelist) {
                         return super.getActiveTools(whitelist).stream()
@@ -352,7 +355,7 @@ class CredentialJourneyTest {
             }
             assertEquals(1, importedReferences.size());
             vault.withImportedCredential(
-                    userId,
+                    new Scope.AgentScope(userId, "test-session", "test-agent"),
                     importedReferences.getFirst(),
                     "github",
                     value -> assertEquals(token, new String(value)));

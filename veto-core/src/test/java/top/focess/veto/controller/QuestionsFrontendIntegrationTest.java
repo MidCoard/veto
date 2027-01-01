@@ -112,7 +112,9 @@ class QuestionsFrontendIntegrationTest {
             foreign.put("agentId", "foreign-agent");
             fixture.mvc
                     .perform(
-                            post("/api/sessions/session/plugin-frontend/actions")
+                            post(
+                                            "/api/sessions/{sessionId}/plugin-frontend/actions",
+                                            fixture.session.getId())
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content(new ObjectMapper().writeValueAsString(foreign)))
                     .andExpect(status().isNotFound());
@@ -129,7 +131,7 @@ class QuestionsFrontendIntegrationTest {
             @NonNull Map<String, ?> args)
             throws Exception {
         return fixture.mvc.perform(
-                post("/api/sessions/session/plugin-frontend/actions")
+                post("/api/sessions/{sessionId}/plugin-frontend/actions", fixture.session.getId())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(
                                 new ObjectMapper()

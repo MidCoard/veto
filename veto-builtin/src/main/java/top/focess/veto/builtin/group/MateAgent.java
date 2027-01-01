@@ -8,7 +8,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -46,9 +45,8 @@ public class MateAgent {
     private final long resultPollIntervalMs;
     private final @NonNull String skillset;
 
-    /** Set of turnSeqs we have already processed (so we don't re-dispatch on each tick). */
-    private final @NonNull ConcurrentMap<String, Long> lastSeenSeqByReceiver =
-            new ConcurrentHashMap<>();
+    /** Initialized before scheduling and then owned by the single polling thread. */
+    private long lastSeenSeq;
 
     private final @NonNull AtomicBoolean running = new AtomicBoolean(false);
     private boolean closeRequested;
@@ -66,8 +64,11 @@ public class MateAgent {
         AgentHost.Request task;
         CompletableFuture<Boolean> exited;
         synchronized (this) {
-            cancelledDispatches.add(dispatchId);
-            if (!dispatchId.equals(activeDispatch)) return true;
+            if (!dispatchId.equals(activeDispatch)) {
+                cancelledDispatches.add(dispatchId);
+                return true;
+            }
+            if (!dispatchExited.isDone()) cancelledDispatches.add(dispatchId);
             task = activeRequest;
             exited = dispatchExited;
         }
@@ -133,9 +134,14 @@ public class MateAgent {
 
     /** Start polling the Blackboard for messages addressed to this Mate. */
     public void start() {
+        startAfter(0);
+    }
+
+    void startAfter(long sequence) {
         if (!running.compareAndSet(false, true)) {
             return;
         }
+        lastSeenSeq = sequence;
         log.info("MateAgent[{}] starting (skillset={}, group={})", mateId, skillset, groupId);
         pollTask =
                 scheduler.scheduleAtFixedRate(this::poll, 0, pollIntervalMs, TimeUnit.MILLISECONDS);
@@ -167,14 +173,12 @@ public class MateAgent {
 
     private void poll() {
         try {
-            String key = "self";
-            long seen = lastSeenSeqByReceiver.getOrDefault(key, 0L);
-            List<BlackboardMessage> newMessages = newMessagesSince(seen);
+            List<BlackboardMessage> newMessages = newMessagesSince(lastSeenSeq);
             for (BlackboardMessage m : newMessages) {
                 if (!running.get()) {
                     break;
                 }
-                lastSeenSeqByReceiver.put(key, m.turnSeq());
+                lastSeenSeq = m.turnSeq();
                 if (m.type() == BlackboardMessage.MessageType.TASK_DISPATCH) {
                     handleDispatch(m);
                 }
@@ -206,8 +210,19 @@ public class MateAgent {
         String dispatchId = dispatch.dispatchId();
         AgentHost.Request request;
         synchronized (this) {
-            if (dispatchId != null && cancelledDispatches.contains(dispatchId)) return;
-            request = agent.submit(instruction);
+            if (!running.get() || (dispatchId != null && cancelledDispatches.remove(dispatchId)))
+                return;
+            try {
+                request = agent.submit(instruction);
+            } catch (RuntimeException e) {
+                log.warn(
+                        "MateAgent[{}] submission rejected for dispatch {} ({})",
+                        mateId,
+                        dispatchId == null ? "unassigned" : dispatchId,
+                        e.getClass().getSimpleName());
+                postFeedback(nodeId, "task submission rejected", dispatchId);
+                return;
+            }
             activeDispatch = dispatchId;
             activeRequest = request;
             dispatchExited = new CompletableFuture<>();
@@ -215,14 +230,11 @@ public class MateAgent {
         try {
             // Await the actual task result. A polling deadline is not a task failure: a Mate
             // can legitimately need several model calls, tool waits, or user approvals.
+            var pending = request.result();
             while (running.get()) {
                 try {
-                    AgentResult result =
-                            request.result().get(resultPollIntervalMs, TimeUnit.MILLISECONDS);
-                    if (!running.get()
-                            || (dispatchId != null && cancelledDispatches.contains(dispatchId))) {
-                        return;
-                    }
+                    AgentResult result = pending.get(resultPollIntervalMs, TimeUnit.MILLISECONDS);
+                    if (!canReport(dispatchId)) return;
                     if (result.success()) {
                         postAccept(nodeId, result.message(), dispatch.dispatchId());
                     } else {
@@ -231,27 +243,33 @@ public class MateAgent {
                     return;
                 } catch (TimeoutException e) {
                     // Check lifecycle state, then continue waiting for this same task.
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    if (running.get()) {
-                        postFeedback(nodeId, "result wait interrupted", dispatch.dispatchId());
-                    }
-                    return;
-                } catch (RuntimeException | ExecutionException e) {
-                    if (running.get()) {
-                        postFeedback(
-                                nodeId,
-                                "result wait failed: " + e.getMessage(),
-                                dispatch.dispatchId());
-                    }
-                    return;
                 }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (canReport(dispatchId)) postFeedback(nodeId, "result wait interrupted", dispatchId);
+        } catch (Throwable e) {
+            if (canReport(dispatchId))
+                postFeedback(nodeId, "result wait failed: " + e.getMessage(), dispatchId);
         } finally {
             synchronized (this) {
+                if (dispatchId != null) cancelledDispatches.remove(dispatchId);
                 dispatchExited.complete(true);
             }
+            // Result completion and execution exit are independent host facts.
+            request.settled().thenAccept(ignored -> clearSettledDispatch(request));
         }
+    }
+
+    private synchronized void clearSettledDispatch(AgentHost.@NonNull Request settled) {
+        if (activeRequest == settled) {
+            activeRequest = null;
+            activeDispatch = null;
+        }
+    }
+
+    private boolean canReport(String dispatchId) {
+        return running.get() && (dispatchId == null || !cancelledDispatches.contains(dispatchId));
     }
 
     private void postAccept(@NonNull String nodeId, @NonNull String summary, String dispatchId) {

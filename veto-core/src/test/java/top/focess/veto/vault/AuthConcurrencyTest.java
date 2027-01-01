@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.bus.WebSocketServer;
 import top.focess.veto.command.PromptHandler;
 import top.focess.veto.command.VetoCommandSender;
@@ -55,7 +56,7 @@ class AuthConcurrencyTest {
                         vault,
                         lifecycle,
                         accounts,
-                        new SignupPolicy("public", "LOCAL"));
+                        new SignupPolicy("public", new DeployerPolicyConfiguration()));
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var change =
                     workers.submit(() -> auth.setPassword(sender, ADMIN, ALICE, "new-password"));

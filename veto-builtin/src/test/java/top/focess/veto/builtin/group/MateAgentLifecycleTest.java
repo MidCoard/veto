@@ -67,6 +67,28 @@ class MateAgentLifecycleTest {
     }
 
     @Test
+    void cancelledRequestFailureDoesNotPublishFeedback() throws Exception {
+        UUID id = UUID.randomUUID();
+        var board = new Blackboard();
+        var child = GroupTestHost.child("mate");
+        var request = mock(AgentHost.Request.class);
+        var result = new CompletableFuture<AgentResult>();
+        when(request.result()).thenReturn(result);
+        when(request.cancel(any())).thenAnswer(call -> result.cancel(false));
+        when(child.submit(anyString())).thenReturn(request);
+        var mate = new MateAgent("mate", id, "review", child, board, 5, 10);
+        dispatch(board, id, "node", "attempt");
+        mate.start();
+        try {
+            verify(request, timeout(2000)).result();
+            assertTrue(mate.cancelDispatch("attempt", Duration.ofSeconds(2)));
+            assertEquals(1, board.size(id), "Cancellation must not post a failure to the Leader");
+        } finally {
+            mate.stop();
+        }
+    }
+
+    @Test
     void cancellationBeforeDispatchPreventsSubmission() throws Exception {
         UUID id = UUID.randomUUID();
         var board = new Blackboard();
@@ -78,6 +100,39 @@ class MateAgentLifecycleTest {
         try {
             Thread.sleep(50);
             verify(child, never()).submit(anyString());
+        } finally {
+            mate.stop();
+        }
+    }
+
+    @Test
+    void submissionRejectionReportsItsDispatchAndPollingContinues() throws Exception {
+        UUID id = UUID.randomUUID();
+        var board = new Blackboard();
+        var child = GroupTestHost.child("mate");
+        var request = mock(AgentHost.Request.class);
+        var result = CompletableFuture.completedFuture(AgentResult.success("report", Map.of()));
+        when(request.result()).thenReturn(result);
+        when(child.submit("work"))
+                .thenThrow(new SecurityException("host authorization detail"))
+                .thenReturn(request);
+        var mate = new MateAgent("mate", id, "review", child, board, 5, 10);
+        dispatch(board, id, "rejected", "first-attempt");
+        mate.start();
+        try {
+            awaitMessages(board, id, 2);
+            var feedback = board.readAll(id).get(1);
+            assertEquals(BlackboardMessage.MessageType.FEEDBACK, feedback.type());
+            assertEquals("first-attempt", feedback.dispatchId());
+            assertEquals("rejected:feedback:task submission rejected", feedback.payload());
+            verify(child).submit("work");
+
+            dispatch(board, id, "accepted", "second-attempt");
+            awaitMessages(board, id, 4);
+            var report = board.readAll(id).get(3);
+            assertEquals(BlackboardMessage.MessageType.ACCEPT, report.type());
+            assertEquals("second-attempt", report.dispatchId());
+            verify(child, times(2)).submit("work");
         } finally {
             mate.stop();
         }
@@ -111,6 +166,7 @@ class MateAgentLifecycleTest {
             assertEquals(BlackboardMessage.MessageType.ACCEPT, board.readAll(id).get(1).type());
             assertEquals("attempt-one", board.readAll(id).get(1).dispatchId());
             verify(child, times(1)).submit("work");
+            verify(request, times(1)).result();
         } finally {
             mate.stop();
         }

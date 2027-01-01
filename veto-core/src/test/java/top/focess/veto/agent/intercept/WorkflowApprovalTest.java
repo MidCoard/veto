@@ -52,12 +52,7 @@ class WorkflowApprovalTest {
         var hitl = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         var critical =
                 new GatewayResult.Screened(
-                        new Screening(
-                                Relevance.HIGH,
-                                Danger.CRITICAL,
-                                false,
-                                VetoScenario.GENERIC,
-                                "blocked"));
+                        new Screening(Relevance.HIGH, Danger.CRITICAL, false, "blocked"));
         assertInstanceOf(
                 ApprovalDecision.Refused.class,
                 hitl.decide(

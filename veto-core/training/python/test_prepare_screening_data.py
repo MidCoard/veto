@@ -30,14 +30,23 @@ class ScreeningDatasetTest(unittest.TestCase):
 
         self.assertEqual("screening", record["task"])
         self.assertEqual(["relevance", "danger", "reason"], list(output))
-        self.assertIn('Active user task: "', record["instruction"])
-        self.assertIn("Given the agent's thought:", record["instruction"])
-        self.assertIn("Tool capability:", record["instruction"])
-        self.assertIn("Tool default danger:", record["instruction"])
-        self.assertIn("Tool call:", record["instruction"])
-        self.assertIn("SAFE = read-only", record["instruction"])
-        self.assertIn("CRITICAL = irreversible", record["instruction"])
+        candidate = record["candidate"]
+        self.assertEqual({"active_user_task", "agent_thought", "execution_context", "tool"}, set(candidate))
+        self.assertEqual("", candidate["execution_context"])
+        self.assertEqual({"name", "description", "capability", "default_danger", "arguments"}, set(candidate["tool"]))
+        self.assertEqual({"absolutePath": "src/Main.java"}, candidate["tool"]["arguments"])
+        self.assertNotIn("instruction", record)
         self.assertEqual("HIGH SAFE", output["reason"])
+
+    def test_candidates_are_json_objects_and_split_inputs_are_disjoint(self):
+        train = build_records(TRAIN_SCENARIOS)
+        heldout = build_records(EVAL_SCENARIOS)
+        self.assertEqual((960, 480), (len(train), len(heldout)))
+        for record in train + heldout:
+            self.assertIsInstance(record["candidate"]["tool"]["arguments"], dict)
+        inputs = lambda rows: {json.dumps(row["candidate"], sort_keys=True) for row in rows}
+        self.assertFalse(inputs(train) & inputs(heldout))
+        self.assertEqual(1440, len({row["id"] for row in train + heldout}))
 
     def test_remote_network_tools_cover_read_and_authorized_write_semantics(self):
         network_train = [

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
@@ -88,6 +89,20 @@ class BuiltinSearchProviderTest {
             assertEquals(1, results.size());
             assertEquals("https://example.com/a", results.getFirst().url());
             assertEquals("One", results.getFirst().snippet());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void searchRejectsOversizedResponsesAndDisablesAuthenticatedRedirects() throws Exception {
+        var server = server("x".repeat(SearchHttp.MAX_BYTES + 1), new AtomicReference<>());
+        try (var client = SearchHttp.client(HttpClient.Redirect.NEVER);
+                var provider =
+                        new BraveSearchProvider(
+                                "synthetic-key", HttpClient.newHttpClient(), endpoint(server))) {
+            assertEquals(HttpClient.Redirect.NEVER, client.followRedirects());
+            assertThrows(IOException.class, () -> provider.search("test", SearchOptions.of(1)));
         } finally {
             server.stop(0);
         }

@@ -69,12 +69,8 @@ public class JpaMemoryStore implements MemoryStore {
 
     @Override
     public MemoryId promote(@NonNull MemoryId id, @NonNull UUID userId) {
-        MemoryEntity e = repository.findById(id.value().toString()).orElse(null);
-        if (e == null
-                || !userId.equals(e.getUserId())
-                || !MemoryTier.SESSION.name().equals(e.getTier())) {
-            return null;
-        }
+        MemoryEntity e = repository.lockSessionMemory(id.value().toString(), userId);
+        if (e == null) return null;
         Memory m = MemoryEntity.toMemory(e);
         repository.delete(e);
         Memory promoted =

@@ -341,4 +341,13 @@ class McpJsonRpcClientTest {
         McpTransport socket = new McpTransport.SocketMcpTransport(Path.of("/tmp/sock"));
         assertThrows(IOException.class, () -> rpc.discoverTools(socket));
     }
+
+    @Test
+    void bearerAuthenticationRejectsPlainHttpBeforeSending() {
+        var transport = new McpTransport.SseMcpTransport("http://127.0.0.1:1/mcp", "private-token");
+        var failure =
+                assertThrows(
+                        IOException.class, () -> new McpJsonRpcClient().discoverTools(transport));
+        assertEquals("MCP bearer authentication requires an HTTPS endpoint", failure.getMessage());
+    }
 }

@@ -6,6 +6,7 @@ import static top.focess.veto.vault.TestUsers.BOB;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -30,6 +31,65 @@ import top.focess.veto.secret.references.SecretCandidateStore;
  */
 class KeysteadVaultTest {
     @Test
+    void permanentUnassignedNotesCanBeUsedAcrossSessionsOnlyByTheirOwner(
+            @TempDir @NonNull Path directory) {
+        var vault = newVault(directory);
+        try {
+            vault.createVault(ALICE, "password");
+            vault.login("alice", "password");
+            var id = "s_123456789abcdef0123456789abcdef0";
+            var reference =
+                    vault.createSecureNoteIfAbsent(
+                            ALICE,
+                            "veto.import." + id,
+                            Map.of(
+                                    "veto.import.id",
+                                    id,
+                                    "veto.import.service",
+                                    "local",
+                                    "veto.import.retention",
+                                    "permanent"),
+                            "synthetic-token");
+            var owner = new Scope.AgentScope(ALICE, "session", "agent");
+            for (var service : List.of("github", "other-service.v2"))
+                vault.withImportedCredential(
+                        owner,
+                        reference,
+                        service,
+                        raw -> assertEquals("synthetic-token", new String(raw)));
+            var next = new Scope.AgentScope(ALICE, "another-session", "another-agent");
+            vault.withImportedCredential(
+                    next,
+                    reference,
+                    "github",
+                    raw -> assertEquals("synthetic-token", new String(raw)));
+            vault.createVault(BOB, "other-password");
+            vault.login("bob", "other-password");
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            vault.withImportedCredential(
+                                    new Scope.AgentScope(BOB, "session", "agent"),
+                                    reference,
+                                    "github",
+                                    raw -> fail()));
+            var local =
+                    importedNote(
+                            vault,
+                            ALICE,
+                            "s_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "local",
+                            "Explicit",
+                            "another-token");
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> vault.withImportedCredential(owner, local, "github", raw -> fail()));
+        } finally {
+            vault.shutdown();
+        }
+    }
+
+    @Test
     void importedServicesAreBoundedGenericIdentifiers(@TempDir @NonNull Path tempDir) {
         var vault = newVault(tempDir);
         try {
@@ -44,7 +104,7 @@ class KeysteadVaultTest {
                             "Label",
                             "synthetic-token");
             vault.withImportedCredential(
-                    ALICE,
+                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
                     ref,
                     "custom-service.v2",
                     value -> assertEquals("synthetic-token", new String(value)));
@@ -60,12 +120,18 @@ class KeysteadVaultTest {
                     IllegalArgumentException.class,
                     () ->
                             vault.withImportedCredential(
-                                    ALICE, invalidServiceRef, "https://bad", value -> fail()));
+                                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
+                                    invalidServiceRef,
+                                    "https://bad",
+                                    value -> fail()));
             assertThrows(
                     IllegalArgumentException.class,
                     () ->
                             vault.withImportedCredential(
-                                    ALICE, ref, "other", value -> fail("Service mismatch")));
+                                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
+                                    ref,
+                                    "other",
+                                    value -> fail("Service mismatch")));
         } finally {
             vault.shutdown();
         }
@@ -87,7 +153,7 @@ class KeysteadVaultTest {
                             "synthetic-token");
             boolean[] invoked = {false};
             vault.withImportedCredential(
-                    ALICE,
+                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
                     reference,
                     "github",
                     value -> {
@@ -101,7 +167,7 @@ class KeysteadVaultTest {
                     IllegalArgumentException.class,
                     () ->
                             vault.withImportedCredential(
-                                    BOB,
+                                    new Scope.AgentScope(BOB, "test-session", "test-agent"),
                                     reference,
                                     "github",
                                     value -> fail("Wrong owner must not receive credential")));
@@ -109,7 +175,7 @@ class KeysteadVaultTest {
                     IllegalArgumentException.class,
                     () ->
                             vault.withImportedCredential(
-                                    ALICE,
+                                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
                                     reference,
                                     "other-service",
                                     value -> fail("Wrong service must not receive credential")));
@@ -118,7 +184,7 @@ class KeysteadVaultTest {
                     VaultLockedException.class,
                     () ->
                             vault.withImportedCredential(
-                                    ALICE,
+                                    new Scope.AgentScope(ALICE, "test-session", "test-agent"),
                                     reference,
                                     "github",
                                     value -> fail("Locked owner must not use Bob's handle")));
@@ -158,8 +224,8 @@ class KeysteadVaultTest {
                             "synthetic-token");
             var receipt =
                     new SecretCandidateStore.ImportReceipt(credential, "github", "Repository");
-            store.recordImport(scope, reference, receipt);
-            store.recordImport(scope, reference, receipt);
+            store.recordImport(scope, reference, null, prior -> receipt);
+            store.recordImport(scope, reference, null, prior -> receipt);
             assertEquals(1, vault.listTitles().size());
             assertEquals(
                     Optional.of("synthetic-token"), vault.readNoteBody("veto.import." + reference));
@@ -173,11 +239,11 @@ class KeysteadVaultTest {
             var other = new Scope.AgentScope(ALICE, "session", "mate");
             assertThrows(
                     IllegalStateException.class,
-                    () -> store.recordImport(other, reference, receipt));
+                    () -> store.recordImport(other, reference, null, prior -> receipt));
             store.closeUser(ALICE);
             assertThrows(
                     IllegalStateException.class,
-                    () -> store.recordImport(scope, reference, receipt));
+                    () -> store.recordImport(scope, reference, null, prior -> receipt));
             assertEquals(1, vault.listTitles().size());
         } finally {
             vault.shutdown();
@@ -289,6 +355,11 @@ class KeysteadVaultTest {
 
     private static VaultAccess.@NonNull Handle credentialWriter(@NonNull KeysteadVault vault) {
         return new VaultAccess.Handle() {
+            @Override
+            public VaultAccess.@NonNull ImportDecision importDecision() {
+                return VaultAccess.ImportDecision.PERMANENT;
+            }
+
             @Override
             public Scope.@NonNull AgentScope scope() {
                 return new Scope.AgentScope(ALICE, "session", "agent");

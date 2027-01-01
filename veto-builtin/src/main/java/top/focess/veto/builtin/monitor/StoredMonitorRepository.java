@@ -54,6 +54,7 @@ public final class StoredMonitorRepository implements MonitorRepository {
     @Override
     public synchronized @NonNull List<@NonNull MonitorEntity> findAll() {
         discover();
+        known.clear();
         List<MonitorEntity> result = new ArrayList<>();
         for (Store store : sessions.values()) {
             String cursor = null;
@@ -69,6 +70,11 @@ public final class StoredMonitorRepository implements MonitorRepository {
             } while (cursor != null);
         }
         return result;
+    }
+
+    synchronized void sessionDeleted(@NonNull String session) {
+        var store = sessions.remove(session);
+        if (store != null) known.values().removeIf(record -> record.store() == store);
     }
 
     private @NonNull Store store(@NonNull String session) {

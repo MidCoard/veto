@@ -79,30 +79,18 @@ public class SessionRecordService {
     private SessionRecord decode(@NonNull TurnRecordEntity row, @NonNull String sessionId) {
         try {
             String agentId = row.getAgentId();
-            Map<String, Object> payload = deserializePayload(row.getPayload());
-            String type = row.getType();
-            if ("SYSTEM_PROMPT".equals(type)) {
-                type = "AGENT_INIT";
-                Map<String, Object> canonical = new LinkedHashMap<>(payload);
-                Object content = canonical.remove("content");
-                if (content != null) {
-                    canonical.putIfAbsent("system_prompt", content);
-                }
-                payload = canonical;
-            } else if ("RECALL".equals(type)) {
-                type = "REWIND";
-            }
+            var turn = StoredTurn.normalize(row.getType(), deserializePayload(row.getPayload()));
             return new SessionRecord(
                     agentId == null || agentId.isBlank() ? "legacy" : agentId,
                     row.getTurnNumber(),
-                    type,
-                    payload,
+                    turn.type(),
+                    turn.payload(),
                     row.getTimestamp(),
                     true,
                     0,
                     0,
                     row.getLlmUsage() == null
-                            ? RecordUsage.decode(payload.get("llmUsage"))
+                            ? RecordUsage.decode(turn.payload().get("llmUsage"))
                             : RecordUsage.read(row.getLlmUsage()));
         } catch (RuntimeException e) {
             log.warn("Skipping unparseable session record {} in {}", row.getId(), sessionId, e);

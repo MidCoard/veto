@@ -9,6 +9,8 @@ import java.util.Map;
 import java.util.Optional;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
+import top.focess.veto.api.agent.tool.ToolErrorCode;
+import top.focess.veto.api.agent.tool.ToolExecutionException;
 import top.focess.veto.api.plugin.PluginContext;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.PluginIdentity;
@@ -35,15 +37,30 @@ class SkillRuntimeTest {
                         .orElseThrow();
         assertEquals("verify", parsed.name());
         assertEquals("Verify safely", parsed.description());
-        assertEquals("First\n\nSecond", parsed.body());
+        assertEquals("First\n---\nSecond", parsed.body());
         assertEquals(SkillRuntime.hash(parsed.body()), parsed.bodyHash());
         assertTrue(SkillRuntime.parse("file", "missing frontmatter", "PROJECT").isEmpty());
     }
 
     @Test
-    void projectWinsAndChangedSelectedFileNeverFallsBack() {
+    void bothDefinitionsAreRejectedUntilTheDuplicateIsRemoved() {
         var fixture = new Fixture();
         fixture.personal.body = skill("Personal");
+        fixture.project.body = skill("Project");
+        assertTrue(fixture.runtime.catalogue(fixture.project).isEmpty());
+        var error =
+                assertThrows(ToolExecutionException.class, () -> fixture.runtime.load("review"));
+        assertEquals(ToolErrorCode.VALIDATION.SKILL_NAME_CONFLICT, error.errorCode());
+        assertTrue(fixture.saved.isEmpty());
+        fixture.project.body = "";
+        assertEquals(
+                "Personal", fixture.runtime.catalogue(fixture.project).getFirst().description());
+        assertEquals(Optional.of("Personal instructions"), fixture.runtime.load("review"));
+    }
+
+    @Test
+    void changedSelectedFileNeverFallsBack() {
+        var fixture = new Fixture();
         fixture.project.body = skill("Project");
         assertEquals(
                 "Project", fixture.runtime.catalogue(fixture.project).getFirst().description());
@@ -56,9 +73,25 @@ class SkillRuntimeTest {
     void personalWorksAndAnchorSurvivesRuntimeRestart() {
         var fixture = new Fixture();
         fixture.personal.body = skill("Personal");
+        fixture.runtime.catalogue(fixture.project);
         assertEquals(Optional.of("Personal instructions"), fixture.runtime.load("review"));
         fixture.personal.body = skill("Changed");
-        assertTrue(fixture.newRuntime().load("review").isEmpty());
+        var restarted = fixture.newRuntime();
+        restarted.catalogue(fixture.project);
+        assertTrue(restarted.load("review").isEmpty());
+    }
+
+    @Test
+    void evictedSnapshotCannotAuthorizeNewInstructions() {
+        var fixture = new Fixture();
+        fixture.personal.body = skill("Personal");
+        fixture.runtime.catalogue(fixture.project);
+        for (int i = 0; i < 64; i++) fixture.runtime.catalogue(new Tree("other-" + i));
+        fixture.personal.body = skill("Changed");
+        assertTrue(fixture.runtime.load("review").isEmpty());
+        assertTrue(fixture.saved.isEmpty());
+        fixture.runtime.catalogue(fixture.project);
+        assertEquals(Optional.of("Changed instructions"), fixture.runtime.load("review"));
     }
 
     @Test

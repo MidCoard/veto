@@ -102,7 +102,12 @@ final class GeminiLlmClient implements LlmClient {
         var candidates = response.candidates().orElse(List.of());
         if (candidates.isEmpty())
             throw new ModelCapabilityException("Gemini returned no candidates");
-        String finish = candidates.getFirst().finishReason().map(Object::toString).orElse("");
+        String finish =
+                candidates
+                        .getFirst()
+                        .finishReason()
+                        .map(reason -> reason.knownEnum().name())
+                        .orElse("");
         if (!finish.isEmpty() && !finish.equals("STOP"))
             throw new ModelSchemaException(
                     "Gemini did not complete successfully ("
@@ -110,14 +115,13 @@ final class GeminiLlmClient implements LlmClient {
                             + "); no calls were executed");
         var parts = candidates.getFirst().content().flatMap(Content::parts).orElse(List.of());
         var calls = new ArrayList<NativeToolResponses.Call>();
-        var segments = new ArrayList<List<Part>>();
-        var pending = new ArrayList<Part>();
+        var segments = new NativeToolResponses.Segments<Part>();
         var text = new ArrayList<String>();
         var reasoning = new ArrayList<String>();
         for (var part : parts) {
             if (part.toolCall().isPresent())
                 throw new ModelSchemaException("Unsupported Gemini native tool call type");
-            pending.add(part);
+            segments.add(part, part.functionCall().isPresent());
             if (part.thought().orElse(false)) part.text().ifPresent(reasoning::add);
             else part.text().ifPresent(text::add);
             if (part.functionCall().isPresent()) {
@@ -131,17 +135,15 @@ final class GeminiLlmClient implements LlmClient {
                                                                 "Missing Gemini function name")),
                                 objectMapper.valueToTree(call.args().orElse(Map.of())),
                                 call.id().orElse(null)));
-                segments.add(new ArrayList<>(pending));
-                pending.clear();
             }
         }
-        if (!segments.isEmpty()) segments.getLast().addAll(pending);
+
         String normalized = NativeToolResponses.normalize(request, String.join("\n", text), calls);
         if (normalized.isBlank() && calls.isEmpty())
             throw new ModelCapabilityException("Gemini returned neither text nor functions");
         var states = new ArrayList<NativeToolState>();
         String batch = UUID.randomUUID().toString();
-        for (var segment : segments) {
+        for (var segment : segments.finish()) {
             // SDK JSON round-trip retains bytes and original part boundaries, including signatures.
             states.add(
                     new NativeToolState(

@@ -35,6 +35,8 @@ import top.focess.veto.agent.screening.SlmScreeningProvider;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.agent.tool.ToolEngine;
 import top.focess.veto.agent.workspace.Workspace;
+import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
+import top.focess.veto.agent.workspace.WorkspaceBinding;
 import top.focess.veto.api.agent.AgentResult;
 import top.focess.veto.api.agent.ToolCallEvent;
 import top.focess.veto.api.agent.ToolResultEvent;
@@ -378,8 +380,8 @@ public class AgentService {
     /**
      * Gets or creates the agent for a session id with the session's workspace, seeding replayed
      * history on first creation. The workspace is resolved from {@code workspaceRoots} (CSV of host
-     * paths; null/blank falls back to the JVM working dir) so each session's grants + path
-     * resolution scope to its own workspace rather than a process-global root.
+     * paths, empty for no workspace and null for the configured default) so each session's grants +
+     * path resolution scope to its own workspace rather than a process-global root.
      *
      * <p>The session id is the agent key (replacing terminal-id keying) so an agent is shared
      * across any interface attached to the session. Seeding runs before the first {@code submit}
@@ -595,7 +597,9 @@ public class AgentService {
                                                         == DeployerPolicy.SANDBOXED
                                                 ? configuration.canonicalRoots()
                                                 : permit.workspaceRoots(),
-                                        sessions.claimedRootsExcept(userId)));
+                                        WorkspaceAdmissionPolicy.claimedRoots(
+                                                sessions.findMountedWorkspaceBindingsExcept(userId),
+                                                defaultWorkspace)));
         UUID sessionId =
                 primaryAgentId == null ? UUID.fromString(persona.id()) : UUID.fromString(agentKey);
         ToolExecutionBoundary toolBoundary =
@@ -695,7 +699,9 @@ public class AgentService {
                                                         == DeployerPolicy.SANDBOXED
                                                 ? configuration.canonicalRoots()
                                                 : permit.workspaceRoots(),
-                                        sessions.claimedRootsExcept(userId)));
+                                        WorkspaceAdmissionPolicy.claimedRoots(
+                                                sessions.findMountedWorkspaceBindingsExcept(userId),
+                                                defaultWorkspace)));
         ToolExecutionBoundary toolBoundary =
                 new ToolExecutionBoundary(
                         scoped.id(),
@@ -760,8 +766,8 @@ public class AgentService {
     }
 
     /**
-     * Builds a per-session workspace from a CSV of host paths. Null/blank falls back to the default
-     * (JVM working dir) to avoid re-probing the filesystem on every call.
+     * Builds a per-session workspace from a CSV of host paths. A legacy binding uses the configured
+     * default.
      */
     public @NonNull Workspace buildWorkspace(String workspaceRoots) {
         return buildWorkspace(workspaceRoots, 0);
@@ -769,16 +775,28 @@ public class AgentService {
 
     /**
      * Builds a per-session workspace from a CSV of host paths, selecting the active root by index.
-     * Null/blank {@code workspaceRoots} falls back to the default and requires index 0.
+     * Empty roots are explicitly unmounted. Legacy bindings use the configured default.
      */
     public @NonNull Workspace buildWorkspace(String workspaceRoots, int currentWorkspaceRootIndex) {
-        if (workspaceRoots == null || workspaceRoots.isBlank()) {
-            if (currentWorkspaceRootIndex != 0) {
-                throw new IllegalArgumentException("currentWorkspaceRootIndex out of range");
+        if (!configuration.capabilities().requiresWorkspace()) return Workspace.unmounted();
+        return switch (WorkspaceBinding.of(workspaceRoots)) {
+            case DEFAULT -> {
+                if (currentWorkspaceRootIndex != 0)
+                    throw new IllegalArgumentException("currentWorkspaceRootIndex out of range");
+                yield defaultWorkspace;
             }
-            return defaultWorkspace;
-        }
-        return Workspace.fromConfig("", workspaceRoots, pathMode, currentWorkspaceRootIndex);
+            case UNMOUNTED -> {
+                if (currentWorkspaceRootIndex != 0)
+                    throw new IllegalArgumentException("Unmounted workspace has no current root");
+                yield Workspace.unmounted();
+            }
+            case EXPLICIT ->
+                    Workspace.fromConfig(
+                            "",
+                            Nullness.requireNonNull(workspaceRoots),
+                            pathMode,
+                            currentWorkspaceRootIndex);
+        };
     }
 
     /** Resolves the deployer-configured hard path exclusions for this user and workspace. */
@@ -793,9 +811,6 @@ public class AgentService {
             return ScreeningMode.STRICT;
         }
         String normalized = raw.trim();
-        if ("BYPASS_ALL".equalsIgnoreCase(normalized)) {
-            return ScreeningMode.PERMISSIVE;
-        }
         var modes = Nullness.requireNonNull(ScreeningMode.values());
         for (ScreeningMode m : modes) {
             if (m.name().equalsIgnoreCase(normalized)) {

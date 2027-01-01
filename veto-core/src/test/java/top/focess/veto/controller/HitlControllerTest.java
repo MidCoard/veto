@@ -51,22 +51,22 @@ class HitlControllerTest {
                         Danger.SAFE);
         var foreign = registry.register("outsider", "foreign");
         when(vault.currentUser()).thenReturn(TestUsers.ALICE);
-        when(sessions.primaryAgentIdFor("session", TestUsers.ALICE))
+        when(sessions.primaryAgentIdFor("session-id", TestUsers.ALICE))
                 .thenReturn(Optional.of("leader"));
         when(service.resolveVeto("mate", read.callId(), "ACCEPT_READ"))
                 .thenAnswer(
                         ignored -> registry.resolveOption("mate", read.callId(), "ACCEPT_READ"));
         when(service.declineAllVetoes("mate")).thenAnswer(ignored -> registry.declineAll("mate"));
 
-        mvc.perform(get("/api/sessions/session/vetoes"))
+        mvc.perform(get("/api/sessions/session-id/vetoes"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1))
                 .andExpect(jsonPath("$[0].agentId").value("mate"));
         assertFalse(pending.isDone());
         assertFalse(foreign.isDone());
-        mvc.perform(get("/api/sessions/session/veto-history")).andExpect(status().isOk());
-        mvc.perform(post("/api/sessions/session/cancel")).andExpect(status().isNotFound());
+        mvc.perform(get("/api/sessions/session-id/veto-history")).andExpect(status().isOk());
+        mvc.perform(post("/api/sessions/session-id/cancel")).andExpect(status().isNotFound());
         when(vault.currentUser()).thenReturn(null);
-        mvc.perform(get("/api/sessions/session/vetoes")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/sessions/session-id/vetoes")).andExpect(status().isUnauthorized());
     }
 }

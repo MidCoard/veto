@@ -344,7 +344,7 @@ class NativeReasoningWireTest {
                 """;
             case DEEPSEEK ->
                     """
-                {"output":[{"type":"reasoning","id":"rs1","summary":[],"content":[{"type":"reasoning_text","text":"Check the evidence."}]},
+                {"status":"completed","output":[{"type":"reasoning","id":"rs1","summary":[],"content":[{"type":"reasoning_text","text":"Check the evidence."}]},
                  {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reading."}]},
                  {"type":"function_call","call_id":"n1","name":"read_file","arguments":"{}"},
                  {"type":"function_call","call_id":"n2","name":"read_file","arguments":"{}"}]}

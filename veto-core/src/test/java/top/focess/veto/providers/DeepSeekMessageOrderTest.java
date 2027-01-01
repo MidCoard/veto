@@ -30,7 +30,7 @@ class DeepSeekMessageOrderTest {
                                     exchange.getRequestBody().readAllBytes(),
                                     StandardCharsets.UTF_8));
                     byte[] response =
-                            "{\"output_text\":\"{\\\"message\\\":\\\"ok\\\"}\"}"
+                            "{\"status\":\"completed\",\"output_text\":\"{\\\"message\\\":\\\"ok\\\"}\"}"
                                     .getBytes(StandardCharsets.UTF_8);
                     exchange.sendResponseHeaders(200, response.length);
                     try (var output = exchange.getResponseBody()) {

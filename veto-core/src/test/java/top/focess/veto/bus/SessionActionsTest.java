@@ -14,6 +14,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import top.focess.veto.agent.AgentService;
 import top.focess.veto.contract.Frame;
 import top.focess.veto.model.AgentInstanceRepository;
 import top.focess.veto.model.SessionEntity;
@@ -68,12 +69,12 @@ class SessionActionsTest {
 
     @Test
     void rollbackDoesNotPublishAndCommitDeliversOnlyResourceNames() throws Exception {
-        var runtime = TestAgentSessions.create();
+        var sessions = mock(SessionRepository.class);
+        var runtime = TestAgentSessions.create(sessions, mock(AgentService.class));
         var frames = new LinkedBlockingQueue<Frame.ScopedFrame>();
         var connection = new TestConnection(TestUsers.OWNER, frames::add);
         runtime.connectBrowser(connection.connection());
         AgentInstanceRepository agents = mock(AgentInstanceRepository.class);
-        var sessions = mock(SessionRepository.class);
         var entity = mock(SessionEntity.class);
         when(entity.getUserId()).thenReturn(TestUsers.OWNER);
         when(sessions.findById(anyString())).thenReturn(Optional.of(entity));

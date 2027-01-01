@@ -34,6 +34,7 @@ import top.focess.veto.agent.intercept.IngressDefenseTestSupport;
 import top.focess.veto.agent.intercept.VetoOption;
 import top.focess.veto.agent.loop.ContextBudgetConfiguration;
 import top.focess.veto.agent.loop.PromptCompiler;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.tool.ToolEngineImpl;
 import top.focess.veto.agent.translation.VetoCapabilityTranslator;
 import top.focess.veto.agent.web.ReaderTestHarness;
@@ -191,7 +192,8 @@ class WebReadAgentIntegrationTest {
                         List.of(new WebFetchTool(reader, network)),
                         context,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.afterSingletonsInstantiated();
         List<VetoRequest> parentRequests = new ArrayList<>();
         AtomicInteger parentTurn = new AtomicInteger();
@@ -504,7 +506,8 @@ class WebReadAgentIntegrationTest {
                         List.of(new WebFetchTool(reader, network)),
                         context,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.afterSingletonsInstantiated();
         AtomicInteger parentCalls = new AtomicInteger();
         UniformLLMCaller parentCaller =

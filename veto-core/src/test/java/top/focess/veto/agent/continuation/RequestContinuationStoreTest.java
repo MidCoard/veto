@@ -13,6 +13,8 @@ class RequestContinuationStoreTest {
     @Test
     void checkpointScopeAndSessionDeletionKeepOtherRecipientsSeparate() {
         RequestContinuationRepository repository = mock(RequestContinuationRepository.class);
+        when(repository.lockSession(anyString()))
+                .thenAnswer(invocation -> Optional.ofNullable(invocation.getArgument(0)));
         Map<String, RequestContinuationEntity> rows = new HashMap<>();
         when(repository.saveAndFlush(any()))
                 .thenAnswer(

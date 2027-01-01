@@ -34,9 +34,9 @@ import top.focess.veto.agent.TurnRecord;
 import top.focess.veto.agent.TurnType;
 import top.focess.veto.memory.TurnRecordEntity;
 import top.focess.veto.memory.TurnRecordRepository;
+import top.focess.veto.model.SessionEntity;
 import top.focess.veto.session.QuoteCheckService;
 import top.focess.veto.session.SessionService;
-import top.focess.veto.session.SessionService.SessionConfig;
 import top.focess.veto.vault.CurrentUser;
 import top.focess.veto.vault.KeysteadVault;
 import top.focess.veto.vault.LoginSessionManager;
@@ -109,7 +109,7 @@ class QuoteCheckMvcTest {
         String body = scenario.equals("changed") ? "stale answer" : "saved answer";
         var initial =
                 mvc.perform(
-                                post("/api/sessions/private/agents/agent/records/2/quote-check")
+                                post("/api/sessions/owned-session/agents/agent/records/2/quote-check")
                                         .header("X-Veto-Session-Token", token)
                                         .contentType("application/json")
                                         .content(mapper.writeValueAsString(Map.of("body", body))))
@@ -151,9 +151,10 @@ class QuoteCheckMvcTest {
         @Bean
         @NonNull SessionService quoteSessions() {
             var sessions = mock(SessionService.class);
-            var owned = mock(SessionConfig.class);
-            when(owned.sessionId()).thenReturn("owned-session");
-            when(sessions.resolveByName("private", TestUsers.OWNER)).thenReturn(Optional.of(owned));
+            var owned = mock(SessionEntity.class);
+            when(owned.getId()).thenReturn("owned-session");
+            when(sessions.findOwned("owned-session", TestUsers.OWNER))
+                    .thenReturn(Optional.of(owned));
             return sessions;
         }
 

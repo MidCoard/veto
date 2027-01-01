@@ -5,7 +5,6 @@ import java.util.Map;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.agent.identity.Role;
 import top.focess.veto.agent.screening.DeployerPolicy;
-import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.llm.ToolDefinition;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
@@ -81,13 +80,13 @@ final class PromptBlocks {
         return PromptLibrary.text("result-conventions", Map.of("presentation", mode.name()));
     }
 
-    static @NonNull String boundaries(DeployerPolicy policy, @NonNull PathMode mode) {
+    static @NonNull String boundaries(DeployerPolicy policy, @NonNull Workspace workspace) {
         return PromptLibrary.text(
                 "boundaries",
                 Map.of(
                         "policy",
                         policy == null ? "PROTECTED" : policy.name(),
                         "workspace",
-                        Map.of("pathMode", mode.name())));
+                        PromptInputs.workspace(workspace)));
     }
 }

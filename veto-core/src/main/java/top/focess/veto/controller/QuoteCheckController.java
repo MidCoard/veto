@@ -40,16 +40,15 @@ public class QuoteCheckController {
      * Asynchronously checks a quotation against one turn of an agent's records in an owned session.
      * MVC schedules the callable and manages its 10-second request timeout.
      */
-    @PostMapping("/api/sessions/{name}/agents/{agent}/records/{turn}/quote-check")
+    @PostMapping("/api/sessions/{sessionId}/agents/{agent}/records/{turn}/quote-check")
     public @NonNull WebAsyncTask<List<Check>> check(
-            @PathVariable @NonNull String name,
+            @PathVariable @NonNull String sessionId,
             @PathVariable @NonNull String agent,
             @PathVariable int turn,
             @RequestBody @NonNull Request request) {
-        UUID userId = vault.currentUser();
-        if (userId == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+        UUID userId = RequestAuthorization.requireUserId(vault);
         var session =
-                sessions.resolveByName(name, userId)
+                sessions.findOwned(sessionId, userId)
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         String body = request.body();
         if (body == null || body.length() > 64_000)
@@ -58,7 +57,7 @@ public class QuoteCheckController {
                 10_000,
                 () -> {
                     try {
-                        return quotes.check(session.sessionId(), agent, turn, body);
+                        return quotes.check(session.getId(), agent, turn, body);
                     } catch (AnswerNotFoundException unavailable) {
                         throw new ResponseStatusException(
                                 HttpStatus.NOT_FOUND, "Saved answer is not available");

@@ -22,7 +22,7 @@ class TasksFrontendTest {
     void actualContributionEnforcesScopeInstanceAndExplicitOutputPages() throws Exception {
         var process = new BackgroundTasksTest.Running("abcdef\n");
         var tasks = new BackgroundTasks(() -> new BackgroundTasksTest.Host(process));
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var invocation = process.invocation();
         var scope =
                 new Scope.AgentScope(

@@ -84,12 +84,25 @@ public final class GroupSpawner implements GroupOrchestrator.MateProvisioner, Au
                         : factory.openSkilled(group, id, skillset);
         var mate = new MateAgent(id, group.groupId(), responsibility, child, board);
         members.put(id, mate);
-        mate.start();
+        // A reactivated group retains its Blackboard, including work from the prior lifetime.
+        mate.startAfter(
+                group.state() == GroupState.RECOVERING ? board.latestSequence(group.groupId()) : 0);
     }
 
     /** Reopens every mate recorded in the group roster after a runtime restart. */
     public void restoreMates(@NonNull Group group) {
         group.mates().forEach((id, responsibility) -> start(group, id, id, responsibility, null));
+    }
+
+    void cleanupUnregisteredMate(
+            @NonNull UUID group, @NonNull String mate, @NonNull Throwable failure) {
+        try {
+            if (!stopMateAndConfirm(group, mate))
+                throw new IllegalStateException("Member stop is not yet confirmed: " + mate);
+            forgetStoppedMate(group, mate);
+        } catch (Throwable cleanup) {
+            if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
     }
 
     boolean stopMateAndConfirm(@NonNull UUID group, @NonNull String id) {
@@ -138,13 +151,13 @@ public final class GroupSpawner implements GroupOrchestrator.MateProvisioner, Au
         var members = live.get(group);
         if (members == null) return;
         var closing = Map.copyOf(members);
-        RuntimeException failure = null;
+        Throwable failure = null;
         long deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
         for (var mate : closing.values()) {
             try {
                 mate.stop();
-            } catch (RuntimeException error) {
-                failure = error;
+            } catch (Throwable error) {
+                failure = accumulateFailure(failure, error);
             }
         }
         for (var entry : closing.entrySet()) {
@@ -154,18 +167,31 @@ public final class GroupSpawner implements GroupOrchestrator.MateProvisioner, Au
                     members.remove(entry.getKey(), entry.getValue());
                 else
                     failure =
-                            new IllegalStateException(
-                                    "Member stop is not yet confirmed: " + entry.getKey());
+                            accumulateFailure(
+                                    failure,
+                                    new IllegalStateException(
+                                            "Member stop is not yet confirmed: " + entry.getKey()));
             } catch (InterruptedException error) {
                 Thread.currentThread().interrupt();
                 failure =
-                        new IllegalStateException(
-                                "Interrupted while waiting for member shutdown", error);
+                        accumulateFailure(
+                                failure,
+                                new IllegalStateException(
+                                        "Interrupted while waiting for member shutdown", error));
                 break;
             }
         }
         if (members.isEmpty()) live.remove(group, members);
-        if (failure != null) throw failure;
+        if (failure instanceof RuntimeException runtime) throw runtime;
+        if (failure instanceof Error error) throw error;
+        if (failure != null) throw new IllegalStateException("Member shutdown failed", failure);
+    }
+
+    private static @NonNull Throwable accumulateFailure(
+            Throwable previous, @NonNull Throwable error) {
+        if (previous == null) return error;
+        if (previous != error) previous.addSuppressed(error);
+        return previous;
     }
 
     /** Stops members of every live group. */

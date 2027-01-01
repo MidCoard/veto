@@ -57,8 +57,12 @@ public class SessionCommandService {
         var sessionScope = new Scope.SessionScope(userId, sessionId);
         Scope scope =
                 agentId == null ? sessionScope : new Scope.AgentScope(userId, sessionId, agentId);
-        runtime.session(sessionScope)
-                .send(new Delta(scope, new Delta.Notice(text, Delta.Level.INFO)));
+        runtime.findOwned(sessionScope)
+                .ifPresent(
+                        active ->
+                                active.send(
+                                        new Delta(
+                                                scope, new Delta.Notice(text, Delta.Level.INFO))));
     }
 
     /** The connection follows the request handle and emits its final reply after settlement. */

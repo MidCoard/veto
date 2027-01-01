@@ -13,6 +13,7 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import top.focess.command.CommandManager;
 import top.focess.command.CommandPermission;
 import top.focess.command.CommandResult;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.bus.WebSocketServer;
 import top.focess.veto.command.PromptHandler;
 import top.focess.veto.command.VetoCommandSender;
@@ -55,7 +56,7 @@ class LoginCommandTest {
                                 mock(KeysteadVault.class),
                                 lifecycle,
                                 mock(UserAdminService.class),
-                                new SignupPolicy("public", "LOCAL"))));
+                                new SignupPolicy("public", new DeployerPolicyConfiguration()))));
         try {
             vault.createVault(userId, "test-password");
             assertEquals(userId, vault.login("owner", "test-password"));
@@ -115,7 +116,7 @@ class LoginCommandTest {
                                 mock(KeysteadVault.class),
                                 lifecycle,
                                 mock(UserAdminService.class),
-                                new SignupPolicy("public", "LOCAL"))));
+                                new SignupPolicy("public", new DeployerPolicyConfiguration()))));
 
         assertEquals(CommandResult.ALLOW, manager.dispatch(sender, "login alice").result());
         var ordered = inOrder(users, lifecycle, sender);

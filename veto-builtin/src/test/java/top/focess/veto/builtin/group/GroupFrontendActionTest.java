@@ -60,6 +60,29 @@ class GroupFrontendActionTest {
     }
 
     @Test
+    void capturedHistoryKeepsItsRevisionAndLiveStateAfterConcurrentMutation() throws Exception {
+        try (var fixture = new GroupTestHost()) {
+            var group = fixture.create();
+            var registry = fixture.runtime.registry();
+            var history = fixture.runtime.history();
+            var captured = history.capture(fixture.caller.sessionId(), registry);
+
+            registry.put(group.withState(GroupState.COMPLETED, Instant.now()));
+            assertTrue(registry.remove(group.groupId()));
+
+            var earlier = history.load(captured).getFirst();
+            assertTrue(earlier.live());
+            assertEquals("ACTIVE", earlier.state());
+            assertEquals(1, earlier.changes().size());
+            assertTrue(registry.revision() > captured.revision());
+
+            var latest = history.load(fixture.caller.sessionId(), registry).getFirst();
+            assertFalse(latest.live());
+            assertEquals("COMPLETED", latest.state());
+        }
+    }
+
+    @Test
     void removalPublishesInterruptedStateAndConcurrentMutationsPublishInOrder() throws Exception {
         try (var fixture = new GroupTestHost()) {
             var group = fixture.create();

@@ -36,5 +36,10 @@ public enum ToolCapability {
     /** Fail-closed fallback for an agent tool that has not yet declared a specific capability. */
     AGENT_CONTROL,
     /** Remote tool whose concrete effects are not known to the host. */
-    REMOTE_UNKNOWN
+    REMOTE_UNKNOWN;
+
+    /** Whether this effect needs an admitted workspace or process working directory. */
+    public boolean requiresWorkspace() {
+        return this == WORKSPACE_READ || this == WORKSPACE_WRITE || this == PROCESS_EXECUTION;
+    }
 }

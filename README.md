@@ -285,6 +285,7 @@ configuration classes.
 | --- | --- | --- |
 | `server.port` | `8443` | Shared REST and WebSocket port |
 | `veto.terminal.enabled` | `true` | Register the token-authenticated terminal WebSocket endpoint |
+| `veto.security.allowed-capabilities` | all | Maximum tool effects across all sessions, including plugin and remote tools |
 | `veto.security.deployer-policy` | `FULL_ACCESS` | `FULL_ACCESS`, `PROTECTED`, `SANDBOXED`, or `TENANT` |
 | `veto.security.screening-mode` | `STRICT` | `STRICT`, `BALANCED`, or `PERMISSIVE` |
 | `veto.security.signup.mode` | `invite` | `solo`, `public`, or `invite` |
@@ -299,6 +300,28 @@ configuration classes.
 `FULL_ACCESS` is convenient for local development but does not protect configuration or secret
 files from the agent. Use a narrower deployer policy and explicit workspace roots for meaningful
 path confinement.
+
+### Conversation without host tools
+
+Use one deployment policy for all clients. An operator can run the same application with this explicit allowlist in the external Spring configuration.
+
+```yaml
+veto:
+  security:
+    allowed-capabilities:
+      - LOOP_CONTROL
+      - USER_INTERACTION
+      - PLUGIN_LOCAL
+      - DELEGATION
+      - GROUP_CONTROL
+```
+
+This example admits conversation, questions and coordination while withholding filesystem, process, managed task, external tool network, privileged and unknown remote capabilities. Provider access and application storage remain necessary. Install only trusted plugins. This policy limits registered tool effects and granted process services. It does not isolate arbitrary plugin code or provide an internet perimeter.
+
+The signed-in browser reads `GET /api/sessions/options` and sends explicit `workspaceRoots: []` and `pluginIds` on creation. It never needs a terminal to start these sessions. An empty workspace stays unmounted after restart. Adding `WORKSPACE_READ` requires an existing directory and enables browsing. Restrict paths separately with the deployment's scoped filesystem policy. Enabling process execution grants process effects independently of the file tool list.
+
+Before exposing a browser origin, configure HTTPS, authenticated accounts, the intended WebSocket origin and an appropriate network boundary. Forward both HTTP requests and the `/ws/veto/bus` WebSocket upgrade. A public frontend must use a backend configured with the desired restrictions. The default permits all tool capabilities.
+
 
 Under `SANDBOXED`, every Session-declared root must resolve below one of
 `veto.workspace.root/roots`. Under `TENANT`, it must additionally resolve below the direct

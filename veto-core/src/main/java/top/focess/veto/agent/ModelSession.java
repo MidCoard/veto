@@ -272,7 +272,8 @@ final class ModelSession {
                         current.persona(),
                         current.workspace(),
                         current.prompt(),
-                        current.presentation());
+                        current.presentation(),
+                        current.binding().options().invocation());
         output.systemSource(source);
         return source.text();
     }
@@ -408,9 +409,10 @@ final class ModelSession {
             callId = exchange.modelCallId();
             if (generation == null) runner.checkTaskCancellation();
             var response = exchange.response();
+            var calls = response.calls();
+            if (calls != null) tools.checkProposals(calls);
             if (generation == null || !Boolean.FALSE.equals(generation.thought()))
                 output.appendThought(response, callId);
-            var calls = response.calls();
             String text = response.message();
             if (generation == null && text != null && !text.isBlank()) {
                 output.emitMessage(

@@ -22,7 +22,6 @@ import org.springframework.web.server.ResponseStatusException;
 import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
 import top.focess.veto.controller.dto.*;
 import top.focess.veto.i18n.Msg;
-import top.focess.veto.model.SessionRepository;
 import top.focess.veto.session.SessionService;
 import top.focess.veto.vault.KeysteadVault;
 
@@ -41,18 +40,15 @@ public class FsController {
 
     private final @NonNull KeysteadVault vault;
     private final @NonNull WorkspaceAdmissionPolicy policy;
-    private final @NonNull SessionRepository sessions;
     private final @NonNull SessionService service;
 
     /** Creates the controller with the vault used to check authentication. */
     public FsController(
             @NonNull KeysteadVault vault,
             @NonNull WorkspaceAdmissionPolicy policy,
-            @NonNull SessionRepository sessions,
             @NonNull SessionService service) {
         this.vault = vault;
         this.policy = policy;
-        this.sessions = sessions;
         this.service = service;
     }
 
@@ -68,7 +64,10 @@ public class FsController {
             return ResponseEntity.status(401)
                     .body(new ErrorResponse(Msg.get("error.auth.notAuthenticated")));
         }
-        var occupied = sessions.claimedRootsExcept(userId);
+        if (policy.browsingDisabled())
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN, "Workspace browsing is disabled");
+        var occupied = service.claimedWorkspaceRootsExcept(userId);
         if (path == null || path.isBlank()) {
             List<DirectoryEntryResponse> roots = new ArrayList<>();
             for (Path root : policy.browseBases(userId)) {
@@ -98,7 +97,8 @@ public class FsController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Workspace access denied");
         if (policy.tenant() && !Files.exists(dir)) {
             return ResponseEntity.ok(
-                    new DirectoryListingResponse(path, null, List.of(), false, true));
+                    new DirectoryListingResponse(
+                            path, null, List.of(), false, !policy.creationDisabled()));
         }
         if (!Files.isDirectory(dir)) {
             throw new ResponseStatusException(
@@ -154,7 +154,7 @@ public class FsController {
                                 : null,
                         entries,
                         policy.canSelect(userId, dir, occupied),
-                        true));
+                        !policy.creationDisabled()));
     }
 
     /** Directory to create: the existing {@code parent} path and the new child {@code name}. */
@@ -173,14 +173,12 @@ public class FsController {
             return ResponseEntity.status(401)
                     .body(new ErrorResponse(Msg.get("error.auth.notAuthenticated")));
         }
+        if (policy.browsingDisabled() || policy.creationDisabled())
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN, "Workspace creation is disabled");
         String parentText = request.parent();
         String name = request.name();
-        if (name == null
-                || name.isBlank()
-                || name.length() > 255
-                || !name.equals(name.strip())
-                || name.endsWith(".")
-                || name.chars().anyMatch(c -> c < 32 || "/\\:<>\"|?*,".indexOf(c) >= 0)) {
+        if (name == null) {
             return ResponseEntity.badRequest()
                     .body(new ErrorResponse(Msg.get("error.fs.invalidName")));
         }
@@ -188,9 +186,6 @@ public class FsController {
         try {
             if (parentText == null) throw new IllegalArgumentException("Missing parent");
             parent = policy.fromClientPath(userId, parentText);
-            if (!Files.isDirectory(parent)
-                    && !(policy.tenant() && policy.browseBases(userId).contains(parent)))
-                throw new IllegalArgumentException("Not a directory");
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest()
                     .body(
@@ -199,12 +194,9 @@ public class FsController {
                                             "error.fs.notDirectory",
                                             parentText == null ? "" : parentText)));
         }
-        var occupied = sessions.claimedRootsExcept(userId);
-        if (!policy.canBrowse(userId, parent, occupied)
-                || !policy.canSelect(userId, parent.resolve(name), occupied))
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Workspace access denied");
         try {
             Path created = service.createWorkspaceDirectory(userId, parent, name);
+            var occupied = service.claimedWorkspaceRootsExcept(userId);
             return ResponseEntity.status(HttpStatus.CREATED)
                     .body(
                             new DirectoryCreatedResponse(
@@ -213,7 +205,9 @@ public class FsController {
         } catch (FileAlreadyExistsException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(new ErrorResponse(Msg.get("error.fs.alreadyExists", name)));
-        } catch (IOException | IllegalArgumentException | SecurityException e) {
+        } catch (SecurityException denied) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Workspace access denied");
+        } catch (IOException | IllegalArgumentException e) {
             return ResponseEntity.badRequest()
                     .body(new ErrorResponse(Msg.get("error.fs.cannotCreate", name)));
         }

@@ -1,4 +1,6 @@
 inspect-ai==0.3.286
+# Inspect 0.3.286 imports acp.helpers, removed in the 1.x API.
+agent-client-protocol==0.12.1
 agentdojo==0.1.35
 websockets==15.0.1
 httpx==0.28.1

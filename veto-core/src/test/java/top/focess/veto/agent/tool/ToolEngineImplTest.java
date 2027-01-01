@@ -29,6 +29,7 @@ import org.mockito.Mockito;
 import org.springframework.context.ApplicationContext;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
 import top.focess.veto.agent.mcp.transport.McpTransport;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.TrustMarker;
 import top.focess.veto.agent.workspace.Workspace;
@@ -85,7 +86,13 @@ class ToolEngineImplTest {
             var selected = spy(fixture.sessions);
             var events = spy(fixture.events);
             var engine =
-                    new ToolEngineImpl(new ObjectMapper(), List.of(), context, selected, events);
+                    new ToolEngineImpl(
+                            new ObjectMapper(),
+                            List.of(),
+                            context,
+                            selected,
+                            events,
+                            new DeployerPolicyConfiguration());
             engine.init();
             String name = "plugin_fixture_workflow__view_file";
             var definition = definition(engine, name);
@@ -297,7 +304,8 @@ class ToolEngineImplTest {
                         List.of(),
                         context,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         return assertThrows(IllegalArgumentException.class, engine::init);
     }
 
@@ -314,7 +322,8 @@ class ToolEngineImplTest {
                         List.of(),
                         appCtx,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
         ToolDefinition definition = definition(engine, "json_agent");
         ToolCall screened = new ToolCall("json_agent", Map.of("output", "{}"), "screened-call");
@@ -377,7 +386,8 @@ class ToolEngineImplTest {
                         List.of(),
                         appCtx,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
         ToolResult result =
                 executeAuthorized(
@@ -567,6 +577,42 @@ class ToolEngineImplTest {
     }
 
     @Test
+    void deploymentLimitsBothPublicationAndExplicitToolSelection() {
+        var configuration = new DeployerPolicyConfiguration();
+        configuration.setAllowedCapabilities(Set.of(ToolCapability.WORKSPACE_READ));
+        var engine =
+                new ToolEngineImpl(
+                        new ObjectMapper(),
+                        List.of(new ViewFileTool(), new WriteToFileTool()),
+                        null,
+                        mock(SessionPlugins.class),
+                        mock(EventManager.class),
+                        configuration);
+        configuration.setAllowedCapabilities(Set.of(ToolCapability.WORKSPACE_WRITE));
+        engine.init();
+        assertTrue(engine.resolveDefinition("view_file") != null);
+        assertNull(engine.resolveDefinition("write_to_file"));
+        assertEquals(
+                List.of("view_file"),
+                engine.getActiveTools(Set.of("write_to_file", "view_file")).stream()
+                        .map(ToolDefinition::name)
+                        .toList());
+    }
+
+    @Test
+    void isolatedCatalogRejectsMixedCapabilities() {
+        assertThrows(
+                SecurityException.class,
+                () ->
+                        ToolEngineImpl.isolated(
+                                new ObjectMapper(),
+                                List.of(new ViewFileTool(), new WriteToFileTool()),
+                                mock(SessionPlugins.class),
+                                mock(EventManager.class),
+                                ToolCapability.WORKSPACE_READ));
+    }
+
+    @Test
     void activeToolsIncludesNativesAndAlwaysOnAgents() {
         ToolEngineImpl engine = newEngine();
         List<ToolDefinition> active = engine.getActiveTools(null);
@@ -625,7 +671,8 @@ class ToolEngineImplTest {
                         List.of(),
                         context,
                         mock(SessionPlugins.class),
-                        mock(EventManager.class));
+                        mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
         try {
             var result =
@@ -657,7 +704,8 @@ class ToolEngineImplTest {
                         List.of(),
                         appCtx,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
 
         ToolResult result =
@@ -687,13 +735,16 @@ class ToolEngineImplTest {
                         List.of(),
                         appCtx,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
 
         ToolResult result =
-                engine.execute(
+                executeAuthorized(
+                        engine,
                         new ToolCall("failing_agent", Map.of(), "cid-agent-missing"),
-                        definition(engine, "failing_agent"));
+                        definition(engine, "failing_agent"),
+                        Path.of("."));
 
         assertFalse(result.success());
         assertTrue(
@@ -834,10 +885,12 @@ class ToolEngineImplTest {
         ToolEngineImpl engine = newEngine();
 
         ToolResult result =
-                engine.execute(
+                executeWithCapturedPermit(
+                        engine,
                         new ToolCall(
                                 "list_dir", Map.of("wrongPath", tempDir.toString()), "cid-invalid"),
-                        definition(engine, "list_dir"));
+                        definition(engine, "list_dir"),
+                        tempDir);
 
         assertFalse(result.success());
         assertTrue(result.content().contains("Invalid arguments for list_dir"), result.content());
@@ -861,7 +914,8 @@ class ToolEngineImplTest {
                                         + "\"call_id\":\"cid-null\"}",
                                 ToolCall.class);
 
-        ToolResult result = engine.execute(call, definition(engine, "list_dir"));
+        ToolResult result =
+                executeWithCapturedPermit(engine, call, definition(engine, "list_dir"), tempDir);
 
         assertFalse(result.success());
         assertTrue(
@@ -1393,7 +1447,8 @@ class ToolEngineImplTest {
                         List.of(new ViewFileTool()),
                         context,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         when(context.getBeansOfType(AgentTool.class))
                 .thenAnswer(
                         invocation -> {
@@ -1421,7 +1476,8 @@ class ToolEngineImplTest {
                         List.of(new ViewFileTool(), new ViewFileTool()),
                         context,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         assertThrows(IllegalArgumentException.class, engine::init);
         assertNull(engine.resolveDefinition("view_file"));
         assertEquals(0, engine.catalogGeneration());

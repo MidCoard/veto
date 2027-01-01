@@ -3,7 +3,6 @@ package top.focess.veto.agent.intercept;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.util.Map;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import org.jspecify.annotations.NonNull;
@@ -12,12 +11,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import top.focess.veto.agent.drift.ReadHistory;
-import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.agent.tool.ExecutionReceipts;
-import top.focess.veto.agent.tool.NativeToolDefinition;
-import top.focess.veto.agent.tool.RemoteToolDefinition;
+import top.focess.veto.agent.tool.ToolCallContextHolder;
 import top.focess.veto.agent.tool.ToolDefinition;
-import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolResult;
 import top.focess.veto.api.llm.ToolCall;
@@ -118,7 +114,7 @@ public class IngressDefense {
 
         // On a successful write, the recorded read-snapshot is now stale — invalidate it.
         if (result.success() && def.capability() == ToolCapability.WORKSPACE_WRITE) {
-            invalidateWritePath(call, def, readHistory);
+            invalidateWritePaths(call, readHistory);
         }
 
         // Scoped capture replaces secrets with usable handles. Unscoped callers retain the
@@ -194,28 +190,22 @@ public class IngressDefense {
         return maskAndFrame(call, def, result, mask, readHistory);
     }
 
-    private void invalidateWritePath(
-            @NonNull ToolCall call, @NonNull ToolDefinition def, @NonNull ReadHistory readHistory) {
-        Map<@NonNull String, @NonNull ParamCategory> hints =
-                switch (def) {
-                    case NativeToolDefinition n -> n.paramHints();
-                    case AgentToolDefinition a -> a.paramHints();
-                    case RemoteToolDefinition r -> Map.of();
-                };
-        for (var entry : hints.entrySet()) {
-            if (entry.getValue() == ParamCategory.FILESYSTEM_PATH) {
-                Object v = call.args().get(entry.getKey());
-                if (v instanceof String s && !s.isBlank()) {
-                    readHistory.invalidate(s);
-                }
-            }
-        }
-    }
-
     private static void reportHighRisk(SemanticMasker.@NonNull HighRiskSignal signal) {
         log.warn(
                 "SemanticMasker flagged high-risk exfiltration for tool {}: {}",
                 signal.toolName(),
                 signal.reason());
+    }
+
+    private static void invalidateWritePaths(
+            @NonNull ToolCall call, @NonNull ReadHistory readHistory) {
+        var context = ToolCallContextHolder.get();
+        if (context == null) return;
+        var permit = context.executionPermit();
+        if (!permit.callId().equals(call.callId())) return;
+        for (var target : permit.filesystemPaths().values()) {
+            var hostPath = target.hostPath();
+            if (hostPath != null) readHistory.invalidate(hostPath.toString());
+        }
     }
 }

@@ -43,6 +43,7 @@ import top.focess.veto.api.plugin.contribution.ContributionCatalog;
 import top.focess.veto.api.plugin.contribution.ContributionSource;
 import top.focess.veto.api.plugin.storage.PluginStorage;
 import top.focess.veto.controller.AuthorizationTestSupport;
+import top.focess.veto.controller.PluginDataController;
 import top.focess.veto.controller.PluginFrontendController;
 import top.focess.veto.integration.plugins.PluginManager;
 import top.focess.veto.integration.plugins.PluginRegistry;
@@ -110,7 +111,8 @@ class ScopedPluginStorageTest {
         when(result.identity()).thenReturn(new PluginIdentity(id, "1.0.0"));
         when(result.implementation()).thenReturn(implementation);
         when(result.binding()).thenCallRealMethod();
-        when(implementation.historicalIds()).thenReturn(Set.of());
+        when(result.historicalIds()).thenReturn(Set.of());
+        when(result.matchesBinding(any())).thenCallRealMethod();
         when(result.state()).thenReturn(PluginState.ACTIVE);
         return result;
     }
@@ -154,14 +156,14 @@ class ScopedPluginStorageTest {
             when(registry.disabled()).thenReturn(List.of());
             when(registry.declined()).thenReturn(List.of());
             var data =
-                    new RetainedPluginData(
-                            database,
-                            manager,
+                    new PluginDataController(
+                            new RetainedPluginData(database, manager),
                             AuthorizationTestSupport.authorizer(TestUsers.ADMIN::equals));
             var userPage =
                     required(
                             transactions.execute(
-                                    status -> data.list(PluginScope.USER, null, null, 1)));
+                                    status ->
+                                            data.list(PluginScope.USER, null, null, 1).getBody()));
             assertEquals(1, userPage.entries().size());
             var userRecord = userPage.entries().getFirst();
             assertEquals("one", userRecord.pluginId());
@@ -171,14 +173,15 @@ class ScopedPluginStorageTest {
                     new ObjectMapper().valueToTree(userPage).path("entries").get(0).has("payload"));
             assertEquals(
                     "\"payload\"",
-                    required(transactions.execute(status -> data.export(userRecord.id())))
+                    required(transactions.execute(status -> data.export(userRecord.id()).getBody()))
                             .payload());
             assertEquals(
                     1,
                     required(
                                     transactions.execute(
                                             status ->
-                                                    data.list(PluginScope.SESSION, null, null, 10)))
+                                                    data.list(PluginScope.SESSION, null, null, 10)
+                                                            .getBody()))
                             .entries()
                             .size());
             assertThrows(
@@ -189,20 +192,26 @@ class ScopedPluginStorageTest {
             assertTrue(
                     required(
                                     transactions.execute(
-                                            status -> data.list(PluginScope.USER, null, null, 10)))
+                                            status ->
+                                                    data.list(PluginScope.USER, null, null, 10)
+                                                            .getBody()))
                             .entries()
                             .isEmpty());
             var denied =
                     assertThrows(
                             ResponseStatusException.class,
-                            () -> transactions.execute(status -> data.export(userRecord.id())));
+                            () ->
+                                    transactions.execute(
+                                            status -> data.export(userRecord.id()).getBody()));
             assertEquals(404, denied.getStatusCode().value());
 
             SecurityContextHolder.setContext(ExecutionSecurity.contextFor(TestUsers.ADMIN));
             var application =
                     required(
                             transactions.execute(
-                                    status -> data.list(PluginScope.APPLICATION, null, null, 10)));
+                                    status ->
+                                            data.list(PluginScope.APPLICATION, null, null, 10)
+                                                    .getBody()));
             assertEquals(1, application.entries().size());
             assertEquals(
                     "\"payload\"",
@@ -210,7 +219,11 @@ class ScopedPluginStorageTest {
                                     transactions.execute(
                                             status ->
                                                     data.export(
-                                                            application.entries().getFirst().id())))
+                                                                    application
+                                                                            .entries()
+                                                                            .getFirst()
+                                                                            .id())
+                                                            .getBody()))
                             .payload());
         } finally {
             SecurityContextHolder.clearContext();
@@ -289,7 +302,7 @@ class ScopedPluginStorageTest {
         SessionPlugins selected = mock(SessionPlugins.class);
         PluginManager plugins = mock(PluginManager.class);
         var row = database.find(SessionEntity.class, session);
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("test", userId))
+        when(sessions.findByIdAndUserId(session, userId))
                 .thenReturn(Optional.of(Nullness.requireNonNull(row)));
         when(selected.bindings(session))
                 .thenReturn(List.of(new PluginBinding("one", "1.0.0", "1.0.0")));
@@ -305,6 +318,7 @@ class ScopedPluginStorageTest {
                                         true,
                                         SessionPlugins.BoundPluginAvailability.AVAILABLE)));
         var publication = mock(PluginRegistry.class);
+        when(publication.canonicalId("one")).thenReturn("one");
         when(publication.entries(StandardContributionPoints.FRONTEND))
                 .thenReturn(catalog.entries(StandardContributionPoints.FRONTEND));
         when(publication.plugin("one")).thenReturn(plugin);
@@ -345,7 +359,7 @@ class ScopedPluginStorageTest {
         SecurityContextHolder.setContext(ExecutionSecurity.contextFor(userId));
         try {
             controller.act(
-                    "test",
+                    session,
                     new PluginFrontendController.ActionRequest(
                             "one:panel", "agent", "save", new ObjectMapper().createObjectNode()));
             assertSame(outer, Nullness.requireNonNull(PluginInvocationContext.current()));
@@ -353,7 +367,7 @@ class ScopedPluginStorageTest {
                     ResponseStatusException.class,
                     () ->
                             controller.act(
-                                    "test",
+                                    session,
                                     new PluginFrontendController.ActionRequest(
                                             "one:panel",
                                             "agent",

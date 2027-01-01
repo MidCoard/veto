@@ -24,18 +24,15 @@ public class LlmClientRegistration {
         this.factory = factory;
     }
 
+    static @NonNull OpenAIClient openAiClient(String baseUrl, @NonNull String apiKey) {
+        var builder = OpenAIOkHttpClient.builder().apiKey(apiKey);
+        if (baseUrl != null && !baseUrl.isEmpty()) builder.baseUrl(baseUrl);
+        return builder.build();
+    }
+
     /** Registers the three built-in SDK builder functions. */
     public void registerBuilders() {
-        factory.register(
-                OpenAIClient.class,
-                (baseUrl, apiKey) -> {
-                    OpenAIOkHttpClient.Builder builder =
-                            OpenAIOkHttpClient.builder().apiKey(apiKey);
-                    if (baseUrl != null && !baseUrl.isEmpty()) {
-                        builder.baseUrl(baseUrl);
-                    }
-                    return builder.build();
-                });
+        factory.register(OpenAIClient.class, LlmClientRegistration::openAiClient);
 
         factory.register(
                 AnthropicClient.class,

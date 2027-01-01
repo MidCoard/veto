@@ -20,6 +20,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import top.focess.veto.agent.continuation.RequestContinuationStore;
 import top.focess.veto.agent.intercept.HitlRecordRepository;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.controller.AuthController;
 import top.focess.veto.controller.dto.AuthCredentials;
 import top.focess.veto.event.EventManager;
@@ -63,6 +64,7 @@ class UserAdminServiceTest {
                 mock(ScopedPluginStorage.class),
                 mock(HitlRecordRepository.class),
                 mock(RequestContinuationStore.class),
+                mock(),
                 transactions);
     }
 
@@ -121,7 +123,7 @@ class UserAdminServiceTest {
                                 vault,
                                 lifecycle,
                                 admin,
-                                new SignupPolicy("public", "LOCAL")));
+                                new SignupPolicy("public", new DeployerPolicyConfiguration())));
         try (var pool = Executors.newFixedThreadPool(2)) {
             var deletion = pool.submit(() -> admin.deleteUser(userId));
             assertTrue(completing.await(5, TimeUnit.SECONDS));

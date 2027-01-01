@@ -90,6 +90,16 @@ public class Blackboard {
         return readAll(groupId).stream().filter(m -> receiverId.equals(m.receiverId())).toList();
     }
 
+    /** Last published sequence, used to skip pre-recovery dispatches without erasing history. */
+    @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
+    long latestSequence(@NonNull UUID groupId) {
+        var log = logs.get(groupId);
+        if (log == null) return 0;
+        synchronized (log) {
+            return log.sequence;
+        }
+    }
+
     /** Total messages for a group. */
     public int size(@NonNull UUID groupId) {
         return readAll(groupId).size();

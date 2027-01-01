@@ -22,6 +22,8 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import top.focess.veto.agent.continuation.RequestContinuationStore;
 import top.focess.veto.agent.intercept.HitlRecordRepository;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.bus.WebSocketServer;
 import top.focess.veto.command.PromptHandler;
 import top.focess.veto.controller.AuthController;
@@ -49,7 +51,7 @@ class AccountLifecycleTransactionsTest {
                                 fixture.vault,
                                 fixture.auth,
                                 fixture.accounts,
-                                new SignupPolicy("public", "LOCAL")));
+                                new SignupPolicy("public", new DeployerPolicyConfiguration())));
         fixture.transactions.failCommit = true;
         fixture.transactions.beforeCommit = () -> assertTrue(Files.exists(fixture.store("owner")));
 
@@ -154,7 +156,7 @@ class AccountLifecycleTransactionsTest {
             assertEquals(
                     "unchanged-secret", fixture.vault.readNoteBody("credential").orElseThrow());
             fixture.vault.withImportedCredential(
-                    user.getUserId(),
+                    new Scope.AgentScope(user.getUserId(), "test-session", "test-agent"),
                     importedReference,
                     "github",
                     value -> assertArrayEquals("preserved-imported-token".toCharArray(), value));
@@ -355,6 +357,7 @@ class AccountLifecycleTransactionsTest {
                             mock(ScopedPluginStorage.class),
                             mock(HitlRecordRepository.class),
                             mock(RequestContinuationStore.class),
+                            mock(),
                             transactions);
         }
 

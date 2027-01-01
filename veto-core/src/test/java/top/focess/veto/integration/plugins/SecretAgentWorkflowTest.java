@@ -17,7 +17,7 @@ import java.util.stream.Collectors;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.context.ApplicationContext;
 import top.focess.veto.agent.AgentProfiles;
 import top.focess.veto.agent.drift.ReadHistory;
@@ -25,8 +25,11 @@ import top.focess.veto.agent.intercept.ApprovalDecision;
 import top.focess.veto.agent.intercept.Gateway;
 import top.focess.veto.agent.intercept.GatewayResult;
 import top.focess.veto.agent.intercept.HitlRegistry;
+import top.focess.veto.agent.intercept.VetoOption;
+import top.focess.veto.agent.intercept.VetoScenario;
 import top.focess.veto.agent.screening.DangerComputation;
 import top.focess.veto.agent.screening.DeployerPolicy;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSet;
 import top.focess.veto.agent.screening.SlmScreeningProvider;
 import top.focess.veto.agent.tool.ToolCallContext;
@@ -36,6 +39,7 @@ import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.AgentResult;
 import top.focess.veto.api.agent.AgentState;
+import top.focess.veto.api.credentials.VaultAccess;
 import top.focess.veto.api.event.BeforeTextCommitEvent;
 import top.focess.veto.api.llm.LlmBinding;
 import top.focess.veto.api.llm.LlmOptions;
@@ -61,9 +65,9 @@ class SecretAgentWorkflowTest {
             "plugin_top_focess_secret_protection__read_credential";
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @CsvSource({"false,false", "false,true", "true,true"})
     void childImportsThroughOrdinaryScreeningAndPrimaryReadsOnlyApprovedValues(
-            boolean readable, @TempDir @NonNull Path directory) throws Exception {
+            boolean readable, boolean metadata, @TempDir @NonNull Path directory) throws Exception {
         var session = UUID.randomUUID();
         var owner = new Scope.AgentScope(TestUsers.ALICE, session.toString(), "primary");
         var workspace = Workspace.single(directory, PathMode.REAL);
@@ -129,15 +133,33 @@ class SecretAgentWorkflowTest {
                                             var call =
                                                     new ToolCall(
                                                             IMPORT,
-                                                            Map.of(
-                                                                    "value",
-                                                                    "AbC123!",
-                                                                    "visibility",
-                                                                    readable ? "PUBLIC" : "PRIVATE",
-                                                                    "service",
-                                                                    "github",
-                                                                    "label",
-                                                                    "Repository"),
+                                                            !metadata
+                                                                    ? Map.of(
+                                                                            "startLine",
+                                                                            1,
+                                                                            "endLine",
+                                                                            1,
+                                                                            "startText",
+                                                                            "AbC123!",
+                                                                            "endText",
+                                                                            "AbC123!")
+                                                                    : Map.of(
+                                                                            "startLine",
+                                                                            1,
+                                                                            "endLine",
+                                                                            1,
+                                                                            "startText",
+                                                                            "AbC123!",
+                                                                            "endText",
+                                                                            "AbC123!",
+                                                                            "visibility",
+                                                                            readable
+                                                                                    ? "PUBLIC"
+                                                                                    : "PRIVATE",
+                                                                            "service",
+                                                                            "github",
+                                                                            "label",
+                                                                            "Repository"),
                                                             "import-call");
                                             var invocation =
                                                     new PluginHost.Invocation(
@@ -161,13 +183,31 @@ class SecretAgentWorkflowTest {
                                                                     prepared));
                                             var decision =
                                                     hitl.decide(id, call, definition, screened);
-                                            if (readable)
-                                                assertInstanceOf(
-                                                        ApprovalDecision.Prompt.class, decision);
-                                            else
-                                                assertInstanceOf(
-                                                        ApprovalDecision.AutoApprove.class,
-                                                        decision);
+                                            var prompt =
+                                                    assertInstanceOf(
+                                                            ApprovalDecision.Prompt.class,
+                                                            decision);
+                                            assertEquals(
+                                                    VetoScenario.CREDENTIAL_IMPORT,
+                                                    prompt.scenario());
+                                            assertEquals(
+                                                    List.of(
+                                                            VetoOption.SAVE_TEMPORARY,
+                                                            VetoOption.SAVE_PERMANENT,
+                                                            VetoOption.DECLINE_IMPORT),
+                                                    prompt.options());
+                                            var binding = Nullness.requireNonNull(prepared);
+                                            assertThrows(
+                                                    SecurityException.class,
+                                                    binding::importDecision);
+                                            binding.chooseImport(
+                                                    VaultAccess.ImportDecision.PERMANENT);
+                                            assertThrows(
+                                                    SecurityException.class,
+                                                    () ->
+                                                            binding.chooseImport(
+                                                                    VaultAccess.ImportDecision
+                                                                            .TEMPORARY));
                                             // Simulate accepting that exact prompt; changed args
                                             // are still rejected.
                                             var permit =
@@ -189,7 +229,13 @@ class SecretAgentWorkflowTest {
                                                         new ToolCall(
                                                                 IMPORT,
                                                                 Map.of(
-                                                                        "value",
+                                                                        "startLine",
+                                                                        1,
+                                                                        "endLine",
+                                                                        1,
+                                                                        "startText",
+                                                                        "Other123!",
+                                                                        "endText",
                                                                         "Other123!",
                                                                         "visibility",
                                                                         readable
@@ -217,9 +263,7 @@ class SecretAgentWorkflowTest {
                                                 public @NonNull CompletableFuture<AgentResult>
                                                         result() {
                                                     return CompletableFuture.completedFuture(
-                                                            AgentResult.success(
-                                                                    "{\"tool_calls\":[]}",
-                                                                    Map.of()));
+                                                            AgentResult.success("", Map.of()));
                                                 }
 
                                                 public @NonNull CompletableFuture<Boolean>
@@ -262,7 +306,8 @@ class SecretAgentWorkflowTest {
                             List.of(),
                             context,
                             PluginTestSupport.sessionPlugins(plugins),
-                            PluginTestSupport.eventManager(plugins));
+                            PluginTestSupport.eventManager(plugins),
+                            new DeployerPolicyConfiguration());
             engine.afterSingletonsInstantiated();
             engineRef.set(engine);
             assertTrue(
@@ -306,9 +351,27 @@ class SecretAgentWorkflowTest {
             }
             var definition = Nullness.requireNonNull(engine.resolveDefinition(READ));
             var call = new ToolCall(READ, Map.of("reference", "cred_test"), "read-call");
+            var read =
+                    engine.prepare(
+                            call,
+                            definition,
+                            new PluginHost.Invocation(
+                                    owner.userId(),
+                                    owner.session(),
+                                    owner.agent(),
+                                    null,
+                                    call.callId()));
             var screened =
                     assertInstanceOf(
-                            GatewayResult.Screened.class, gateway.screen(call, definition));
+                            GatewayResult.Screened.class,
+                            gateway.screen(call, definition, null, null, null, null, read));
+            var prompt =
+                    assertInstanceOf(
+                            ApprovalDecision.Prompt.class,
+                            hitl.decide(owner.agent(), call, definition, screened));
+            assertEquals(
+                    List.of(VetoOption.ACCEPT_GENERIC, VetoOption.GENERIC_DECLINE),
+                    prompt.options());
             var permit =
                     gateway.revalidateExecution(call, definition, screened.executionPermit())
                             .withCaller(owner.agent(), owner.userId(), session);
@@ -337,10 +400,14 @@ class SecretAgentWorkflowTest {
                             anyString(),
                             argThat(
                                     attributes ->
-                                            (readable ? "public" : "private")
-                                                    .equals(
-                                                            attributes.get(
-                                                                    "veto.import.visibility"))),
+                                            (metadata ? "github" : "local")
+                                                            .equals(
+                                                                    attributes.get(
+                                                                            "veto.import.service"))
+                                                    && (readable ? "public" : "private")
+                                                            .equals(
+                                                                    attributes.get(
+                                                                            "veto.import.visibility"))),
                             eq("AbC123!"));
         }
     }

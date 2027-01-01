@@ -19,6 +19,9 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -37,6 +40,7 @@ import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSetResolver;
 import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
 import top.focess.veto.api.agent.AgentState;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.event.BeforeTextCommitEvent;
 import top.focess.veto.api.event.SessionDeletedEvent;
 import top.focess.veto.api.llm.ProviderType;
@@ -72,19 +76,20 @@ class SessionServiceTest {
         var execution = mock(AgentService.class);
         var history = mock(SessionHistoryLoader.class);
         var runtime = mock(AgentSessions.class);
-        var legacy = new SessionEntity(TestUsers.ALICE, "same-name");
+        var legacy = new SessionEntity(TestUsers.ALICE, "same-name", CWD);
+        legacy.setPrimaryAgentId("other-primary");
         var selected = new SessionEntity(TestUsers.ALICE, "same-name", CWD);
         selected.setPrimaryAgentId("primary");
         var otherWorkspace =
                 new SessionEntity(
                         TestUsers.ALICE, "elsewhere", Path.of(CWD, "other-workspace").toString());
-        when(sessions.findByUserId(TestUsers.ALICE))
-                .thenReturn(List.of(legacy, otherWorkspace, selected));
-        when(sessions.findByUserId(TestUsers.BOB)).thenReturn(List.of());
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("same-name", TestUsers.ALICE))
-                .thenReturn(Optional.of(selected));
+        when(sessions.findById(legacy.getId())).thenReturn(Optional.of(legacy));
+        when(sessions.findById(selected.getId())).thenReturn(Optional.of(selected));
+        when(sessions.findById(otherWorkspace.getId())).thenReturn(Optional.of(otherWorkspace));
         when(tierRegistry.resolve(any(UUID.class), any()))
                 .thenThrow(new IllegalStateException("Old model binding was removed"));
+        var legacyPrompt = TurnRecord.userPrompt(1, "other conversation");
+        when(history.load(legacy.getId(), "other-primary")).thenReturn(List.of(legacyPrompt));
         var retained = TurnRecord.userPrompt(1, "retained question");
         var reply = TurnRecord.assistantResponse(2, "retained reply");
         var rewind = new TurnRecord(5, TurnType.REWIND, Map.of("record_index", 2), null);
@@ -118,15 +123,20 @@ class SessionServiceTest {
 
         assertEquals(
                 List.of(retained, reply, rewind, next),
-                service.history("same-name", TestUsers.ALICE, CWD));
-        assertSame(selected, service.findByName("same-name", TestUsers.ALICE).orElseThrow());
+                service.history(UUID.fromString(selected.getId()), TestUsers.ALICE, CWD));
+        assertEquals(
+                List.of(legacyPrompt),
+                service.history(UUID.fromString(legacy.getId()), TestUsers.ALICE, CWD));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> service.history("same-name", TestUsers.BOB, CWD));
+                () -> service.history(UUID.fromString(selected.getId()), TestUsers.BOB, CWD));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> service.history("elsewhere", TestUsers.ALICE, CWD));
+                () ->
+                        service.history(
+                                UUID.fromString(otherWorkspace.getId()), TestUsers.ALICE, CWD));
         verify(history).load(selected.getId(), "primary");
+        verify(history).load(legacy.getId(), "other-primary");
         verifyNoMoreInteractions(history);
         verifyNoInteractions(agents, execution, tierRegistry, runtime, liveAgents);
         verify(sessions, never()).save(any());
@@ -348,8 +358,6 @@ class SessionServiceTest {
         verifyNoInteractions(runtime);
         verify(agents, never()).save(any());
         verify(agents, never()).delete(any());
-        verify(sessions, never())
-                .findFirstByNameAndUserIdOrderByLastActiveAtDesc(anyString(), any(UUID.class));
         verify(sessions, never()).save(any());
     }
 
@@ -437,12 +445,13 @@ class SessionServiceTest {
                         eq(session.getCurrentWorkspaceRootIndex()),
                         eq(session.getToolResultPresentation()));
         verify(sessions).save(session);
-        verify(sessions, never())
-                .findFirstByNameAndUserIdOrderByLastActiveAtDesc(anyString(), any());
     }
 
-    @Test
-    void createSessionBuildsPrimaryAgent() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void createSessionBuildsPrimaryAgent(boolean mounted) {
+        var configuration = new DeployerPolicyConfiguration();
+        if (!mounted) configuration.setAllowedCapabilities(Set.of(ToolCapability.USER_INTERACTION));
         SessionRepository sessions = mock(SessionRepository.class);
         AgentInstanceRepository agents = mock(AgentInstanceRepository.class);
         AgentPatternRepository patterns = mock(AgentPatternRepository.class);
@@ -469,7 +478,7 @@ class SessionServiceTest {
                         loader,
                         tierRegistry,
                         new WorkspaceAdmissionPolicy(
-                                new DeployerPolicyConfiguration(),
+                                configuration,
                                 mock(ProtectedSetResolver.class),
                                 TestUsers.registry()),
                         mock(ScopedPluginStorage.class),
@@ -481,6 +490,16 @@ class SessionServiceTest {
                         TestAgentSessions.create(sessions, agentService));
 
         SessionEntity session = service.createSession(TestUsers.ALICE, "coder");
+        var roots = session.getWorkspaceRoots();
+        if (mounted) {
+            assertTrue(roots != null && !roots.isBlank());
+        } else {
+            assertEquals("", roots);
+            assertEquals(0, session.getCurrentWorkspaceRootIndex());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> service.createSession(TestUsers.ALICE, "coder", null, List.of(CWD)));
+        }
         assertEquals(ToolResultPresentationMode.BASIC, session.getToolResultPresentation());
         assertEquals(List.of(), session.getPluginBindings());
         requirePrimaryAgentId(session, "primary agent created and linked");
@@ -609,8 +628,6 @@ class SessionServiceTest {
         session.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
@@ -639,7 +656,8 @@ class SessionServiceTest {
                         mock(RequestContinuationStore.class),
                         TestAgentSessions.create(sessions, agentService));
 
-        Optional<LlmConfig> cfg = service.activate("term-1", "coder", TestUsers.ALICE, CWD);
+        Optional<LlmConfig> cfg =
+                service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
         assertTrue(cfg.isPresent());
         assertEquals(ProviderType.DEEPSEEK, cfg.get().provider());
         // The agent's tier (TOP) resolves live via the model-tier registry (mocked here).
@@ -649,15 +667,15 @@ class SessionServiceTest {
         assertEquals(Double.valueOf(0.7), cfg.get().options().temperature());
         assertEquals(Optional.of(session.getId()), service.activeSession("term-1"));
         var sessionId = UUID.fromString(session.getId());
-        assertEquals(cfg, service.resumeSession("term-restored", sessionId, TestUsers.ALICE, CWD));
+        assertEquals(cfg, service.activate("term-restored", sessionId, TestUsers.ALICE, CWD));
         assertEquals(Optional.of(session.getId()), service.activeSession("term-restored"));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> service.resumeSession("wrong-owner", sessionId, TestUsers.BOB, CWD));
+                () -> service.activate("wrong-owner", sessionId, TestUsers.BOB, CWD));
         assertThrows(
                 IllegalArgumentException.class,
                 () ->
-                        service.resumeSession(
+                        service.activate(
                                 "wrong-workspace",
                                 sessionId,
                                 TestUsers.ALICE,
@@ -685,9 +703,9 @@ class SessionServiceTest {
                         "pattern-coder");
         session.setPrimaryAgentId(agent.getId());
 
+        when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
+
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
         when(agentService.getOrCreateAgent(
@@ -714,7 +732,7 @@ class SessionServiceTest {
                         mock(PluginDataCleanup.class),
                         mock(RequestContinuationStore.class),
                         TestAgentSessions.create(sessions, agentService));
-        service.activate("term-1", "coder", TestUsers.ALICE, CWD);
+        service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
         service.deactivate("term-1");
         assertTrue(service.activeSession("term-1").isEmpty());
     }
@@ -739,8 +757,6 @@ class SessionServiceTest {
         session.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
@@ -768,7 +784,7 @@ class SessionServiceTest {
                         mock(PluginDataCleanup.class),
                         mock(RequestContinuationStore.class),
                         TestAgentSessions.create(sessions, agentService));
-        service.activate("term-1", "coder", TestUsers.ALICE, CWD);
+        service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
         assertTrue(service.activeSession("term-1").isPresent());
 
         service.deactivateUser(TestUsers.ALICE);
@@ -797,8 +813,6 @@ class SessionServiceTest {
         session.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
@@ -919,8 +933,6 @@ class SessionServiceTest {
         session.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
@@ -957,7 +969,7 @@ class SessionServiceTest {
                             cleanup,
                             mock(RequestContinuationStore.class),
                             TestAgentSessions.create(sessions, agentService));
-            service.activate("term-1", "coder", TestUsers.ALICE, CWD);
+            service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
             assertTrue(service.activeSession("term-1").isPresent());
             String captured =
                     PluginTestSupport.protect(
@@ -1021,8 +1033,6 @@ class SessionServiceTest {
         AgentService agentService = mock(AgentService.class);
         SessionHistoryLoader loader = mock(SessionHistoryLoader.class);
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of());
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("nope", TestUsers.ALICE))
-                .thenReturn(Optional.empty());
 
         SessionService service =
                 new SessionService(
@@ -1078,8 +1088,6 @@ class SessionServiceTest {
                         TurnRecord.userPrompt(1, "earlier prompt"),
                         TurnRecord.assistantResponse(2, "earlier reply"));
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("coder", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(history);
@@ -1107,7 +1115,7 @@ class SessionServiceTest {
                         mock(PluginDataCleanup.class),
                         mock(RequestContinuationStore.class),
                         TestAgentSessions.create(sessions, agentService));
-        service.activate("term-1", "coder", TestUsers.ALICE, CWD);
+        service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
 
         // The replayed history loaded from the durable log is threaded into getOrCreateAgent so the
         // agent seeds it on first creation (idempotent across re-activates and resume).
@@ -1326,6 +1334,7 @@ class SessionServiceTest {
         try {
             var sessions = mock(SessionRepository.class);
             var session = new SessionEntity(TestUsers.ALICE, "linked", root.toString());
+            when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
             when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
             var service =
                     new SessionService(
@@ -1350,7 +1359,11 @@ class SessionServiceTest {
             assertEquals(List.of(session), service.listSessions(TestUsers.ALICE, alias.toString()));
             // A session without its primary agent resolves its workspace, then returns empty.
             assertTrue(
-                    service.activate("terminal", "linked", TestUsers.ALICE, alias.toString())
+                    service.activate(
+                                    "terminal",
+                                    UUID.fromString(session.getId()),
+                                    TestUsers.ALICE,
+                                    alias.toString())
                             .isEmpty());
             assertTrue(
                     service.resumeLastSession("terminal", TestUsers.ALICE, alias.toString())
@@ -1406,9 +1419,8 @@ class SessionServiceTest {
         String projectA = fakeDir("veto-test-ws-A");
         String projectB = fakeDir("veto-test-ws-B");
         SessionEntity session = new SessionEntity(TestUsers.ALICE, "alpha", projectA);
+        when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("alpha", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
 
         SessionService service =
                 new SessionService(
@@ -1434,7 +1446,12 @@ class SessionServiceTest {
         IllegalArgumentException ex =
                 assertThrows(
                         IllegalArgumentException.class,
-                        () -> service.activate("term-1", "alpha", TestUsers.ALICE, projectB));
+                        () ->
+                                service.activate(
+                                        "term-1",
+                                        UUID.fromString(session.getId()),
+                                        TestUsers.ALICE,
+                                        projectB));
         assertTrue(
                 String.valueOf(ex.getMessage()).contains("alpha"),
                 "error names the session so the user can identify it");
@@ -1470,8 +1487,6 @@ class SessionServiceTest {
         session.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(session));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("alpha", TestUsers.ALICE))
-                .thenReturn(Optional.of(session));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(session.getId(), agent.getId())).thenReturn(List.of());
@@ -1501,7 +1516,9 @@ class SessionServiceTest {
                         TestAgentSessions.create(sessions, agentService));
 
         // Subdirectory of the bound workspace: still in-scope.
-        Optional<LlmConfig> cfg = service.activate("term-1", "alpha", TestUsers.ALICE, projectASub);
+        Optional<LlmConfig> cfg =
+                service.activate(
+                        "term-1", UUID.fromString(session.getId()), TestUsers.ALICE, projectASub);
         assertTrue(cfg.isPresent(), "subdirectory of bound workspace activates cleanly");
     }
 
@@ -1593,8 +1610,6 @@ class SessionServiceTest {
         newer.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(older, newer));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("alpha", TestUsers.ALICE))
-                .thenReturn(Optional.of(newer));
         when(sessions.findById(newer.getId())).thenReturn(Optional.of(newer));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(newer.getId(), agent.getId())).thenReturn(List.of());
@@ -1808,18 +1823,21 @@ class SessionServiceTest {
         assertEquals(projectA, created.getWorkspaceRoots());
     }
 
-    @Test
-    void activatePicksExplicitWorkspaceOverLegacyNull() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {" \t "})
+    void activateSelectsItsExactIdDespiteAnotherSessionWithSameName(String storedRoots) {
         SessionRepository sessions = mock(SessionRepository.class);
         AgentInstanceRepository agents = mock(AgentInstanceRepository.class);
         AgentPatternRepository patterns = mock(AgentPatternRepository.class);
         AgentService agentService = mock(AgentService.class);
         SessionHistoryLoader loader = mock(SessionHistoryLoader.class);
         String projectA = fakeDir("ws-A");
-        // Two "ds" sessions for alice: one legacy (NULL = matches any cwd), one explicitly bound
-        // to projectA. A terminal in projectA should activate the explicit one, not the legacy.
-        SessionEntity legacy = new SessionEntity(TestUsers.ALICE, "ds", null);
+        SessionEntity legacy = new SessionEntity(TestUsers.ALICE, "ds", storedRoots);
         SessionEntity explicit = new SessionEntity(TestUsers.ALICE, "ds", projectA);
+        ReflectionTestUtils.setField(legacy, "lastActiveAt", Instant.parse("2026-01-02T00:00:00Z"));
+        ReflectionTestUtils.setField(
+                explicit, "lastActiveAt", Instant.parse("2026-01-01T00:00:00Z"));
         AgentEntity agent =
                 new AgentEntity(
                         explicit.getId(),
@@ -1832,8 +1850,6 @@ class SessionServiceTest {
         explicit.setPrimaryAgentId(agent.getId());
 
         when(sessions.findByUserId(TestUsers.ALICE)).thenReturn(List.of(legacy, explicit));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("ds", TestUsers.ALICE))
-                .thenReturn(Optional.of(explicit));
         when(sessions.findById(explicit.getId())).thenReturn(Optional.of(explicit));
         when(agents.findById(agent.getId())).thenReturn(Optional.of(agent));
         when(loader.load(explicit.getId(), agent.getId())).thenReturn(List.of());
@@ -1862,14 +1878,11 @@ class SessionServiceTest {
                         mock(RequestContinuationStore.class),
                         TestAgentSessions.create(sessions, agentService));
 
-        Optional<LlmConfig> cfg = service.activate("term-1", "ds", TestUsers.ALICE, projectA);
+        Optional<LlmConfig> cfg =
+                service.activate(
+                        "term-1", UUID.fromString(explicit.getId()), TestUsers.ALICE, projectA);
         assertTrue(cfg.isPresent());
-        // The explicit one wins: the active session id is the explicit session's id, not the
-        // legacy one's.
-        assertEquals(
-                Optional.of(explicit.getId()),
-                service.activeSession("term-1"),
-                "explicit-workspace session wins over legacy NULL-workspace when both match");
+        assertEquals(Optional.of(explicit.getId()), service.activeSession("term-1"));
     }
 
     @Test

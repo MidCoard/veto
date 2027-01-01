@@ -5,13 +5,16 @@ import java.util.Set;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.tool.Doc;
-import top.focess.veto.api.agent.tool.NativeTool;
+import top.focess.veto.api.agent.tool.PreparedTool;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolDoc;
+import top.focess.veto.api.agent.tool.ToolPreparation;
 import top.focess.veto.api.agent.tool.ToolResultFormat;
 import top.focess.veto.api.agent.tool.ToolResultOptions;
 import top.focess.veto.api.agent.tool.ToolSecurity;
 import top.focess.veto.api.credentials.VaultAccess;
+import top.focess.veto.api.plugin.PluginHost;
+import top.focess.veto.api.plugin.contract.JsonValue;
 
 /** Reads only a scope-matched credential whose disclosure was admitted at import. */
 @ToolSecurity(capability = ToolCapability.PRIVILEGED, defaultDanger = Danger.DANGEROUS)
@@ -55,7 +58,7 @@ import top.focess.veto.api.credentials.VaultAccess;
             "Tool execution failed: Credential is not model-readable",
             "Tool execution failed: Credential reference expired"
         })
-public final class ReadCredentialTool extends NativeTool<ReadCredentialTool.Args> {
+public final class ReadCredentialTool extends PreparedTool<ReadCredentialTool.Args> {
     private final @NonNull SecretAgent agent;
     private final @NonNull VaultAccess vault;
 
@@ -72,6 +75,13 @@ public final class ReadCredentialTool extends NativeTool<ReadCredentialTool.Args
     @Override
     public @NonNull Class<Args> getArgsClass() {
         return Args.class;
+    }
+
+    @Override
+    public @NonNull ToolPreparation prepare(
+            @NonNull Args args, PluginHost.@NonNull Invocation invocation) {
+        return new ToolPreparation(
+                new ToolPreparation.CredentialRead(), new JsonValue.ObjectValue(Map.of()));
     }
 
     @Override

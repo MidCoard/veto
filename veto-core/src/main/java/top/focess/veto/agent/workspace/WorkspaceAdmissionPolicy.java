@@ -1,18 +1,23 @@
 package top.focess.veto.agent.workspace;
 
 import java.nio.file.FileSystems;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.StreamSupport;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import top.focess.veto.agent.screening.DeployerPolicy;
 import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSetResolver;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.security.HostPathInput;
 import top.focess.veto.vault.UserRegistry;
 
@@ -27,6 +32,8 @@ import top.focess.veto.vault.UserRegistry;
  */
 @Component
 public final class WorkspaceAdmissionPolicy {
+    private static final @NonNull Logger log =
+            LoggerFactory.getLogger("top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy");
 
     private final @NonNull DeployerPolicyConfiguration configuration;
     private final @NonNull ProtectedSetResolver protectedSets;
@@ -41,12 +48,30 @@ public final class WorkspaceAdmissionPolicy {
         this.users = users;
     }
 
+    /** Whether sessions must have no filesystem backing. */
+    public boolean workspaceDisabled() {
+        return !configuration.capabilities().requiresWorkspace();
+    }
+
+    public boolean browsingDisabled() {
+        return !configuration.capabilities().allows(ToolCapability.WORKSPACE_READ);
+    }
+
+    public boolean creationDisabled() {
+        return !configuration.capabilities().allows(ToolCapability.WORKSPACE_WRITE);
+    }
+
     /**
      * Canonicalizes nonempty roots and validates deployment scope and protected paths without
      * filesystem mutation. SessionService checks ownership availability under its creation lock.
      */
     public @NonNull List<@NonNull Path> validateRoots(
             @NonNull UUID userId, @NonNull List<@NonNull String> workspaceRoots) {
+        if (workspaceDisabled()) {
+            if (!workspaceRoots.isEmpty())
+                throw new IllegalArgumentException("Workspace access is disabled");
+            return List.of();
+        }
         if (workspaceRoots.isEmpty()) {
             throw new IllegalArgumentException("no workspace roots declared");
         }
@@ -97,22 +122,45 @@ public final class WorkspaceAdmissionPolicy {
                 }
             }
         }
+        if (creationDisabled() && supplied.stream().anyMatch(path -> !Files.isDirectory(path))) {
+            throw new IllegalArgumentException(
+                    "A workspace must be an existing directory when creation is disabled");
+        }
         return supplied;
     }
 
-    /** Canonicalizes declared roots, including filesystem roots, without creating directories. */
-    public static @NonNull List<@NonNull Path> canonicalRoots(@NonNull String workspaceRoots) {
-        var supplied =
-                Arrays.stream(workspaceRoots.split(","))
-                        .map(String::trim)
-                        .filter(root -> !root.isEmpty())
-                        .map(root -> HostPathInput.absoluteNormalized(root, "workspace root"))
-                        .map(path -> HostPathInput.canonicalForCreation(path, "workspace root"))
-                        .toList();
-        if (supplied.isEmpty()) {
-            throw new IllegalArgumentException("no workspace roots declared");
+    /** Resolves persisted claims independently so malformed entries cannot disable admission. */
+    public static @NonNull List<@NonNull Path> claimedRoots(
+            @NonNull List<? extends @Nullable String> bindings,
+            @NonNull Workspace defaultWorkspace) {
+        var claims = new LinkedHashSet<@NonNull Path>();
+        for (String binding : bindings) {
+            if (WorkspaceBinding.of(binding) == WorkspaceBinding.DEFAULT) {
+                for (Path root : defaultWorkspace.hostRoots()) {
+                    claims.add(canonicalClaim(root));
+                }
+                continue;
+            }
+            for (String raw : WorkspaceBinding.explicitRoots(binding)) {
+                try {
+                    claims.add(
+                            canonicalClaim(
+                                    HostPathInput.absoluteNormalized(raw, "workspace root")));
+                } catch (IllegalArgumentException invalid) {
+                    log.warn("Skipping a malformed persisted workspace root");
+                }
+            }
         }
-        return supplied;
+        return List.copyOf(claims);
+    }
+
+    private static @NonNull Path canonicalClaim(@NonNull Path recorded) {
+        try {
+            return HostPathInput.canonicalForCreation(recorded, "workspace root");
+        } catch (IllegalArgumentException | SecurityException unavailable) {
+            log.warn("Preserving the recorded claim for an unavailable workspace root");
+            return recorded;
+        }
     }
 
     private @NonNull List<@NonNull Path> tenantBases(@NonNull UUID userId) {
@@ -153,6 +201,7 @@ public final class WorkspaceAdmissionPolicy {
 
     /** Resolves a client path without exposing host mapping through parser errors. */
     public @NonNull Path fromClientPath(@NonNull UUID userId, @NonNull String input) {
+        if (workspaceDisabled()) throw new IllegalArgumentException("Workspace access is disabled");
         if (!tenant())
             return HostPathInput.canonicalForCreation(
                     HostPathInput.absoluteNormalized(input, "path"), "path");
@@ -185,6 +234,7 @@ public final class WorkspaceAdmissionPolicy {
 
     /** Produces a logical path for TENANT, preserving ordinary host paths for other policies. */
     public @NonNull String toClientPath(@NonNull UUID userId, @NonNull Path path) {
+        if (workspaceDisabled()) throw new IllegalArgumentException("Workspace access is disabled");
         if (!tenant()) return path.toString();
         var bases = tenantBases(userId);
         for (int i = 0; i < bases.size(); i++) {

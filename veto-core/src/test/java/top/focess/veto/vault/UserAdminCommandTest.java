@@ -16,6 +16,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import top.focess.command.CommandManager;
 import top.focess.command.CommandPermission;
 import top.focess.command.CommandResult;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.command.VetoCommandSender;
 import top.focess.veto.command.commands.UserAdminCommand;
 import top.focess.veto.i18n.Msg;
@@ -60,7 +61,8 @@ class UserAdminCommandTest {
                                     mock(KeysteadVault.class),
                                     auth,
                                     admin,
-                                    new SignupPolicy("invite", "LOCAL"))));
+                                    new SignupPolicy(
+                                            "invite", new DeployerPolicyConfiguration()))));
 
             assertEquals(
                     CommandResult.REFUSE,
@@ -112,7 +114,7 @@ class UserAdminCommandTest {
                                 mock(KeysteadVault.class),
                                 lifecycle,
                                 accounts,
-                                new SignupPolicy("invite", "LOCAL"))));
+                                new SignupPolicy("invite", new DeployerPolicyConfiguration()))));
         assertEquals(
                 CommandResult.ALLOW, commands.dispatch(sender, "user password target").result());
         verify(accounts).setPassword(original, "test-password");

@@ -87,6 +87,8 @@ final class ModelRequests {
         LlmBinding selected = binding;
         String tier = generation.modelTier();
         if (tier != null) {
+            if (binding.options().localNative())
+                throw new IllegalArgumentException("Cannot override a dedicated local model");
             var registry = modelTierRegistry;
             UUID authenticatedUserId = userId;
             if (registry == null)
@@ -117,7 +119,8 @@ final class ModelRequests {
                             options.topP(),
                             options.maxTokens(),
                             options.timeout(),
-                            options.contextWindowTokens());
+                            options.contextWindowTokens(),
+                            options.invocation());
         List<ChatMessage> messages = new ArrayList<>(original.messages());
         ChatMessage generated =
                 PromptCompiler.compileMessage(
@@ -170,7 +173,8 @@ final class ModelRequests {
                 sourceHistory,
                 correctionFactor,
                 toolResultPresentation,
-                inputBudgetOverride);
+                inputBudgetOverride,
+                binding.options().invocation());
     }
 
     @NonNull VetoRequest buildRequest(@NonNull CompiledPrompt compiled) {

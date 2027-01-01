@@ -114,9 +114,7 @@ public final class ToolContractValidator {
                 examples == definition.returnExamples().size(),
                 "examples and returnExamples must correspond one-to-one: returnExamples[i] is the"
                         + " success result of the call in examples[i]");
-        JsonNode properties = definition.inputSchema().path("properties");
-        boolean noArgs = !properties.isObject() || properties.isEmpty();
-        if (noArgs) {
+        if (!hasParameters(definition.inputSchema())) {
             require(
                     definition,
                     examples == 1,
@@ -129,6 +127,15 @@ public final class ToolContractValidator {
                     "declare three to five argument examples, each paired with its positionally"
                             + " matching return example");
         }
+    }
+
+    private static boolean hasParameters(@NonNull JsonNode schema) {
+        var properties = schema.path("properties");
+        if (properties.isObject() && !properties.isEmpty()) return true;
+        for (var choice : schema.path("anyOf")) {
+            if (hasParameters(choice)) return true;
+        }
+        return false;
     }
 
     private static void validateNative(@NonNull NativeToolDefinition definition) {

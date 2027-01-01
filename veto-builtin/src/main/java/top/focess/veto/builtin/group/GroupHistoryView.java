@@ -41,27 +41,7 @@ public record GroupHistoryView(
      */
     public @NonNull GroupHistoryView withoutRuntime() {
         if (live || (!state.equals("ACTIVE") && !state.equals("RECOVERING"))) return this;
-        List<Node> interrupted =
-                nodes.stream()
-                        .map(
-                                node -> {
-                                    if (!List.of("PENDING", "RUNNING", "CANCEL_REQUESTED")
-                                            .contains(node.state())) return node;
-                                    return new Node(
-                                            node.id(),
-                                            node.description(),
-                                            node.mateId(),
-                                            node.skillset(),
-                                            node.dependencies(),
-                                            "INTERRUPTED",
-                                            "Runtime unavailable; this task was not replayed. Previous state: "
-                                                    + node.state()
-                                                    + ". Execution outcome is unknown; inspect completed side effects before resuming.",
-                                            node.retries(),
-                                            node.requestId(),
-                                            node.dispatchId());
-                                })
-                        .toList();
+        List<Node> interrupted = nodes.stream().map(Node::withoutRuntime).toList();
         return new GroupHistoryView(
                 id,
                 leaderId,
@@ -87,6 +67,29 @@ public record GroupHistoryView(
             int retries,
             String requestId,
             String dispatchId) {
+        /** Project runtime loss once, retaining any evidence from the previous attempt. */
+        @NonNull Node withoutRuntime() {
+            if (!state.equals("PENDING")
+                    && !state.equals("RUNNING")
+                    && !state.equals("CANCEL_REQUESTED")) return this;
+            String notice =
+                    "Runtime unavailable; this task was not replayed. Previous state: "
+                            + state
+                            + ". Execution outcome is unknown; inspect completed side effects"
+                            + " before resuming.";
+            return new Node(
+                    id,
+                    description,
+                    mateId,
+                    skillset,
+                    dependencies,
+                    "INTERRUPTED",
+                    report.isEmpty() ? notice : notice + "\nPrevious report: " + report,
+                    retries,
+                    requestId,
+                    dispatchId);
+        }
+
         /** Compatibility constructor for nodes without request or dispatch identities. */
         public Node(
                 @NonNull String id,

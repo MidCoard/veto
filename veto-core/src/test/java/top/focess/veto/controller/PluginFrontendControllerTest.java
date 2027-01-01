@@ -67,8 +67,7 @@ class PluginFrontendControllerTest {
             SessionPlugins selected = mock(SessionPlugins.class);
             SessionAgentRegistry agents = mock(SessionAgentRegistry.class);
             var session = new SessionEntity(TestUsers.OWNER, "private", "D:/workspace");
-            when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-                            "private", TestUsers.OWNER))
+            when(sessions.findByIdAndUserId(session.getId(), TestUsers.OWNER))
                     .thenReturn(Optional.of(session));
             when(selected.status(session.getId()))
                     .thenReturn(
@@ -98,7 +97,7 @@ class PluginFrontendControllerTest {
             SecurityContextHolder.setContext(ExecutionSecurity.contextFor(TestUsers.OWNER));
             try {
                 when(fixture.manager.registry()).thenReturn(captured, replacement);
-                var modules = controller.list("private").getBody();
+                var modules = controller.list(session.getId()).getBody();
                 if (modules == null) throw new AssertionError("Missing frontend modules");
                 assertEquals(1, modules.size());
                 assertEquals(
@@ -108,7 +107,7 @@ class PluginFrontendControllerTest {
                 var result =
                         controller
                                 .act(
-                                        "private",
+                                        session.getId(),
                                         new PluginFrontendController.ActionRequest(
                                                 "fixture.workflow:panel",
                                                 "local",
@@ -133,7 +132,7 @@ class PluginFrontendControllerTest {
         PluginManager plugins = mock(PluginManager.class);
         SessionAgentRegistry agents = mock(SessionAgentRegistry.class);
         var session = new SessionEntity(TestUsers.OWNER, "private", "D:/workspace");
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc("private", TestUsers.OWNER))
+        when(sessions.findByIdAndUserId(session.getId(), TestUsers.OWNER))
                 .thenReturn(Optional.of(session));
         when(selected.status(session.getId())).thenReturn(List.of());
         when(agents.records(UUID.fromString(session.getId())))
@@ -159,7 +158,7 @@ class PluginFrontendControllerTest {
                                         ResponseStatusException.class,
                                         () ->
                                                 controller.act(
-                                                        "private",
+                                                        session.getId(),
                                                         new PluginFrontendController.ActionRequest(
                                                                 "one:panel",
                                                                 agent,
@@ -189,7 +188,9 @@ class PluginFrontendControllerTest {
                         mock());
         assertEquals(
                 HttpStatus.UNAUTHORIZED,
-                assertThrows(ResponseStatusException.class, () -> controller.list("private"))
+                assertThrows(
+                                ResponseStatusException.class,
+                                () -> controller.list("foreign-session-id"))
                         .getStatusCode());
         assertEquals(
                 HttpStatus.UNAUTHORIZED,
@@ -197,7 +198,7 @@ class PluginFrontendControllerTest {
                                 ResponseStatusException.class,
                                 () ->
                                         controller.act(
-                                                "private",
+                                                "foreign-session-id",
                                                 new PluginFrontendController.ActionRequest(
                                                         "third-party:panel",
                                                         "agent",
@@ -212,8 +213,9 @@ class PluginFrontendControllerTest {
         SessionRepository sessions = mock(SessionRepository.class);
         SessionPlugins selected = mock(SessionPlugins.class);
         PluginManager plugins = mock(PluginManager.class);
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-                        "private", UUID.fromString("e4d90c3e-2176-523d-8dd9-e3deec8183b7")))
+        when(sessions.findByIdAndUserId(
+                        "foreign-session-id",
+                        UUID.fromString("e4d90c3e-2176-523d-8dd9-e3deec8183b7")))
                 .thenReturn(Optional.empty());
         var controller =
                 new PluginFrontendController(
@@ -226,7 +228,9 @@ class PluginFrontendControllerTest {
         try {
             assertEquals(
                     HttpStatus.NOT_FOUND,
-                    assertThrows(ResponseStatusException.class, () -> controller.list("private"))
+                    assertThrows(
+                                    ResponseStatusException.class,
+                                    () -> controller.list("foreign-session-id"))
                             .getStatusCode());
             assertEquals(
                     HttpStatus.NOT_FOUND,
@@ -234,7 +238,7 @@ class PluginFrontendControllerTest {
                                     ResponseStatusException.class,
                                     () ->
                                             controller.act(
-                                                    "private",
+                                                    "foreign-session-id",
                                                     new PluginFrontendController.ActionRequest(
                                                             "third-party:panel",
                                                             "agent",

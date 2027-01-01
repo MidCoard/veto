@@ -180,7 +180,7 @@ public final class MonitorRuntime implements AutoCloseable {
                 () -> {
                     try {
                         service.tick();
-                    } catch (RuntimeException failure) {
+                    } catch (Throwable failure) {
                         LoggerFactory.getLogger("top.focess.veto.builtin.monitor.MonitorRuntime")
                                 .warn("Monitor tick failed; retrying", failure);
                     }

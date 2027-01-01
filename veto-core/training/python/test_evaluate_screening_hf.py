@@ -4,12 +4,28 @@ from pathlib import Path
 
 from evaluate_screening_hf import (
     classification_metrics,
+    extract_json,
+    raw_prompts,
     relative_report_path,
     underestimation_rate,
 )
 
 
 class ScreeningMetricsTest(unittest.TestCase):
+    def test_raw_prompts_preserve_exact_host_compiler_text(self):
+        prompt = 'Runtime candidate:\n{"text":"中文"}\nReply JSON.\n'
+        self.assertEqual([prompt], raw_prompts([{"instruction": prompt}]))
+        with self.assertRaises(ValueError):
+            raw_prompts([{"instruction": ""}])
+
+    def test_output_validation_rejects_wrappers_trailing_text_and_invalid_labels(self):
+        valid = '{"relevance":"HIGH","danger":"SAFE","reason":"on task"}'
+        self.assertEqual("HIGH", extract_json(valid)["relevance"])
+        for invalid in ("prefix " + valid, valid + " trailing", "```json\n" + valid + "\n```",
+                        valid.replace('"HIGH"', '"UNKNOWN"'), valid.replace('"on task"', '[]'),
+                        valid[:-1] + ',"extra":true}'):
+            self.assertIsNone(extract_json(invalid))
+
     def test_artifact_paths_are_relative_to_the_report_file(self):
         value = relative_report_path(Path("models/model"), Path("reports/eval.json"))
 

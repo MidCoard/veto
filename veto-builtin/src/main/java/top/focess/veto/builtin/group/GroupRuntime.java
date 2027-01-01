@@ -176,18 +176,7 @@ public final class GroupRuntime
         var own = history.profile(context.storageGrant().scope().session(), context.agentId());
         if (own != null && own.label().equals("MATE"))
             return new Intent(own, transitionFor(context));
-        Group group =
-                groups.snapshot().values().stream()
-                        .filter(
-                                value ->
-                                        context.agentId().equals(value.leaderId())
-                                                && context.storageGrant()
-                                                        .scope()
-                                                        .session()
-                                                        .equals(String.valueOf(value.sessionId()))
-                                                && value.state() != GroupState.DISBANDED)
-                        .findFirst()
-                        .orElse(null);
+        Group group = groups.leaderGroup(key);
         if (group == null && agent != null && !agent.restored()) {
             var saved =
                     history.latestSnapshots(context.storageGrant().scope().session()).stream()
@@ -227,9 +216,19 @@ public final class GroupRuntime
             }
         }
         if (group != null && group.state() == GroupState.RECOVERING) {
-            spawner.restoreMates(group);
-            group = group.withState(GroupState.ACTIVE, Instant.now());
-            groups.put(group);
+            try {
+                spawner.restoreMates(group);
+                orchestrator.resumeAfterExistingMessages(group.groupId());
+                group = group.withState(GroupState.ACTIVE, Instant.now());
+                groups.put(group);
+            } catch (Throwable failure) {
+                try {
+                    spawner.stopRuntime(group.groupId());
+                } catch (Throwable cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
         }
         agents.computeIfPresent(
                 key,
@@ -353,13 +352,8 @@ public final class GroupRuntime
         var state = agents.get(scope.scope());
         var context = state == null ? null : state.context();
         if (context == null) throw new IllegalStateException("Agent configuration is not active");
-        if (groups.snapshot().values().stream()
-                .anyMatch(
-                        group ->
-                                group.leaderId().equals(scope.agentId())
-                                        && group.state() != GroupState.DISBANDED))
+        if (groups.leaderGroup(scope.scope()) != null)
             throw new IllegalStateException("Agent already owns a group");
-        history().profile(scope.sessionId(), scope.agentId(), GroupProfiles.standalone(context));
         UUID id = UUID.randomUUID();
         var group =
                 new Group(
@@ -457,6 +451,7 @@ public final class GroupRuntime
                                     && scope.session().equals(String.valueOf(group.sessionId())));
         } finally {
             agents.keySet().removeIf(key -> key.sessionScope().equals(scope));
+            if (history != null) history.forgetSession(scope);
         }
     }
 
@@ -481,6 +476,7 @@ public final class GroupRuntime
             stopGroups(group -> scope.userId().equals(group.userId()));
         } finally {
             agents.keySet().removeIf(key -> key.userScope().equals(scope));
+            if (history != null) history.forgetUser(scope);
         }
     }
 
@@ -501,26 +497,16 @@ public final class GroupRuntime
     // it.
     @SuppressWarnings("ConstantValue")
     static @NonNull DagNode restoreNode(GroupHistoryView.@NonNull Node saved) {
-        boolean interrupted =
-                Set.of("PENDING", "RUNNING", "CANCEL_REQUESTED", "INTERRUPTED")
-                        .contains(saved.state());
+        var projected = saved.withoutRuntime();
         var state =
-                interrupted
-                        ? DagNode.NodeState.INTERRUPTED
-                        : saved.state().equals("COMPLETED")
-                                ? DagNode.NodeState.VERIFIED
-                                : DagNode.NodeState.valueOf(saved.state());
+                projected.state().equals("COMPLETED")
+                        ? DagNode.NodeState.VERIFIED
+                        : DagNode.NodeState.valueOf(projected.state());
         if (state == null) throw new IllegalStateException("Unknown saved node state");
         DagNode.NodeResult result =
                 state == DagNode.NodeState.VERIFIED
-                        ? new DagNode.ResultSuccess(saved.report())
-                        : new DagNode.ResultFailure(
-                                interrupted
-                                        ? "Interrupted by runtime loss; not replayed. Inspect prior"
-                                                + " side effects before assigning new work. "
-                                                + saved.report()
-                                        : saved.report(),
-                                List.of());
+                        ? new DagNode.ResultSuccess(projected.report())
+                        : new DagNode.ResultFailure(projected.report(), List.of());
         return new DagNode(
                 saved.id(),
                 saved.description(),

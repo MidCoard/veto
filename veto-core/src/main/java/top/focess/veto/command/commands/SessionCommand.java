@@ -3,6 +3,7 @@ package top.focess.veto.command.commands;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
@@ -37,24 +38,10 @@ public class SessionCommand extends VetoCommand {
     @Override
     public void init() {
         setExecutorPermission(LOGGED_IN);
-        var nameArg = arg("name").completer(this::completeSessionName).description("Session name");
-
-        addExecutor(
-                (sender, args) -> {
-                    var terminal = vetoSender(sender);
-                    if (terminal == null) return CommandResult.REFUSE;
-                    var id = UUID.fromString(requiredArg(args.get("id"), "id"));
-                    if (service.resumeSession(
-                                    terminal.terminalId(),
-                                    id,
-                                    terminal.requireUserId(),
-                                    terminal.cwd())
-                            .isEmpty())
-                        throw new IllegalArgumentException("Session has no primary agent");
-                    return CommandResult.ALLOW;
-                },
-                fixed("resume").description("Restore an owned session by ID in this workspace"),
-                arg("id").description("Session ID"));
+        var sessionArg =
+                arg("id")
+                        .completer(this::completeSession)
+                        .description("Session ID from /session list");
 
         // /session create <pattern-name> [session-name] [plugin-id,...]
         addExecutor(
@@ -92,7 +79,9 @@ public class SessionCommand extends VetoCommand {
                         s.output(
                                 "Session '"
                                         + session.getName()
-                                        + "' created from pattern '"
+                                        + "' ("
+                                        + session.getId()
+                                        + ") created from pattern '"
                                         + pattern
                                         + "'.");
                         // Auto-activate if no active session on this terminal. The session was
@@ -100,7 +89,10 @@ public class SessionCommand extends VetoCommand {
                         // activate() trivially passes.
                         if (service.activeSession(s.terminalId()).isEmpty()) {
                             service.activate(
-                                    s.terminalId(), session.getName(), s.requireUserId(), s.cwd());
+                                    s.terminalId(),
+                                    UUID.fromString(session.getId()),
+                                    userId,
+                                    s.cwd());
                             s.output("Activated session '" + session.getName() + "'.");
                         }
                         return CommandResult.ALLOW;
@@ -130,39 +122,38 @@ public class SessionCommand extends VetoCommand {
                     }
                     s.output("Sessions in this workspace:");
                     for (SessionEntity se : sessions) {
-                        s.output(
-                                String.format(
-                                        "  %-16s %s",
-                                        se.getName(),
-                                        se.getLastActiveAt() == null ? "" : se.getLastActiveAt()));
+                        s.output(String.format("  %s  %s", se.getId(), sessionLabel(se)));
                     }
                     return CommandResult.ALLOW;
                 },
                 fixed("list").description("List your sessions in the current workspace"));
 
-        // /session activate <name>
+        // /session activate <id>
         addExecutor(
                 (sender, args) -> {
                     VetoCommandSender s = vetoSender(sender);
                     if (s == null) return CommandResult.REFUSE;
-                    String n = requiredArg(args.get("name"), "name");
                     try {
-                        Optional<LlmConfig> cfg =
-                                service.activate(s.terminalId(), n, s.requireUserId(), s.cwd());
-                        if (cfg.isEmpty()) {
+                        UUID id = sessionId(requiredArg(args.get("id"), "id"));
+                        var config =
+                                service.activate(s.terminalId(), id, s.requireUserId(), s.cwd())
+                                        .orElse(null);
+                        if (config == null) {
                             s.output("Session has no primary agent.");
                             return CommandResult.REFUSE;
                         }
                         s.output(
-                                "Activated session '"
-                                        + n
-                                        + "' ("
-                                        + cfg.get().provider()
+                                "Activated session "
+                                        + id
+                                        + " ("
+                                        + config.provider()
                                         + "/"
-                                        + cfg.get().model()
+                                        + config.model()
                                         + ").");
                         s.output(
-                                "Use /session history <name> to read earlier conversation records.");
+                                "Use /session history "
+                                        + id
+                                        + " to read earlier conversation records.");
                         return CommandResult.ALLOW;
                     } catch (IllegalArgumentException e) {
                         s.output(e.getMessage());
@@ -170,16 +161,16 @@ public class SessionCommand extends VetoCommand {
                     }
                 },
                 fixed("activate").description("Attach this terminal to an existing session"),
-                nameArg);
+                sessionArg);
 
         addExecutor(
                 (sender, args) -> {
                     VetoCommandSender s = vetoSender(sender);
                     if (s == null) return CommandResult.REFUSE;
-                    return showHistory(s, requiredArg(args.get("name"), "name"), args.get("limit"));
+                    return showHistory(s, requiredArg(args.get("id"), "id"), args.get("limit"));
                 },
                 fixed("history").description("Read recent records without activating a session"),
-                nameArg,
+                sessionArg,
                 opt("limit").description("Record count, 1–200 (default 40)"));
 
         // /session deactivate
@@ -217,7 +208,9 @@ public class SessionCommand extends VetoCommand {
     }
 
     private @NonNull CommandResult showHistory(
-            @NonNull VetoCommandSender sender, @NonNull String name, String requestedLimit) {
+            @NonNull VetoCommandSender sender,
+            @NonNull String rawSessionId,
+            String requestedLimit) {
         int limit;
         try {
             limit = requestedLimit == null ? 40 : Integer.parseInt(requestedLimit);
@@ -230,8 +223,9 @@ public class SessionCommand extends VetoCommand {
             return CommandResult.REFUSE;
         }
         try {
+            UUID id = sessionId(rawSessionId);
             var records =
-                    service.history(name, sender.requireUserId(), sender.cwd()).stream()
+                    service.history(id, sender.requireUserId(), sender.cwd()).stream()
                             .filter(
                                     turn ->
                                             turn.type() != TurnType.AGENT_INIT
@@ -244,7 +238,7 @@ public class SessionCommand extends VetoCommand {
                                                             && !text.isBlank())
                             .toList();
             if (records.isEmpty()) {
-                sender.output("No conversation history in session '" + name + "'.");
+                sender.output("No conversation history in session " + id + ".");
                 return CommandResult.ALLOW;
             }
             int start = Math.max(0, records.size() - limit);
@@ -281,21 +275,36 @@ public class SessionCommand extends VetoCommand {
         }
     }
 
-    private @NonNull List<CommandCompletion> completeSessionName(
+    private @NonNull List<CommandCompletion> completeSession(
             @NonNull CommandSender sender, @NonNull Command cmd, @NonNull String @NonNull [] argv) {
         if (!LOGGED_IN.test(sender)) return List.of();
         VetoCommandSender v = (VetoCommandSender) sender;
         UUID u = v.requireUserId();
-        String prefix = argv.length > 0 ? argv[argv.length - 1].toLowerCase() : "";
+        String prefix = argv.length > 0 ? argv[argv.length - 1].toLowerCase(Locale.ROOT) : "";
         return service.listSessions(u, v.cwd()).stream()
-                .filter(se -> se.getName().toLowerCase().startsWith(prefix))
-                .map(
-                        se -> {
-                            Instant lastActive = se.getLastActiveAt();
-                            return CommandCompletion.of(
-                                    se.getName(), lastActive == null ? "" : lastActive.toString());
-                        })
+                .filter(
+                        session ->
+                                session.getId().startsWith(prefix)
+                                        || session.getName()
+                                                .toLowerCase(Locale.ROOT)
+                                                .startsWith(prefix))
+                .map(session -> CommandCompletion.of(session.getId(), sessionLabel(session)))
                 .toList();
+    }
+
+    private static @NonNull String sessionLabel(@NonNull SessionEntity session) {
+        Instant lastActive = session.getLastActiveAt();
+        return lastActive == null ? session.getName() : session.getName() + "  " + lastActive;
+    }
+
+    private static @NonNull UUID sessionId(@NonNull String raw) {
+        try {
+            UUID id = UUID.fromString(raw);
+            if (id.toString().equalsIgnoreCase(raw)) return id;
+        } catch (IllegalArgumentException ignored) {
+            // Show the same guidance for both malformed UUIDs and display names.
+        }
+        throw new IllegalArgumentException("Enter a session ID from /session list.");
     }
 
     @Override
@@ -303,10 +312,9 @@ public class SessionCommand extends VetoCommand {
         return List.of(
                 "/session create <pattern> [name] [plugin-id,...] - Create with explicitly selected plugins (auto-activates if idle)",
                 "/session list - List your sessions in the current workspace",
-                "/session activate <name> - Attach this terminal to a session in this workspace",
-                "/session resume <id> - Restore an owned session in this workspace",
+                "/session activate <id> - Attach this terminal to a session in this workspace",
                 "/session deactivate - Detach (session persists)",
-                "/session history <name> [limit] - Read recent primary-agent records (default 40, max 200)",
+                "/session history <id> [limit] - Read recent primary-agent records (default 40, max 200)",
                 "/session status - Show the active session");
     }
 }

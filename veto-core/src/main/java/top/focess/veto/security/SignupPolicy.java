@@ -6,6 +6,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import top.focess.veto.agent.screening.DeployerPolicy;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.util.Nullness;
 
 /**
@@ -23,17 +25,17 @@ public class SignupPolicy {
             LoggerFactory.getLogger("top.focess.veto.security.SignupPolicy");
 
     private final @NonNull SignupMode mode;
-    private final @NonNull String deployerPolicy;
+    private final @NonNull DeployerPolicy deployerPolicy;
 
     /**
-     * Parses the raw signup mode (blank defaults to {@link SignupMode#SOLO}) and normalizes the
-     * deployer policy name.
+     * Parses the raw signup mode (blank defaults to {@link SignupMode#SOLO}) and reads the
+     * deployment's bound policy.
      */
     public SignupPolicy(
             @Value("${veto.security.signup.mode}") @NonNull String modeRaw,
-            @Value("${veto.security.deployer-policy}") @NonNull String deployerPolicyRaw) {
+            @NonNull DeployerPolicyConfiguration deployment) {
         this.mode = parseMode(modeRaw);
-        this.deployerPolicy = deployerPolicyRaw.trim().toUpperCase();
+        this.deployerPolicy = deployment.getDeployerPolicy();
     }
 
     /** The configured signup mode. */
@@ -50,7 +52,7 @@ public class SignupPolicy {
 
     @PostConstruct
     void validate() {
-        if ("TENANT".equals(deployerPolicy) && !mode.multiUser()) {
+        if (deployerPolicy == DeployerPolicy.TENANT && !mode.multiUser()) {
             throw new IllegalStateException(
                     "deployer-policy=TENANT requires a multi-user signup mode (public or invite), but "
                             + "veto.security.signup.mode was '"

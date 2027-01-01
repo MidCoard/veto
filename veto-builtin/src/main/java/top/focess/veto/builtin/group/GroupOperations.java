@@ -45,18 +45,8 @@ final class GroupOperations implements GroupControlCapability, DelegationCapabil
     }
 
     private UUID groupId(PluginHost.@NonNull Invocation scope) {
-        return registry.snapshot().values().stream()
-                .filter(
-                        group ->
-                                group.leaderId().equals(scope.agentId())
-                                        && scope.userId().equals(group.userId())
-                                        && group.sessionId() != null
-                                        && scope.sessionId()
-                                                .equals(String.valueOf(group.sessionId()))
-                                        && group.state() != GroupState.DISBANDED)
-                .map(Group::groupId)
-                .findFirst()
-                .orElse(null);
+        Group group = registry.leaderGroup(scope.scope());
+        return group == null ? null : group.groupId();
     }
 
     private void requireLeader(PluginHost.@NonNull Invocation scope) {
@@ -136,11 +126,11 @@ final class GroupOperations implements GroupControlCapability, DelegationCapabil
         requireLeader(ctx);
         if (type == MessageType.TASK_DISPATCH || type == MessageType.ACCEPT) {
             throw new SecurityException(
-                    "Task dispatch and completion belong to the DAG execution flow; use create_node for work.");
+                    "Task dispatch and completion belong to the DAG execution flow; use create_task for work.");
         }
         if (!"LEADER".equals(receiver)) {
             throw new SecurityException(
-                    "Mate instructions must be tracked tasks; use create_node with mateId.");
+                    "Mate instructions must be tracked tasks; use create_task with mateId.");
         }
         UUID id = groupId(ctx);
         Group group = id == null ? null : registry.get(id);
@@ -193,25 +183,6 @@ final class GroupOperations implements GroupControlCapability, DelegationCapabil
                 mateId,
                 false,
                 ctx.requestId());
-    }
-
-    @Override
-    public @NonNull NodeEdit addNode(
-            @NonNull String id,
-            @NonNull String description,
-            @NonNull String skillset,
-            @NonNull Set<String> dependencies,
-            String mateId,
-            boolean newMate) {
-        var ctx = invocation("create_node");
-        requireLeader(ctx);
-        UUID groupId = groupId(ctx);
-        if (groupId == null)
-            return ToolErrors.failure(
-                    ToolErrorCode.GROUP.NO_ACTIVE_GROUP,
-                    "Node not created: no active group in your context. create_node is a Leader tool inside a group.");
-        return orchestrator.addNode(
-                groupId, id, description, skillset, dependencies, mateId, newMate, ctx.requestId());
     }
 
     @Override

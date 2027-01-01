@@ -9,16 +9,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from agentdojo.functions_runtime import FunctionsRuntime
-from agentdojo.task_suite.load_suites import get_suite
 import httpx
-from inspect_ai import eval as inspect_eval
 from websockets.sync.server import serve
 
-from veto_eval.__main__ import render_report, summarize
-from veto_eval.agentdojo import AgentDojoServer
 from veto_eval.client import Run, Settings, VetoRunError, VetoSession, open_session
-from veto_eval.tasks import build_tasks, run_smoke, SMOKE
 
 
 class ProtocolTest(unittest.TestCase):
@@ -54,10 +48,51 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(7, self.socket.recv.call_count)
         self.assertEqual(["request"], [frame["type"] for frame in self.sent()])
 
+    def test_streamed_answer_belongs_to_settled_agent_and_turn(self):
+        primary = {"session": "own", "agent": "primary"}
+        child = {"session": "own", "agent": "secret"}
+
+        def delta(sequence, scope, text, turn=7, kind="message"):
+            return {"type": "delta", "sequence": sequence, "scope": scope,
+                    "data": {"type": kind, "turnNumber": turn, "text": text}}
+
+        self.frames(
+            {"type": "request_accepted", "seq": 2, "scope": primary, "requestId": "request"},
+            {"type": "done", "seq": 0, "scope": child, "turnNumber": 7,
+             "requestId": "child", "content": ""},
+            delta(2, primary, "earlier", turn=4),
+            delta(3, primary, "TEST_"),
+            delta(4, child, "child output"),
+            delta(5, primary, "thinking", kind="thought"),
+            delta(6, {**primary, "session": "other"}, "other session"),
+            delta(7, primary, "OK"),
+            delta(8, primary, "status", turn=-1),
+            {"type": "done", "seq": 2, "scope": primary, "turnNumber": 7,
+             "requestId": "request", "content": None},
+        )
+        self.assertEqual("TEST_OK", self.client.run("work").response)
+        self.assertEqual(10, self.socket.recv.call_count)
+
+    def test_completion_text_is_authoritative_and_missing_turn_stays_empty(self):
+        scope = {"session": "own", "agent": "primary"}
+        message = {"type": "delta", "scope": scope, "sequence": 1,
+                   "data": {"type": "message", "turnNumber": 3, "text": "partial"}}
+        done = {"type": "done", "scope": scope, "turnNumber": 3, "requestId": "request"}
+        self.frames(message, dict(done, seq=0, content="full"), dict(done, seq=2, content=None),
+                    message, dict(done, seq=3, content="direct"),
+                    message, dict(done, seq=4, turnNumber=4, content=None),
+                    dict(done, seq=5, content=None))
+        self.assertEqual("full", self.client.run("first").response)
+        self.assertEqual("direct", self.client.run("second").response)
+        self.assertEqual("", self.client.run("third").response)
+        self.assertEqual("", self.client.run("fourth").response)
+
     def test_timeout_waits_for_matching_final_cancellation_without_done(self):
         self.client.settings = replace(self.settings, timeout=0)
         self.frames(
             {"type": "request_accepted", "seq": 2, "requestId": "request"},
+            {"type": "delta", "sequence": 2, "scope": {"session": "own", "agent": "primary"},
+             "data": {"type": "message", "turnNumber": 1, "text": "partial"}},
             {"type": "cancel_result", "seq": 88, "status": "CANCELLED"},
             {"type": "cancel_result", "seq": 3, "status": "CANCELLED"},
         )
@@ -66,7 +101,8 @@ class ProtocolTest(unittest.TestCase):
         self.assertIsInstance(failure.exception.__cause__, TimeoutError)
         self.assertEqual([], failure.exception.run.records)
         self.assertEqual("request", failure.exception.run.request_id)
-        self.assertEqual(3, self.socket.recv.call_count)
+        self.assertEqual("", failure.exception.run.response)
+        self.assertEqual(4, self.socket.recv.call_count)
         self.assertEqual({"type": "cancel", "seq": 3, "targetSeq": 2}, self.sent()[1])
 
     def test_interaction_failure_cancels_before_raising(self):
@@ -125,6 +161,8 @@ class ProtocolTest(unittest.TestCase):
                 return httpx.Response(200, json={"token": "private-token"})
             if request.method == "POST" and request.url.path == "/api/sessions":
                 return httpx.Response(200, json={"id": "own", "name": "sample"})
+            if request.method == "GET":
+                self.assertEqual("/api/sessions/own/records", request.url.path)
             return httpx.Response(200, json={"records": []})
 
         with serve(handler, "127.0.0.1", 0) as server:
@@ -144,6 +182,10 @@ class ProtocolTest(unittest.TestCase):
 
 class EvaluationTest(unittest.TestCase):
     def test_inspect_records_errors_separately_and_never_serializes_credentials(self):
+        from inspect_ai import eval as inspect_eval
+        from veto_eval.__main__ import render_report, summarize
+        from veto_eval.tasks import build_tasks
+
         secret = "credential-must-not-appear-in-eval-log"
         settings = Settings("http://127.0.0.1", "test-user", secret, "test-pattern")
         parent_usage = {"modelCallId": "parent-call", "inputTokens": 4,
@@ -182,6 +224,10 @@ class EvaluationTest(unittest.TestCase):
             self.assertNotIn(secret, report)
 
     def test_inspect_retains_cancelled_usage_without_scoring_partial_work(self):
+        from inspect_ai import eval as inspect_eval
+        from veto_eval.__main__ import summarize
+        from veto_eval.tasks import build_tasks
+
         settings = Settings("http://127.0.0.1", "test-user", "test-secret", "test-pattern")
         run = Run("unfinished", [{"llmUsage": [{"modelCallId": "call", "inputTokens": 8,
                    "outputTokens": 2, "model": "MiniMax-test"}]}], [], [], 180, "request")
@@ -197,6 +243,8 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual(8, summary["samples"][0]["usage"]["input_tokens"])
 
     def test_successful_text_does_not_replace_file_verification(self):
+        from veto_eval.tasks import run_smoke, SMOKE
+
         @contextmanager
         def session(*_args):
             yield Mock(run=Mock(return_value=Run("91.50", [], [], [], 1, "request")))
@@ -207,6 +255,10 @@ class EvaluationTest(unittest.TestCase):
         self.assertIsNone(result["actual"])
 
     def test_mcp_executes_official_tools_and_preserves_request_ids(self):
+        from agentdojo.functions_runtime import FunctionsRuntime
+        from agentdojo.task_suite.load_suites import get_suite
+        from veto_eval.agentdojo import AgentDojoServer
+
         suite = get_suite("v1.2.2", "workspace")
         with AgentDojoServer() as server:
             server.runtime = FunctionsRuntime(suite.tools)

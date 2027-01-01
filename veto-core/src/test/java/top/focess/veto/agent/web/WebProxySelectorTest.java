@@ -9,6 +9,7 @@ import java.net.ProxySelector;
 import java.net.URI;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import top.focess.veto.api.http.WebProxySelector;
 
 class WebProxySelectorTest {
 

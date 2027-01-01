@@ -31,12 +31,26 @@ public class RequestAuthorization {
         return userId;
     }
 
+    /** Requires the request's authenticated account to have an unlocked vault. */
+    public static @NonNull UUID requireUserId(@NonNull KeysteadVault vault) {
+        UUID userId = vault.currentUser();
+        if (userId == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.UNAUTHORIZED, Msg.get("error.auth.notAuthenticated"));
+        }
+        return userId;
+    }
+
     /** Requires an authenticated administrator; throws 401 or 403 otherwise. */
     public void requireAdmin() {
         UUID userId = requireUserId();
-        if (!users.isAdmin(userId)) {
+        if (!isAdmin(userId)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator role required");
         }
+    }
+
+    boolean isAdmin(@NonNull UUID userId) {
+        return users.isAdmin(userId);
     }
 
     /**
@@ -44,17 +58,14 @@ public class RequestAuthorization {
      * unauthenticated or 404 when the session is unknown.
      */
     public static @NonNull String requireAgentId(
-            @NonNull String name, @NonNull SessionService sessions, @NonNull KeysteadVault vault) {
-        UUID user = vault.currentUser();
-        if (user == null) {
-            throw new ResponseStatusException(
-                    HttpStatus.UNAUTHORIZED, Msg.get("error.auth.notAuthenticated"));
-        }
-        return sessions.primaryAgentIdFor(name, user)
+            @NonNull String sessionId,
+            @NonNull SessionService sessions,
+            @NonNull KeysteadVault vault) {
+        return sessions.primaryAgentIdFor(sessionId, requireUserId(vault))
                 .orElseThrow(
                         () ->
                                 new ResponseStatusException(
                                         HttpStatus.NOT_FOUND,
-                                        Msg.get("error.session.notFound", name)));
+                                        Msg.get("error.session.notFound", sessionId)));
     }
 }

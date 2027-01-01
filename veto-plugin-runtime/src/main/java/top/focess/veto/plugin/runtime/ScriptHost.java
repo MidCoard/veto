@@ -33,6 +33,7 @@ public final class ScriptHost implements AutoCloseable {
     private final @NonNull Map<String, Runnable> registrations = new ConcurrentHashMap<>();
     private volatile Process process;
     private Path hostFile;
+    private final @NonNull Set<@NonNull ProcessHandle> retiring = new HashSet<>();
     private long sequence;
     private boolean closed;
 
@@ -72,17 +73,44 @@ public final class ScriptHost implements AutoCloseable {
         }
         var resource = ScriptHost.class.getResourceAsStream("script-host.mjs");
         if (resource == null) throw new IOException("Missing script host");
-        Path file = Files.createTempFile("veto-script-host-", ".mjs");
-        hostFile = file;
+        Process started;
         try (resource) {
-            Files.copy(resource, file, StandardCopyOption.REPLACE_EXISTING);
+            Path file = Files.createTempFile("veto-script-host-", ".mjs");
+            hostFile = file;
+            try {
+                Files.copy(resource, file, StandardCopyOption.REPLACE_EXISTING);
+                var builder =
+                        new ProcessBuilder(
+                                node.toString(), "--experimental-vm-modules", file.toString());
+                builder.environment().clear();
+                started = builder.start();
+                process = started;
+            } catch (Throwable failure) {
+                try {
+                    Files.deleteIfExists(file);
+                    hostFile = null;
+                } catch (Throwable cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
         }
-        var builder =
-                new ProcessBuilder(node.toString(), "--experimental-vm-modules", file.toString());
-        builder.environment().clear();
-        builder.redirectError(ProcessBuilder.Redirect.DISCARD);
-        var started = builder.start();
-        process = started;
+        // Plugin stderr may contain credentials. Report its size, never its payload.
+        Thread.ofVirtual()
+                .name("script-host-stderr")
+                .start(
+                        () -> {
+                            try (var stream = started.getErrorStream()) {
+                                long bytes = stream.transferTo(OutputStream.nullOutputStream());
+                                if (bytes > 0)
+                                    log.log(
+                                            Level.DEBUG,
+                                            "Script host emitted {0} bytes on stderr",
+                                            bytes);
+                            } catch (IOException failure) {
+                                log.log(Level.DEBUG, "Script host stderr closed during retirement");
+                            }
+                        });
         started.onExit().thenRun(this::failAll);
     }
 
@@ -169,30 +197,51 @@ public final class ScriptHost implements AutoCloseable {
     public void close() {
         lock.lock();
         try {
-            if (closed) return;
+            if (closed && process == null && hostFile == null) return;
             closed = true;
             registrations.clear();
             var current = process;
-            if (current != null) terminate(current);
+            if (current != null) {
+                terminate(current);
+                process = null;
+            }
             var file = hostFile;
-            if (file != null)
-                try {
-                    Files.deleteIfExists(file);
-                } catch (IOException ignored) {
-                }
+            if (file != null) {
+                Files.deleteIfExists(file);
+                hostFile = null;
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Script host cleanup failed", failure);
         } finally {
             lock.unlock();
         }
     }
 
-    private static void terminate(@NonNull Process worker) {
-        worker.descendants().forEach(ProcessHandle::destroyForcibly);
-        worker.destroyForcibly();
+    /** Keep the snapshot for a retry if the worker exits before its descendants. */
+    private void terminate(@NonNull Process worker) throws IOException {
+        retiring.addAll(worker.descendants().toList());
+        for (var child : retiring) if (child.isAlive()) child.destroyForcibly();
+        if (worker.isAlive()) worker.destroyForcibly();
+        retiring.add(worker.toHandle());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        boolean interrupted = false;
         try {
-            worker.getInputStream().close();
-            worker.getOutputStream().close();
-        } catch (IOException ignored) {
+            while (!retiring.isEmpty()) {
+                retiring.removeIf(handle -> !handle.isAlive());
+                if (retiring.isEmpty()) break;
+                if (deadline - System.nanoTime() <= 0)
+                    throw new IOException("Script host process tree did not retire");
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException again) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
+        worker.getInputStream().close();
+        worker.getOutputStream().close();
     }
 
     private @NonNull JsonNode exchange(@NonNull String method, @NonNull JsonNode params)
@@ -261,9 +310,14 @@ public final class ScriptHost implements AutoCloseable {
                             e.getClass().getSimpleName());
                     // Abort transport I/O before waiting for its worker to exit. Lifecycle cleanup
                     // is queued separately and may be waiting for this startup hook to return.
-                    terminate(worker);
-                    failures = drainFailures();
-                    future.cancel(true);
+                    try {
+                        terminate(worker);
+                    } catch (Throwable cleanup) {
+                        e.addSuppressed(cleanup);
+                    } finally {
+                        failures = drainFailures();
+                        future.cancel(true);
+                    }
                     if (e instanceof InterruptedException interrupted) throw interrupted;
                     throw new IOException("Plugin invocation failed", e);
                 }

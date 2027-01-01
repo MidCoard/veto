@@ -9,6 +9,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
@@ -79,6 +82,69 @@ class TaskEventsTest {
         verify(host).publish(eq(scope.sessionScope()), eq("task_removed"), any());
         verify(host, never()).publish(eq(scope.sessionScope()), eq("task_exited"), any());
         events.close();
+    }
+
+    @Test
+    void blockedObservationDoesNotSerializeAnotherUser() throws Exception {
+        var first = new Scope.AgentScope(new UUID(0, 1), UUID.randomUUID().toString(), "agent");
+        var other = new Scope.AgentScope(new UUID(0, 2), UUID.randomUUID().toString(), "agent");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var events =
+                new TaskEvents(
+                        mock(PluginHost.class),
+                        (owner, task, cause) -> {
+                            if (!owner.equals(first.userId())) return;
+                            entered.countDown();
+                            try {
+                                if (!release.await(2, TimeUnit.SECONDS))
+                                    throw new AssertionError("Observation remained blocked");
+                            } catch (InterruptedException failure) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(failure);
+                            }
+                        });
+        var one =
+                new FutureTask<Void>(
+                        () -> {
+                            emitStart(events, first);
+                            return null;
+                        });
+        var two =
+                new FutureTask<Void>(
+                        () -> {
+                            emitStart(events, other);
+                            return null;
+                        });
+        Thread worker = Thread.startVirtualThread(one);
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            Thread.startVirtualThread(two);
+            two.get(2, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            worker.join(2000);
+            events.close();
+        }
+        one.get(2, TimeUnit.SECONDS);
+    }
+
+    private static void emitStart(@NonNull TaskEvents events, Scope.@NonNull AgentScope scope) {
+        var task =
+                new TaskInfo(
+                        "bg-1",
+                        scope.agent(),
+                        "program",
+                        "workspace",
+                        Instant.now(),
+                        true,
+                        null,
+                        1,
+                        null,
+                        UUID.fromString(scope.session()),
+                        UUID.randomUUID());
+        events.changed(
+                scope, task, BackgroundTasks.ExitCause.NATURAL, BackgroundTasks.Change.STARTED);
     }
 
     @Test

@@ -31,6 +31,10 @@ public enum VetoOption {
     ACCEPT_COMMAND_ONCE,
     ACCEPT_COMMAND_AS_SESSION_RULE,
 
+    SAVE_TEMPORARY,
+    SAVE_PERMANENT,
+    DECLINE_IMPORT,
+
     ACCEPT_GENERIC,
     ACCEPT_GENERIC_LIKE_THIS,
     GENERIC_DECLINE,
@@ -61,6 +65,7 @@ public enum VetoOption {
     public boolean isRefusal() {
         return this == READ_DECLINE
                 || this == ABORT_WRITE
+                || this == REREAD
                 || this == BLOCK
                 || this == EXEC_DECLINE
                 || this == GENERIC_DECLINE

@@ -3,7 +3,6 @@ package top.focess.veto.controller;
 import jakarta.validation.Valid;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -18,6 +17,7 @@ import top.focess.veto.agent.RecordUsage;
 import top.focess.veto.agent.SessionAgentRegistry;
 import top.focess.veto.agent.TurnRecord;
 import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
+import top.focess.veto.agent.workspace.WorkspaceBinding;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.contract.Frame;
 import top.focess.veto.controller.dto.*;
@@ -69,11 +69,10 @@ public class SessionController {
         this.workspaceAdmission = workspaceAdmission;
     }
 
-    /** Lists the current user's sessions; empty when not logged in. */
+    /** Lists the current user's sessions. */
     @GetMapping
     public @NonNull List<SessionResponse> list() {
-        UUID userId = vault.currentUser();
-        if (userId == null) return List.of();
+        UUID userId = RequestAuthorization.requireUserId(vault);
         return service.listSessions(userId).stream()
                 .map(session -> response(userId, session))
                 .toList();
@@ -82,19 +81,24 @@ public class SessionController {
     /**
      * Creates a session from a pattern, declaring its workspace roots.
      *
-     * @param body {@code pattern} and {@code workspaceRoots} (a nonempty list) are both required;
-     *     {@code pluginIds} is required and may be empty; {@code name} is optional. {@code
-     *     currentWorkspaceRootIndex} selects the root used for relative paths and process execution
-     *     and defaults to zero.
+     * @param body {@code pattern} and {@code workspaceRoots} (empty only without a workspace) are
+     *     both required; {@code pluginIds} is required and may be empty; {@code name} is optional.
+     *     {@code currentWorkspaceRootIndex} selects the root used for relative paths and process
+     *     execution and defaults to zero.
      */
     @PostMapping
     @SuppressWarnings(
             "JvmTaintAnalysis") // SessionService validates every root as normalized absolute input.
     public @NonNull SessionResponse create(@RequestBody @Valid @NonNull CreateSessionRequest body) {
-        UUID userId = vault.currentUser();
-        if (userId == null) throw new IllegalStateException(Msg.get("error.auth.notLoggedIn"));
+        UUID userId = RequestAuthorization.requireUserId(vault);
         String pattern = body.pattern();
         var roots = body.workspaceRoots();
+        if (roots.isEmpty() != workspaceAdmission.workspaceDisabled())
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    roots.isEmpty()
+                            ? "Workspace roots are required"
+                            : "Workspace access is disabled");
         Integer rootIndex = body.currentWorkspaceRootIndex();
         var created =
                 service.createSession(
@@ -112,11 +116,11 @@ public class SessionController {
             @NonNull UUID userId, @NonNull SessionEntity session) {
         var roots = session.getWorkspaceRoots();
         String rendered = null;
-        if (roots != null && !roots.isBlank()) {
+        if (!workspaceAdmission.workspaceDisabled()
+                && WorkspaceBinding.of(roots) == WorkspaceBinding.EXPLICIT) {
             try {
                 rendered =
-                        Arrays.stream(roots.split(","))
-                                .map(String::trim)
+                        WorkspaceBinding.explicitRoots(roots).stream()
                                 .map(root -> workspaceAdmission.toClientPath(userId, Path.of(root)))
                                 .collect(Collectors.joining(","));
             } catch (IllegalArgumentException | IllegalStateException unavailable) {
@@ -131,13 +135,7 @@ public class SessionController {
      */
     @DeleteMapping("/{sessionId}")
     public @NonNull ResponseEntity<?> delete(@PathVariable @NonNull String sessionId) {
-        UUID userId = vault.currentUser();
-        if (userId == null) {
-            return ResponseEntity.status(401)
-                    .body(
-                            new StatusMessageResponse(
-                                    "error", Msg.get("error.auth.notAuthenticated")));
-        }
+        UUID userId = RequestAuthorization.requireUserId(vault);
         if (!service.delete(userId, sessionId)) {
             throw new ResponseStatusException(
                     HttpStatus.NOT_FOUND, Msg.get("error.session.notFound", sessionId));
@@ -146,19 +144,19 @@ public class SessionController {
     }
 
     /**
-     * GET /api/sessions/{name}/history - the session's durable turn log (the {@code turn_records}
-     * table), ordered by turn number. Same {turnNumber, type, payload} shape as the history array
-     * in the prompt response, but available for past/inactive sessions too. Payload contents vary
-     * by turn type (see {@link TurnRecord} factories): USER_PROMPT {content}, ASSISTANT_THOUGHT
-     * {response} (raw veto_pulse JSON string), ASSISTANT_RESPONSE {content}, TOOL_CALL {call_id,
-     * tool_name, args, native_state?, model_call_id?}, TOOL_RESPONSE {call_id, content, success,
-     * status, format, presentation, llmUsage?, errorCode?, approval?}.
+     * GET /api/sessions/{sessionId}/history - the session's durable turn log (the {@code
+     * turn_records} table), ordered by turn number. Same {turnNumber, type, payload} shape as the
+     * history array in the prompt response, but available for past/inactive sessions too. Payload
+     * contents vary by turn type (see {@link TurnRecord} factories): USER_PROMPT {content},
+     * ASSISTANT_THOUGHT {response} (raw veto_pulse JSON string), ASSISTANT_RESPONSE {content},
+     * TOOL_CALL {call_id, tool_name, args, native_state?, model_call_id?}, TOOL_RESPONSE {call_id,
+     * content, success, status, format, presentation, llmUsage?, errorCode?, approval?}.
      */
-    @GetMapping(value = "/{name}/history", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = "/{sessionId}/history", produces = MediaType.APPLICATION_JSON_VALUE)
     // Turn payloads intentionally preserve code and model text; Jackson supplies JSON encoding.
     @SuppressWarnings("JvmTaintAnalysis")
-    public @NonNull ResponseEntity<?> history(@PathVariable @NonNull String name) {
-        SessionEntity session = requireOwnedSession(name);
+    public @NonNull ResponseEntity<?> history(@PathVariable @NonNull String sessionId) {
+        SessionEntity session = requireOwnedSession(sessionId);
         String agentId = session.getPrimaryAgentId();
         List<HistoryTurnResponse> turns = new ArrayList<>();
         // The conversation ledger has no agent IDs; keep child streams in /records only.
@@ -185,19 +183,20 @@ public class SessionController {
      * The complete records view for veto-ui. It retains the append-only trace while annotating each
      * agent stream with the effective state produced by its REWIND directives.
      */
-    @GetMapping(value = "/{name}/records", produces = MediaType.APPLICATION_JSON_VALUE)
-    public @NonNull ResponseEntity<?> records(@PathVariable @NonNull String name) {
-        SessionEntity session = requireOwnedSession(name);
+    @GetMapping(value = "/{sessionId}/records", produces = MediaType.APPLICATION_JSON_VALUE)
+    public @NonNull ResponseEntity<?> records(@PathVariable @NonNull String sessionId) {
+        SessionEntity session = requireOwnedSession(sessionId);
         return ResponseEntity.ok(
-                recordService.load(session.getId(), name, session.getToolResultPresentation()));
+                recordService.load(
+                        session.getId(), session.getName(), session.getToolResultPresentation()));
     }
 
     /**
      * Authoritative live execution state for reconnecting clients; absent agents are not running.
      */
-    @GetMapping("/{name}/execution")
-    public @NonNull List<ExecutionState> execution(@PathVariable @NonNull String name) {
-        SessionEntity session = requireOwnedSession(name);
+    @GetMapping("/{sessionId}/execution")
+    public @NonNull List<ExecutionState> execution(@PathVariable @NonNull String sessionId) {
+        SessionEntity session = requireOwnedSession(sessionId);
         return agentRegistry.agents(UUID.fromString(session.getId())).stream()
                 .map(
                         entry ->
@@ -210,28 +209,24 @@ public class SessionController {
     public record ExecutionState(@NonNull String agentId, boolean busy) {}
 
     /** Complete session roster, with live state overlaid on durable agent identities. */
-    @GetMapping("/{name}/agents")
+    @GetMapping("/{sessionId}/agents")
     public @NonNull List<SessionAgentRegistry.@NonNull AgentSummary> agents(
-            @PathVariable @NonNull String name) {
-        SessionEntity session = requireOwnedSession(name);
+            @PathVariable @NonNull String sessionId) {
+        SessionEntity session = requireOwnedSession(sessionId);
         return agentRegistry.records(UUID.fromString(session.getId()));
     }
 
     /** Shows preserved plugin pins, including packages missing after a backend restart. */
-    @GetMapping("/{name}/plugins")
+    @GetMapping("/{sessionId}/plugins")
     public @NonNull List<SessionPlugins.BoundPluginStatus> plugins(
-            @PathVariable @NonNull String name) {
-        SessionEntity session = requireOwnedSession(name);
+            @PathVariable @NonNull String sessionId) {
+        SessionEntity session = requireOwnedSession(sessionId);
         return sessionPlugins.status(session.getId());
     }
 
-    private @NonNull SessionEntity requireOwnedSession(@NonNull String name) {
-        UUID userId = vault.currentUser();
-        if (userId == null) {
-            throw new ResponseStatusException(
-                    HttpStatus.UNAUTHORIZED, Msg.get("error.auth.notAuthenticated"));
-        }
-        return service.findByName(name, userId)
+    private @NonNull SessionEntity requireOwnedSession(@NonNull String sessionId) {
+        UUID userId = RequestAuthorization.requireUserId(vault);
+        return service.findOwned(sessionId, userId)
                 .orElseThrow(
                         () ->
                                 new ResponseStatusException(

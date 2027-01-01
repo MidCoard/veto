@@ -59,6 +59,7 @@ import top.focess.veto.builtin.skills.SkillRuntime;
         errorsAndEdgeCases =
                 """
                 `skillName` is case-sensitive; copy it from "## Available skills" rather than guessing. \
+                Duplicate names are withheld until renamed or removed (SKILL_NAME_CONFLICT). \
                 Loading a skill does not execute anything; it only provides instructions.\
                 """,
         security =

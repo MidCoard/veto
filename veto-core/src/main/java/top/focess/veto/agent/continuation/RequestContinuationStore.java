@@ -28,7 +28,10 @@ public class RequestContinuationStore {
     /** Deletes every continuation row belonging to the session. */
     @Transactional
     public void deleteSession(@NonNull String session) {
-        repository.deleteByIdStartingWith(UUID.fromString(session) + ":");
+        String sessionId = UUID.fromString(session).toString();
+        if (repository.lockSession(sessionId).isPresent()) {
+            repository.deleteByIdStartingWith(sessionId + ":");
+        }
     }
 
     private static @NonNull String key(
@@ -58,6 +61,8 @@ public class RequestContinuationStore {
             Long grantedCalls) {
         if (calls < 0 || (grantedCalls != null && grantedCalls < -1))
             throw new IllegalArgumentException("Invalid request checkpoint");
+        if (repository.lockSession(session.toString()).isEmpty())
+            throw new IllegalStateException("Continuation session does not exist");
         String id = key(session, agent, request);
         var previous = repository.findById(id).orElse(null);
         if (previous != null) {
@@ -77,7 +82,7 @@ public class RequestContinuationStore {
     }
 
     /** Loads the committed checkpoint for one session/agent/request, if any. */
-    @Transactional
+    @Transactional(readOnly = true)
     public @NonNull Optional<Checkpoint> load(
             @NonNull UUID session, @NonNull String agent, @NonNull String request) {
         return repository

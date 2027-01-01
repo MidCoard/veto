@@ -23,7 +23,7 @@ import top.focess.veto.plugin.runtime.*;
 
 /** Session-authorized frontend code and actions; separate from model tools and history. */
 @RestController
-@RequestMapping("/api/sessions/{name}/plugin-frontend")
+@RequestMapping("/api/sessions/{sessionId}/plugin-frontend")
 public final class PluginFrontendController {
     private final @NonNull RequestAuthorization authorization;
     private final @NonNull SessionRepository sessions;
@@ -62,13 +62,12 @@ public final class PluginFrontendController {
             @NonNull String action,
             @NonNull JsonNode arguments) {}
 
-    private @NonNull SessionEntity session(@NonNull String name) {
-        return sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-                        name, authorization.requireUserId())
+    private @NonNull SessionEntity session(@NonNull String sessionId) {
+        return sessions.findByIdAndUserId(sessionId, authorization.requireUserId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
     }
 
-    private @NonNull List<String> ids(@NonNull SessionEntity session) {
+    private @NonNull List<@NonNull String> ids(@NonNull SessionEntity session) {
         return selected.status(session.getId()).stream()
                 .filter(SessionPlugins.BoundPluginStatus::available)
                 .map(SessionPlugins.BoundPluginStatus::id)
@@ -79,14 +78,15 @@ public final class PluginFrontendController {
     @GetMapping
     // WHY: registry plugin handles are borrowed; PluginManager owns their lifetime.
     @SuppressWarnings("resource")
-    public @NonNull ResponseEntity<List<Module>> list(@PathVariable @NonNull String name) {
-        var ids = ids(session(name));
+    public @NonNull ResponseEntity<List<Module>> list(@PathVariable @NonNull String sessionId) {
+        var ids = ids(session(sessionId));
         var publication = plugins.registry();
+        var canonicalIds = ids.stream().map(publication::canonicalId).toList();
         var modules =
                 publication.entries(StandardContributionPoints.FRONTEND).stream()
                         .filter(
                                 e ->
-                                        ids.contains(e.source().namespace())
+                                        canonicalIds.contains(e.source().namespace())
                                                 && publication
                                                                 .plugin(e.source().namespace())
                                                                 .state()
@@ -96,7 +96,7 @@ public final class PluginFrontendController {
                                         new Module(
                                                 e.id().value(),
                                                 e.source().namespace(),
-                                                1,
+                                                2,
                                                 e.implementation().module(),
                                                 toolNames(publication, e.source().namespace())))
                         .toList();
@@ -121,8 +121,8 @@ public final class PluginFrontendController {
     // WHY: Jackson may omit fields despite @NonNull; registry handles remain PluginManager-owned.
     @SuppressWarnings({"ConstantValue", "resource"})
     public @NonNull ResponseEntity<JsonNode> act(
-            @PathVariable @NonNull String name, @RequestBody @NonNull ActionRequest request) {
-        var session = session(name);
+            @PathVariable @NonNull String sessionId, @RequestBody @NonNull ActionRequest request) {
+        var session = session(sessionId);
         var ids = ids(session);
         if (request.moduleId() == null
                 || request.moduleId().length() > 256
@@ -136,12 +136,14 @@ public final class PluginFrontendController {
         if (agents.records(UUID.fromString(session.getId())).stream()
                 .noneMatch(agent -> agent.id().equals(request.agentId())))
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        if (ids.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         var publication = plugins.registry();
+        var canonicalIds = ids.stream().map(publication::canonicalId).toList();
         var entry =
                 publication.entries(StandardContributionPoints.FRONTEND).stream()
                         .filter(
                                 e ->
-                                        ids.contains(e.source().namespace())
+                                        canonicalIds.contains(e.source().namespace())
                                                 && e.id().value().equals(request.moduleId()))
                         .findFirst()
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));

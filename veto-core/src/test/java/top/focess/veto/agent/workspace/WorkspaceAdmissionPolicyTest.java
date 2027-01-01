@@ -1,7 +1,9 @@
 package top.focess.veto.agent.workspace;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 import java.nio.file.Path;
@@ -15,10 +17,47 @@ import top.focess.veto.agent.screening.DeployerPolicy;
 import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSet;
 import top.focess.veto.agent.screening.ProtectedSetResolver;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.security.HostPathInput;
 import top.focess.veto.vault.TestUsers;
 
 class WorkspaceAdmissionPolicyTest {
+
+    @Test
+    void workspaceAccessFollowsTheDeploymentRatherThanTheClient(@TempDir @NonNull Path root)
+            throws Exception {
+        var config = new DeployerPolicyConfiguration();
+        var policy = new WorkspaceAdmissionPolicy(config, emptyProtection(), TestUsers.registry());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> policy.validateRoots(TestUsers.ALICE, List.of()));
+        config.setAllowedCapabilities(Set.of(ToolCapability.USER_INTERACTION));
+        assertEquals(List.of(), policy.validateRoots(TestUsers.ALICE, List.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> policy.validateRoots(TestUsers.ALICE, List.of(root.toString())));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> policy.fromClientPath(TestUsers.ALICE, root.toString()));
+        var unmounted = Workspace.unmounted();
+        assertEquals(List.of(), unmounted.hostRoots());
+        assertEquals(
+                Resolution.outOfScope(null),
+                unmounted.pathResolver().resolveToHost(root.toString()));
+        assertThrows(IllegalStateException.class, unmounted::currentHostRoot);
+        assertThrows(IllegalStateException.class, unmounted.pathResolver()::operationalRoot);
+        config.setAllowedCapabilities(Set.of(ToolCapability.WORKSPACE_READ));
+        assertEquals(
+                List.of(root.toRealPath()),
+                policy.validateRoots(TestUsers.ALICE, List.of(root.toString())));
+        assertFalse(policy.browsingDisabled());
+        assertTrue(policy.creationDisabled());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        policy.validateRoots(
+                                TestUsers.ALICE, List.of(root.resolve("absent").toString())));
+    }
 
     @Test
     void sandboxedAcceptsOnlyConfiguredMountDescendants(@TempDir @NonNull Path tempDir) {

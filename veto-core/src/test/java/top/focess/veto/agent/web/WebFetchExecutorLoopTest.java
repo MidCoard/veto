@@ -410,7 +410,7 @@ class WebFetchExecutorLoopTest {
                         "web_search",
                         "web_fetch",
                         "create_group",
-                        "create_node",
+                        "create_task",
                         "post_message",
                         "ask_user",
                         "mcp_remote",

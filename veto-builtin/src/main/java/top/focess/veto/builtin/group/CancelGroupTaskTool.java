@@ -36,7 +36,7 @@ import top.focess.veto.api.agent.tool.ToolResultFormat;
                 """,
         errorsAndEdgeCases =
                 """
-                Unknown or already successful tasks fail (failure, REQUEST_REJECTED). Cancelled tasks are \
+                Unknown, interrupted or already successful tasks fail (failure, REQUEST_REJECTED). Cancelled tasks are \
                 idempotent. Cancellation does not undo completed side effects or satisfy dependencies.\
                 """,
         security =

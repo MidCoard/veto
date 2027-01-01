@@ -1,10 +1,9 @@
 package top.focess.veto.agent.workspace;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.jspecify.annotations.NonNull;
+import top.focess.veto.security.HostPathInput;
 
 /**
  * Resolves agent paths to host paths (VIRTUAL: virtual-under-`/` by root prefix; REAL: canonicalize
@@ -38,17 +37,21 @@ public class PathResolver {
 
     /** Resolves an agent path to a host path + which root, or out-of-scope. */
     public @NonNull Resolution resolveToHost(@NonNull String agentPath) {
-        if (agentPath.isBlank()) {
+        if (roots.isEmpty() || agentPath.isBlank()) {
             return Resolution.outOfScope(null);
         }
-        if (pathMode == PathMode.VIRTUAL) {
-            return resolveVirtual(agentPath);
+        try {
+            return pathMode == PathMode.VIRTUAL
+                    ? resolveVirtual(agentPath)
+                    : resolveReal(agentPath);
+        } catch (IllegalArgumentException | SecurityException unavailable) {
+            return Resolution.outOfScope(null);
         }
-        return resolveReal(agentPath);
     }
 
     /** The current operational root's host path (for relative-path resolution). */
     public @NonNull Path operationalRoot() {
+        if (roots.isEmpty()) throw new IllegalStateException("No workspace is mounted");
         return roots.get(currentRootIndex).hostPath();
     }
 
@@ -66,18 +69,20 @@ public class PathResolver {
                     // Canonicalize (.. + symlink traversal) and re-classify against the matched
                     // root: a virtual path that traverses out of its own root escapes the
                     // workspace.
-                    return classifyAgainstRoot(canonicalize(host), i);
+                    return classifyAgainstRoot(
+                            HostPathInput.canonicalForCreation(host, "agent path"), i);
                 }
             }
             return Resolution.outOfScope(null);
         }
         // relative → operational root
         Path host = operationalRoot().resolve(agentPath).normalize();
-        return classifyAgainstRoot(canonicalize(host), currentRootIndex);
+        return classifyAgainstRoot(
+                HostPathInput.canonicalForCreation(host, "agent path"), currentRootIndex);
     }
 
     private @NonNull Resolution resolveReal(@NonNull String agentPath) {
-        Path candidate = canonicalize(Path.of(agentPath).toAbsolutePath().normalize());
+        Path candidate = HostPathInput.canonicalForCreation(Path.of(agentPath), "agent path");
         for (int i = 0; i < roots.size(); i++) {
             Path rootHost = roots.get(i).hostPath();
             if (candidate.startsWith(rootHost)) {
@@ -85,64 +90,6 @@ public class PathResolver {
             }
         }
         return Resolution.outOfScope(candidate);
-    }
-
-    /**
-     * Canonicalizes a host path: resolves {@code ..} and symlinks to their real target so an
-     * outward escape is visible to the {@code startsWith(root)} check. This is the "resolve →
-     * classify against roots" canonicalization step applied uniformly in VIRTUAL and REAL modes.
-     *
-     * <p>The subtlety is the common write/create case: the agent targets a <i>non-existent</i> path
-     * that runs <i>through</i> an existing outward symlink (e.g. {@code /root/escape-link/newfile}
-     * where {@code escape-link} → an outside directory and {@code newfile} is absent). A naive
-     * {@code toRealPath()} of the whole path throws {@link IOException} because the final component
-     * is absent, and a pure-lexical fallback ({@code toAbsolutePath().normalize()}) cannot resolve
-     * the symlink — leaving it invisible, so {@code startsWith(root)} is true and the path is
-     * falsely classified in-scope. A subsequent write then lands outside all roots.
-     *
-     * <p>To close that, canonicalize the <i>existing prefix</i> component-by-component: (1) if the
-     * path itself exists, {@code toRealPath()} resolves everything in one shot; (2) otherwise walk
-     * up to the deepest existing ancestor, {@code toRealPath()} <i>that</i> (which succeeds and
-     * resolves any symlink in the existing prefix), then re-append the non-existent tail and {@code
-     * normalize()}; (3) if {@code toRealPath()} of the ancestor still throws, fall back to a
-     * lexical canonicalization of ancestor + tail — safe because a totally-non-existent prefix has
-     * no symlink to exploit.
-     */
-    private @NonNull Path canonicalize(@NonNull Path host) {
-        // (1) Fast path: the path itself exists → toRealPath() resolves all symlinks and '..' in
-        // one shot (also catches '..' escapes that normalize() would keep lexically under a root).
-        if (Files.exists(host)) {
-            try {
-                return host.toRealPath();
-            } catch (IOException e) {
-                return host.toAbsolutePath().normalize();
-            }
-        }
-        // (2) Non-existent target (write/create case): walk up to the deepest EXISTING ancestor and
-        // canonicalize IT, so an outward symlink in the existing prefix (e.g. escape-link →
-        // outside)
-        // is resolved before the tail is re-appended.
-        Path absolute = host.toAbsolutePath();
-        Path existingAncestor = absolute;
-        while (existingAncestor != null && !Files.exists(existingAncestor)) {
-            existingAncestor = existingAncestor.getParent();
-        }
-        if (existingAncestor == null) {
-            // Entirely non-existent prefix (no ancestor exists, not even the FS root): no symlink
-            // to
-            // exploit, so a purely lexical canonicalization is safe.
-            return absolute.normalize();
-        }
-        Path canonicalAncestor;
-        try {
-            canonicalAncestor = existingAncestor.toRealPath();
-        } catch (IOException e) {
-            // (3) Ancestor exists per Files.exists but the FS can't fully resolve it (race /
-            // permissions): lexical fallback of ancestor + tail is the best we can do.
-            return absolute.normalize();
-        }
-        Path tail = existingAncestor.relativize(absolute);
-        return canonicalAncestor.resolve(tail).normalize();
     }
 
     /**

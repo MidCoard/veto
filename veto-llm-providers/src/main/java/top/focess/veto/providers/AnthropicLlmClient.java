@@ -152,7 +152,7 @@ final class AnthropicLlmClient implements LlmClient {
                         .collect(Collectors.joining("\n"))
                         .strip();
 
-        String stop = message.stopReason().map(Object::toString).orElse("");
+        String stop = message.stopReason().map(reason -> reason.asString()).orElse("");
         // Schema correction cannot repair an exhausted output/context budget or resume
         // a provider-side paused turn. Surface the failure without repeating the request.
         if (Set.of("max_tokens", "model_context_window_exceeded", "pause_turn").contains(stop))
@@ -210,19 +210,11 @@ final class AnthropicLlmClient implements LlmClient {
 
     private static @NonNull List<NativeToolState> nativeStates(
             @NonNull Message message, @NonNull String model) throws Exception {
-        var segments = new ArrayList<List<ContentBlockParam>>();
-        var pending = new ArrayList<ContentBlockParam>();
-        for (var block : message.content()) {
-            pending.add(block.toParam());
-            if (block.isToolUse()) {
-                segments.add(new ArrayList<>(pending));
-                pending.clear();
-            }
-        }
-        if (!segments.isEmpty()) segments.getLast().addAll(pending);
+        var segments = new NativeToolResponses.Segments<ContentBlockParam>();
+        for (var block : message.content()) segments.add(block.toParam(), block.isToolUse());
         var result = new ArrayList<NativeToolState>();
         String batch = UUID.randomUUID().toString();
-        for (var segment : segments)
+        for (var segment : segments.finish())
             result.add(
                     new NativeToolState(
                             "ANTHROPIC",
@@ -384,18 +376,20 @@ final class AnthropicLlmClient implements LlmClient {
         return sb.toString().strip();
     }
 
-    /** Parses a tool-call args JSON string into the SDK's input param; empty input on bad JSON. */
+    /**
+     * Parses a tool-call args JSON string into the SDK's input param; reject malformed arguments.
+     */
     private ToolUseBlockParam.@NonNull Input toolInputParam(String toolArgs) {
         ToolUseBlockParam.Input.Builder input = ToolUseBlockParam.Input.builder();
         if (toolArgs != null && !toolArgs.isBlank()) {
             try {
+                var node = NativeToolResponses.arguments(objectMapper, toolArgs);
                 Map<String, Object> args =
-                        objectMapper.readValue(toolArgs, new TypeReference<>() {});
+                        objectMapper.convertValue(node, new TypeReference<>() {});
                 args.forEach((k, v) -> input.putAdditionalProperty(k, JsonValue.from(v)));
-            } catch (Exception e) {
-                log.debug(
-                        "AnthropicLlmClient: unparseable tool args, sending empty input: {}",
-                        toolArgs);
+            } catch (RuntimeException invalid) {
+                throw new ModelSchemaException(
+                        "Anthropic tool arguments must be a valid JSON object");
             }
         }
         return input.build();

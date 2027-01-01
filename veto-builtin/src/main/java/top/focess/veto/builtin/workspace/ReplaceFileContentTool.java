@@ -1,6 +1,8 @@
 package top.focess.veto.builtin.workspace;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.NoSuchFileException;
 import org.jspecify.annotations.NonNull;
@@ -64,7 +66,7 @@ import top.focess.veto.api.agent.tool.WorkspaceWriteTool;
                 startLine must be at least 1 and endLine must be at least startLine.`, `Invalid arguments: \
                 the line range is outside the file.`, or `Invalid arguments: targetContent must not be \
                 empty.` (`INVALID_ARGUMENTS`) or `File too large: the replacement exceeds 16 MiB (16,777,216 \
-                bytes).` (`FILE_TOO_LARGE`). - Match failure (failure): `Target not found: the selected range \
+                bytes).` (`FILE_TOO_LARGE`). Invalid UTF-8 (`INVALID_UTF8`) leaves the file unchanged. - Match failure (failure): `Target not found: the selected range \
                 does not contain targetContent.` (`TARGET_NOT_FOUND`) or `Target not unique: the selected \
                 range contains targetContent more than once.` (`TARGET_NOT_UNIQUE`). The file remains \
                 unchanged. - Update failure (failure, `IO_ERROR`): `I/O error: cannot update file \
@@ -153,7 +155,17 @@ public final class ReplaceFileContentTool extends WorkspaceWriteTool<ReplaceFile
                     return ToolErrors.failure(
                             ToolErrorCode.WORKSPACE.FILE_TOO_LARGE,
                             "File too large: the file exceeds 16 MiB (16,777,216 bytes).");
-                content = new String(bytes, StandardCharsets.UTF_8);
+                try {
+                    content =
+                            StandardCharsets.UTF_8
+                                    .newDecoder()
+                                    .decode(ByteBuffer.wrap(bytes))
+                                    .toString();
+                } catch (CharacterCodingException invalid) {
+                    return ToolErrors.failure(
+                            ToolErrorCode.VALIDATION.INVALID_UTF8,
+                            "Invalid UTF-8: " + args.absolutePath());
+                }
             }
             int start = lineStart(content, args.startLine());
             int end = lineEnd(content, args.endLine());

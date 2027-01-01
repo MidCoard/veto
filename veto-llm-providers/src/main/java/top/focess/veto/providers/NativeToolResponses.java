@@ -24,6 +24,26 @@ final class NativeToolResponses {
 
     record Call(@NonNull String name, @NonNull JsonNode args, String id) {}
 
+    /** Retain provider blocks through each call, attaching trailing blocks to the last call. */
+    static final class Segments<T> {
+        private final @NonNull List<List<T>> calls = new ArrayList<>();
+        private @NonNull List<T> pending = new ArrayList<>();
+
+        void add(T block, boolean completesCall) {
+            pending.add(block);
+            if (completesCall) {
+                calls.add(pending);
+                pending = new ArrayList<>();
+            }
+        }
+
+        @NonNull List<List<T>> finish() {
+            if (!calls.isEmpty()) calls.getLast().addAll(pending);
+            pending.clear();
+            return calls;
+        }
+    }
+
     static boolean enabled(@NonNull VetoRequest request) {
         return request.nativeToolsEnabled() && !request.tools().isEmpty();
     }

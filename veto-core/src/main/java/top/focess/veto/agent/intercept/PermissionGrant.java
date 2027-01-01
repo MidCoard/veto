@@ -68,9 +68,9 @@ public sealed interface PermissionGrant
      * Read grant: matches future calls of the SAME read tool (e.g. a grant created from a {@code
      * list_dir} call covers only later {@code list_dir} calls - it does NOT leak to {@code
      * view_file}/{@code grep_search}) whose canonical file path is under {@link #directoryPrefix}.
-     * Flag-shape is a positional list of present flag names (order is significant; presence-only,
-     * values wildcarded). The field is named {@code toolFamily} for record compatibility but
-     * carries the exact tool name - like-this scopes by tool + directory subtree, not by family.
+     * Flag shape is the sorted, unique list of present flag names (presence-only, values
+     * wildcarded). The field is named {@code toolFamily} for record compatibility but carries the
+     * exact tool name - like-this scopes by tool + directory subtree, not by family.
      */
     record ReadGrant(
             @NonNull String toolFamily,

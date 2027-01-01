@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.credentials.VaultAccess;
 import top.focess.veto.api.event.*;
+import top.focess.veto.api.llm.LlmOptions.Invocation;
 import top.focess.veto.api.plugin.*;
 import top.focess.veto.api.plugin.contract.*;
 import top.focess.veto.secret.references.SecretCandidateStore;
@@ -18,12 +19,12 @@ public final class SecretProtectionPlugin extends VetoPlugin {
 
     private final @NonNull SecretCandidateStore candidates;
 
-    private ScheduledExecutorService expiry;
+    private volatile ScheduledExecutorService expiry;
 
     /** Constructs the plugin with host-granted import access and its complete contributions. */
     public SecretProtectionPlugin(
             @NonNull PluginContext context, JsonValue.@NonNull ObjectValue configuration) {
-        if (!Set.of("modelPath").containsAll(configuration.values().keySet()))
+        if (!Set.of("modelPath", "invocation").containsAll(configuration.values().keySet()))
             throw new IllegalArgumentException("Unsupported configuration");
         var configuredPath = configuration.values().get("modelPath");
         String modelPath = SecretAgent.DEFAULT_MODEL_PATH;
@@ -32,6 +33,16 @@ public final class SecretProtectionPlugin extends VetoPlugin {
                 throw new IllegalArgumentException("modelPath must be a nonblank local model path");
             modelPath = path.value();
         }
+        var configuredInvocation = configuration.values().get("invocation");
+        var invocation = Invocation.LOCAL_NATIVE;
+        if (configuredInvocation != null) {
+            if (!(configuredInvocation instanceof JsonValue.StringValue requested))
+                throw new IllegalArgumentException("invocation must name a model profile");
+            if (requested.value().equals(Invocation.STANDARD.name()))
+                invocation = Invocation.STANDARD;
+            else if (!requested.value().equals(Invocation.LOCAL_NATIVE.name()))
+                throw new IllegalArgumentException("Unknown invocation profile");
+        }
         candidates = new SecretCandidateStore();
         var vault =
                 context.service(VaultAccess.class)
@@ -39,7 +50,15 @@ public final class SecretProtectionPlugin extends VetoPlugin {
                                 arguments -> {
                                     throw new IllegalStateException("Vault access is unavailable");
                                 });
-        var agent = new SecretAgent(context, candidates, modelPath);
+        var agent = new SecretAgent(context, candidates, modelPath, invocation);
+        context.register(
+                StandardContributionPoints.TOOL_CALL_POLICY,
+                "disclosure",
+                new DisclosurePolicy(candidates, agent::ownsImport));
+        context.register(
+                StandardContributionPoints.TEMPORARY_CREDENTIALS,
+                "temporary",
+                candidates::copyTemporary);
         context.register(
                 StandardContributionPoints.FRONTEND,
                 "frontend",
@@ -92,7 +111,7 @@ public final class SecretProtectionPlugin extends VetoPlugin {
                 () -> {
                     try {
                         candidates.expire();
-                    } catch (RuntimeException ignored) {
+                    } catch (Throwable ignored) {
                         // A failed pass must not cancel future expiry runs.
                     }
                 },

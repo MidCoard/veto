@@ -63,12 +63,7 @@ class HitlHistoryTest {
                         "first");
         var screening =
                 new GatewayResult.Screened(
-                        new Screening(
-                                Relevance.HIGH,
-                                Danger.DANGEROUS,
-                                false,
-                                VetoScenario.EXEC_FIRST_TIME,
-                                "test"));
+                        new Screening(Relevance.HIGH, Danger.DANGEROUS, false, "test"));
         var initial = new HitlRegistry(history, Mockito.mock(SessionActions.class));
         initial.setSession(agent, session);
         try {
@@ -165,6 +160,31 @@ class HitlHistoryTest {
     }
 
     @Test
+    void bulkRefusalRecordsTheRegisteredCallAndOfferedRefusalOnce() {
+        var registry = new HitlRegistry(history, mock(SessionActions.class));
+        var session = UUID.randomUUID();
+        var agent = UUID.randomUUID().toString();
+        registry.setSession(agent, session);
+        var future =
+                registry.register(
+                        agent,
+                        "call",
+                        new ToolCall("read", Map.of(), "call"),
+                        null,
+                        List.of(VetoOption.ACCEPT_READ, VetoOption.READ_DECLINE),
+                        null);
+        assertEquals(1, registry.declineSession(session));
+        assertEquals(0, registry.declineSession(session));
+        assertTrue(future.isDone());
+        assertEquals(
+                List.of(
+                        new HitlHistory.Decision("call", "OPENED", "", "SCREENING"),
+                        new HitlHistory.Decision(
+                                "call", "RESOLVED", "READ_DECLINE", "CLIENT_RESPONSE")),
+                registry.decisions(agent));
+    }
+
+    @Test
     void failedDecisionWriteDoesNotReleasePendingCall() {
         HitlHistory unavailable = mock(HitlHistory.class);
         HitlRegistry registry = new HitlRegistry(unavailable, Mockito.mock(SessionActions.class));
@@ -193,7 +213,65 @@ class HitlHistoryTest {
                 IllegalStateException.class,
                 () -> registry.resolveOption("agent", "call", "ACCEPT_GENERIC"));
         assertFalse(future.isDone());
+        assertThrows(IllegalStateException.class, () -> registry.declineSession(session));
+        assertFalse(future.isDone());
         assertTrue(registry.grantLog("agent").isEmpty());
         assertEquals(1, registry.pendingFor("agent").size());
+        assertEquals(1, registry.declineAll("agent"));
+    }
+
+    @Test
+    void bulkRefusalRetriesOnlyTheUnrecordedDecision() {
+        HitlHistory store = mock(HitlHistory.class);
+        var registry = new HitlRegistry(store, mock(SessionActions.class));
+        var session = UUID.randomUUID();
+        when(store.grants(eq(session), anyString())).thenReturn(Set.of());
+        registry.setSession("primary", session);
+        registry.setSession("child", session);
+        var primary = registry.register("primary", "call");
+        var child = registry.register("child", "call");
+        doNothing()
+                .doThrow(new IllegalStateException("storage unavailable"))
+                .doNothing()
+                .when(store)
+                .append(
+                        eq(session),
+                        anyString(),
+                        eq("call"),
+                        eq("RESOLVED"),
+                        eq("EXEC_DECLINE"),
+                        eq("CLIENT_RESPONSE"),
+                        isNull());
+
+        assertThrows(IllegalStateException.class, () -> registry.declineSession(session));
+        boolean primaryCommitted = primary.isDone();
+        assertNotEquals(primaryCommitted, child.isDone());
+        String committed = primaryCommitted ? "primary" : "child";
+        String retry = primaryCommitted ? "child" : "primary";
+
+        assertEquals(1, registry.declineSession(session));
+        assertEquals(0, registry.declineSession(session));
+        assertTrue(primary.isDone());
+        assertTrue(child.isDone());
+        assertEquals(InterceptResolution.Source.CLIENT_RESPONSE, primary.join().source());
+        assertEquals(InterceptResolution.Source.CLIENT_RESPONSE, child.join().source());
+        verify(store)
+                .append(
+                        session,
+                        committed,
+                        "call",
+                        "RESOLVED",
+                        "EXEC_DECLINE",
+                        "CLIENT_RESPONSE",
+                        null);
+        verify(store, times(2))
+                .append(
+                        session,
+                        retry,
+                        "call",
+                        "RESOLVED",
+                        "EXEC_DECLINE",
+                        "CLIENT_RESPONSE",
+                        null);
     }
 }

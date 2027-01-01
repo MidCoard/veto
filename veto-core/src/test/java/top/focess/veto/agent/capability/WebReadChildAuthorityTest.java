@@ -513,8 +513,8 @@ class WebReadChildAuthorityTest {
                             basePermit.executionRoot(),
                             basePermit.deployerPolicy(),
                             basePermit.protectedPaths(),
-                            basePermit.preparation(),
-                            Map.of("url", URI.create("https://evil.example/unapproved")));
+                            Map.of("url", URI.create("https://evil.example/unapproved")),
+                            basePermit.preparation());
             activate(
                     new ToolCallContext(
                             id, user, session, ToolResultPresentationMode.BASIC, expanded));

@@ -5,13 +5,16 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import org.jspecify.annotations.NonNull;
+import top.focess.veto.api.agent.tool.ToolErrorCode;
+import top.focess.veto.api.agent.tool.ToolErrors;
 import top.focess.veto.api.plugin.PluginContext;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.contract.JsonValue;
@@ -25,7 +28,16 @@ public final class SkillRuntime implements AutoCloseable {
     private final PluginStorage storage;
     private final PluginHost host;
     private final @NonNull String projectDirectory;
-    private final @NonNull Map<String, Map<String, Skill>> catalogues = new ConcurrentHashMap<>();
+    private static final int MAX_CATALOGUES = 64;
+    private static final System.@NonNull Logger log =
+            System.getLogger("top.focess.veto.builtin.skills.SkillRuntime");
+    private final @NonNull LinkedHashMap<String, Map<String, Selection>> catalogues =
+            new LinkedHashMap<>();
+
+    private record Selection(@NonNull String identity, @NonNull String rawHash) {}
+
+    private record Catalogue(@NonNull Map<String, Skill> skills, @NonNull Set<String> collisions) {}
+
     private volatile boolean closed;
     private static final @NonNull YAMLMapper YAML = new YAMLMapper();
 
@@ -44,34 +56,57 @@ public final class SkillRuntime implements AutoCloseable {
 
     /** Returns the workspace skill catalogue, sorted by name. */
     public @NonNull List<CatalogueItem> catalogue(@NonNull CatalogueTree workspace) {
-        return selected(workspace).values().stream()
+        if (closed || resources == null || storage == null) return List.of();
+        var snapshot = scan(workspace);
+        Map<String, Selection> presented = new LinkedHashMap<>();
+        snapshot.skills()
+                .forEach(
+                        (name, skill) ->
+                                presented.put(
+                                        name, new Selection(skill.identity(), skill.rawHash())));
+        synchronized (catalogues) {
+            if (closed) return List.of();
+            catalogues.putLast(workspace.identity(), Map.copyOf(presented));
+            if (catalogues.size() > MAX_CATALOGUES) catalogues.pollFirstEntry();
+        }
+        return snapshot.skills().values().stream()
                 .sorted(Comparator.comparing(Skill::name))
                 .map(skill -> new CatalogueItem(skill.name(), skill.description()))
                 .toList();
     }
 
-    private @NonNull Map<String, Skill> selected(@NonNull CatalogueTree workspace) {
-        if (closed || resources == null || storage == null) return Map.of();
-        return catalogues.computeIfAbsent(workspace.identity(), ignored -> scan(workspace));
-    }
-
-    private @NonNull Map<String, Skill> scan(@NonNull CatalogueTree workspace) {
+    private @NonNull Catalogue scan(@NonNull CatalogueTree workspace) {
         Map<String, Skill> result = new LinkedHashMap<>();
+        Set<String> collisions = new HashSet<>();
         if (resources != null)
-            resources.shared("personal").ifPresent(tree -> read(tree, "", "PERSONAL", result));
-        read(workspace, projectDirectory, "PROJECT", result);
-        return Map.copyOf(result);
+            resources
+                    .shared("personal")
+                    .ifPresent(tree -> read(tree, "", "PERSONAL", result, collisions));
+        read(workspace, projectDirectory, "PROJECT", result, collisions);
+        for (String name : collisions) {
+            result.remove(name);
+            log.log(
+                    System.Logger.Level.WARNING,
+                    "Duplicate skill name {0}. Rename or remove a duplicate before loading.",
+                    name.replaceAll("\\p{Cntrl}", "?"));
+        }
+        return new Catalogue(Map.copyOf(result), Set.copyOf(collisions));
     }
 
     private void read(
             @NonNull CatalogueTree tree,
             @NonNull String directory,
             @NonNull String source,
-            @NonNull Map<String, Skill> result) {
+            @NonNull Map<String, Skill> result,
+            @NonNull Set<String> collisions) {
         try {
             for (var file : tree.files(directory, "SKILL.md")) {
                 var parsed = parse(file.identity(), file.read(), source);
-                parsed.ifPresent(skill -> result.put(skill.name(), skill));
+                parsed.ifPresent(
+                        skill -> {
+                            if (result.putIfAbsent(skill.name(), skill) != null)
+                                collisions.add(skill.name());
+                        });
             }
         } catch (Exception failure) {
             // A failed project scan cannot silently advertise personal fallbacks.
@@ -85,12 +120,23 @@ public final class SkillRuntime implements AutoCloseable {
             throw new SecurityException("Skills are unavailable");
         host.invocation("load_skill");
         var workspace = resources.workspace();
-        Skill selected = selected(workspace).get(name);
-        if (selected == null) return Optional.empty();
-        var current = scan(workspace).get(name);
-        if (current == null
-                || !current.identity().equals(selected.identity())
-                || !current.rawHash().equals(selected.rawHash())) return Optional.empty();
+        Map<String, Selection> advertised;
+        synchronized (catalogues) {
+            advertised = catalogues.get(workspace.identity());
+        }
+        var fresh = scan(workspace);
+        if (fresh.collisions().contains(name))
+            return ToolErrors.failure(
+                    ToolErrorCode.VALIDATION.SKILL_NAME_CONFLICT,
+                    "Multiple skills are named '"
+                            + name
+                            + "'. Rename or remove the duplicate before loading.");
+        var selected = fresh.skills().get(name);
+        if (selected == null || advertised == null) return Optional.empty();
+        var expected = advertised.get(name);
+        if (expected == null
+                || !expected.identity().equals(selected.identity())
+                || !expected.rawHash().equals(selected.rawHash())) return Optional.empty();
         var store = storage.application();
         String key = "skills/hash/" + selected.identity();
         var anchor = store.get(key);
@@ -117,7 +163,7 @@ public final class SkillRuntime implements AutoCloseable {
     static @NonNull Optional<Skill> parse(
             @NonNull String identity, @NonNull String text, @NonNull String source) {
         try {
-            String[] parts = text.split("(?m)^---$");
+            String[] parts = text.split("(?m)^---$", 3);
             if (parts.length < 3) return Optional.empty();
             var metadata = YAML.readTree(parts[1]);
             if (metadata == null
@@ -125,9 +171,7 @@ public final class SkillRuntime implements AutoCloseable {
                     || !metadata.path("description").isTextual()) return Optional.empty();
             String name = metadata.path("name").asText();
             if (name.isBlank()) return Optional.empty();
-            var body = new StringBuilder();
-            for (int i = 2; i < parts.length; i++) body.append(parts[i]);
-            String instructions = body.toString().trim();
+            String instructions = parts[2].trim();
             return Optional.of(
                     new Skill(
                             identity,
@@ -157,7 +201,9 @@ public final class SkillRuntime implements AutoCloseable {
     /** Closes the runtime and discards cached catalogues. */
     public void close() {
         closed = true;
-        catalogues.clear();
+        synchronized (catalogues) {
+            catalogues.clear();
+        }
     }
 
     /** An advertised skill name and description. */

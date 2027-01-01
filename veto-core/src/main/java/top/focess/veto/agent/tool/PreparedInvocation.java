@@ -5,9 +5,12 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolPreparation;
+import top.focess.veto.api.credentials.VaultAccess;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.contract.JsonValues;
@@ -21,6 +24,23 @@ public final class PreparedInvocation {
     private final @NonNull ToolCall call;
     private final ToolPreparation.@NonNull Intent intent;
     private final @NonNull String facts;
+    private final @NonNull AtomicReference<VaultAccess.@Nullable ImportDecision> importDecision =
+            new AtomicReference<>();
+
+    /** Bind only the single reply received by the execution boundary for this proposal. */
+    public void chooseImport(VaultAccess.@NonNull ImportDecision choice) {
+        if (!(intent instanceof ToolPreparation.CredentialImport)
+                || !importDecision.compareAndSet(null, choice))
+            throw new SecurityException("Unexpected credential decision");
+    }
+
+    /** No model argument or screening default can authorize an import. */
+    public VaultAccess.@NonNull ImportDecision importDecision() {
+        var decision = importDecision.get();
+        if (decision == null) throw new SecurityException("Missing credential decision");
+        return decision;
+    }
+
     private final @NonNull AtomicBoolean consumed = new AtomicBoolean();
 
     @SuppressWarnings(
@@ -31,7 +51,7 @@ public final class PreparedInvocation {
             @NonNull ToolCall call,
             @NonNull ToolPreparation prepared,
             @NonNull ToolCapability capability) {
-        boolean disclosure = prepared.intent() instanceof ToolPreparation.DisclosureIntent;
+        boolean disclosure = prepared.intent() instanceof ToolPreparation.CredentialIntent;
         if (capability
                 != (disclosure ? ToolCapability.PRIVILEGED : ToolCapability.PROCESS_EXECUTION))
             throw new SecurityException("Prepared intent does not match its capability");
@@ -100,8 +120,8 @@ public final class PreparedInvocation {
     @SuppressWarnings(
             "resource") // WHY: the Running handle is owned by PluginProcessHosts, closed elsewhere
     public @NonNull String summary() {
-        if (intent instanceof ToolPreparation.DisclosureIntent disclosure)
-            return "model-readable=" + disclosure.modelReadable();
+        if (intent instanceof ToolPreparation.CredentialIntent disclosure)
+            return "credential=" + disclosure;
         if (intent instanceof ToolPreparation.ProcessIntent process)
             return "process commands="
                     + process.commands().size()

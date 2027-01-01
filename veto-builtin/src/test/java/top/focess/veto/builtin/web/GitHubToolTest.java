@@ -12,7 +12,7 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import top.focess.veto.api.agent.capability.NetworkEgressCapability;
 import top.focess.veto.api.agent.tool.ToolExecutionException;
-import top.focess.veto.api.credentials.ImportedCredentialLease;
+import top.focess.veto.api.credentials.CredentialLease;
 import top.focess.veto.builtin.tools.ReadGitHubRepositoryTool;
 
 class GitHubToolTest {
@@ -23,9 +23,9 @@ class GitHubToolTest {
         HttpResponse<byte[]> response = mock(HttpResponse.class);
         var capability = mock(NetworkEgressCapability.class);
         boolean[] closed = {false};
-        when(capability.openImportedCredential("credentialRef", "github"))
+        when(capability.openCredential("credentialRef"))
                 .thenReturn(
-                        new ImportedCredentialLease() {
+                        new CredentialLease() {
                             public void use(@NonNull Consumer<char @NonNull []> use) {
                                 use.accept("token".toCharArray());
                             }

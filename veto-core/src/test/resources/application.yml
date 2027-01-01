@@ -1,7 +1,8 @@
 # Test configuration — overrides main application.yml for all tests
 spring:
   datasource:
-    url: jdbc:h2:mem:veto_test;DB_CLOSE_DELAY=-1
+    # Cached contexts close independently. Each must own its create-drop schema.
+    generate-unique-name: true
     username: sa
     password: ""
     driver-class-name: org.h2.Driver

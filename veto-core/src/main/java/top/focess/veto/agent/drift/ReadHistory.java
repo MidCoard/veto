@@ -1,20 +1,19 @@
 package top.focess.veto.agent.drift;
 
-import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.agent.intercept.Gateway;
-import top.focess.veto.agent.workspace.Workspace;
 
 /**
  * Records the state of every file the agent reads during a session; the {@link Gateway} consults it
  * on every write to detect external modifications. Lazy, demand-driven: record on read, compare at
  * write, invalidate after a successful write. No snapshot-on-pause, no scan-on-resume.
  *
- * <p>Per-agent / per-session. Keyed by the workspace-relative path (the same form the read and
- * write tools use), so the agent's virtual-root resolution is applied before lookup.
+ * <p>Per-agent and per-session, keyed by the canonical host path so aliases share a snapshot.
  */
 public class ReadHistory {
 
@@ -48,8 +47,12 @@ public class ReadHistory {
         return history.size();
     }
 
-    /** Resolves an agent path string against the workspace's path resolver. */
-    public static Path resolveHostPath(@NonNull Workspace workspace, @NonNull String agentPath) {
-        return workspace.pathResolver().resolveToHost(agentPath).hostPath();
+    /** Creates a digest for workspace read and revalidation snapshots. */
+    public static @NonNull MessageDigest digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("SHA-256 is unavailable", failure);
+        }
     }
 }

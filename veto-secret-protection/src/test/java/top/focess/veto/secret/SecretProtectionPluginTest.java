@@ -32,6 +32,8 @@ class SecretProtectionPluginTest {
                         () -> PluginState.ACTIVE,
                         Map.of(),
                         Map.of(
+                                StandardContributionPoints.TOOL_CALL_POLICY, entries::add,
+                                StandardContributionPoints.TEMPORARY_CREDENTIALS, entries::add,
                                 StandardContributionPoints.FRONTEND, entries::add,
                                 StandardContributionPoints.LISTENERS, entries::add,
                                 StandardContributionPoints.TOOLS, entries::add,
@@ -44,7 +46,13 @@ class SecretProtectionPluginTest {
     void contributesOrdinaryToolsAndAgentPolicyWithoutGlobalMasking() {
         var entries = initialize();
         assertEquals(
-                Set.of("veto:frontend", "veto:listeners", "veto:tools", "veto:agent-configuration"),
+                Set.of(
+                        "veto:tool-call-policy",
+                        "veto:temporary-credentials",
+                        "veto:frontend",
+                        "veto:listeners",
+                        "veto:tools",
+                        "veto:agent-configuration"),
                 entries.stream()
                         .map(entry -> entry.point().id().value())
                         .collect(Collectors.toSet()));

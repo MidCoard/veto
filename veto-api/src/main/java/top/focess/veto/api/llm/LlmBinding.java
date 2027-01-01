@@ -17,4 +17,9 @@ public record LlmBinding(
         @NonNull String model,
         @NonNull String credentialKey,
         @NonNull LlmOptions options,
-        String baseUrl) {}
+        String baseUrl) {
+    public LlmBinding {
+        if (options.localNative() && provider != ProviderType.LOCAL)
+            throw new IllegalArgumentException("Native prompt ownership requires a local model");
+    }
+}

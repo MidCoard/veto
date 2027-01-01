@@ -21,6 +21,7 @@ import top.focess.veto.api.agent.workflow.PluginAwait;
 import top.focess.veto.api.event.AgentTerminatedEvent;
 import top.focess.veto.api.event.SessionDeletedEvent;
 import top.focess.veto.api.plugin.PluginHost;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.plugin.contract.AgentInbox.InboxContext;
 import top.focess.veto.api.plugin.contract.AgentInbox.Observation;
 import top.focess.veto.api.plugin.contract.JsonValue;
@@ -62,7 +63,7 @@ public class MonitorService implements ProcessObserver {
 
     record Snapshot(long revision, @NonNull List<MonitorRecord> records) {}
 
-    private final @NonNull Set<String> terminatedAgents = new HashSet<>();
+    private final @NonNull Set<Scope.AgentScope> terminatedAgents = new HashSet<>();
     private final @NonNull Map<PluginHost.Invocation, PluginAwait> foreground =
             new LinkedHashMap<>();
 
@@ -327,10 +328,13 @@ public class MonitorService implements ProcessObserver {
     }
 
     /** Cancels all monitors of a terminating agent. */
-    public synchronized void cancelForAgent(@NonNull String agentId) {
-        terminatedAgents.add(agentId);
+    private synchronized void cancelForAgent(Scope.@NonNull AgentScope scope) {
+        terminatedAgents.add(scope);
         for (MonitorRecord r : List.copyOf(records.values())) {
-            if (r.agentId().equals(agentId) && !r.state().equals("CANCELLED"))
+            if (scope.agent().equals(r.agentId())
+                    && scope.session().equals(r.sessionId())
+                    && scope.userId().equals(r.userId())
+                    && !r.state().equals("CANCELLED"))
                 save(r.update("CANCELLED", r.seen(), List.of()));
         }
     }
@@ -414,14 +418,15 @@ public class MonitorService implements ProcessObserver {
             refreshForeground();
         }
         // Never acquire the Agent registry while holding the Monitor lock.
+        if (host == null) return;
+        Set<String> recoveringSessions = new HashSet<>();
+        for (GroupObservations.View group : groups.snapshot()) {
+            String session = group.sessionId();
+            if (session != null && group.state() == GroupState.RECOVERING)
+                recoveringSessions.add(session);
+        }
         for (MonitorRecord r : snapshot) {
-            if (host == null
-                    || groups.snapshot().stream()
-                            .anyMatch(
-                                    group ->
-                                            r.sessionId().equals(group.sessionId())
-                                                    && group.state() == GroupState.RECOVERING))
-                continue;
+            if (recoveringSessions.contains(r.sessionId())) continue;
             if ((r.kind().equals("RESOURCE_EVENT") && r.state().equals("INTERRUPTED"))
                     || (!r.readyEvents().isEmpty()
                             && (r.state().equals("ACTIVE") || r.state().equals("COMPLETED")))) {
@@ -437,9 +442,10 @@ public class MonitorService implements ProcessObserver {
     /** Process identity includes its instance UUID, so restarted task counters cannot collide. */
     public synchronized void observeProcess(
             @NonNull UUID userId, @NonNull TaskInfo info, @NonNull String cause) {
-        if (terminatedAgents.contains(info.agentId())) return;
         UUID session = info.sessionId();
-        if (session == null) return;
+        if (session == null
+                || terminatedAgents.contains(
+                        new Scope.AgentScope(userId, session.toString(), info.agentId()))) return;
         String id = "process:" + info.taskInstanceId();
         MonitorRecord previous = records.get(id);
         if (previous != null && !previous.state().equals("ACTIVE")) return;
@@ -684,13 +690,16 @@ public class MonitorService implements ProcessObserver {
                         .map(MonitorRecord::id)
                         .collect(Collectors.toSet());
         records.keySet().removeAll(removed);
+        terminatedAgents.removeIf(agent -> agent.sessionScope().equals(scope));
+        if (repository instanceof StoredMonitorRepository stored)
+            stored.sessionDeleted(scope.session());
         completionWrites
                 .entrySet()
                 .removeIf(entry -> removed.contains(entry.getValue().event().monitorId()));
     }
 
     public void onAgentTerminated(@NonNull AgentTerminatedEvent event) {
-        cancelForAgent(event.scope().agent());
+        cancelForAgent(event.scope());
     }
 
     @Override

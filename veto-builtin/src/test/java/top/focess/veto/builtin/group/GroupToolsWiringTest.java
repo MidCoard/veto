@@ -45,13 +45,12 @@ class GroupToolsWiringTest {
                                     new CreateGroupTaskTool.Args(
                                             "task", "Review", "mate", List.of()))
                             .contains("Task registered"));
-            expected.set("create_node");
             assertTrue(
-                    new CreateGroupNodeTool(operations)
+                    new CreateGroupTaskTool(operations)
                             .execute(
-                                    new CreateGroupNodeTool.Args(
-                                            "node", "Work", "review", List.of(), "mate", false))
-                            .contains("Node created"));
+                                    new CreateGroupTaskTool.Args(
+                                            "node", "Work", "mate", List.of("task")))
+                            .contains("Task registered"));
             expected.set("remove_node");
             assertTrue(
                     new RemoveGroupNodeTool(operations)

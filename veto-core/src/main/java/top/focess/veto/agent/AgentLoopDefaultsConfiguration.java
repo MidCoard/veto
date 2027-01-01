@@ -7,6 +7,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import top.focess.veto.agent.intercept.Gateway;
 import top.focess.veto.agent.loop.PromptCompiler;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.translation.CapabilityTranslator;
 import top.focess.veto.agent.translation.VetoCapabilityTranslator;
 import top.focess.veto.agent.workspace.Workspace;
@@ -33,9 +34,11 @@ public class AgentLoopDefaultsConfiguration {
     @Bean
     @ConditionalOnMissingBean(Workspace.class)
     public @NonNull Workspace defaultWorkspace(
+            @NonNull DeployerPolicyConfiguration configuration,
             @Value("${veto.workspace.root}") @NonNull String legacyRoot,
             @Value("${veto.workspace.roots}") @NonNull String rootsCsv,
             @Value("${veto.workspace.path-mode}") @NonNull String pathMode) {
+        if (!configuration.capabilities().requiresWorkspace()) return Workspace.unmounted();
         return Workspace.fromConfig(legacyRoot, rootsCsv, pathMode);
     }
 }

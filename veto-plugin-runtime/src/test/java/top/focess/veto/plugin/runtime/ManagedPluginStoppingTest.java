@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -23,6 +24,26 @@ import top.focess.veto.api.plugin.contract.PluginFailure;
 
 @Timeout(10)
 class ManagedPluginStoppingTest {
+    @Test
+    void closeReportsRejectedControlSubmissionWithoutWaitingForCleanup() {
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var plugin =
+                    new VetoPlugin() {
+                        public @NonNull PluginIdentity identity() {
+                            return new PluginIdentity("test.rejected", "1.0.0");
+                        }
+
+                        public void start() {}
+
+                        public void close() {}
+                    };
+            var managed = new ManagedPlugin(plugin, executor);
+            executor.shutdown();
+            var error = assertThrows(CompletionException.class, managed::close);
+            assertInstanceOf(PluginFailure.class, error.getCause());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void stopSignalRunsOnceBeforeDrainAndFailureReleasesOwnedResources(boolean throwsOnStop)

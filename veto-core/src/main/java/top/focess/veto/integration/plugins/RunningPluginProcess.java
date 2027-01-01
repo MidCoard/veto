@@ -231,8 +231,7 @@ final class RunningPluginProcess implements ProcessHost.Running {
     }
 
     public void close() {
-        if (stopped.get() || !process.isAlive()) return;
-        admitted();
-        stop();
+        // The exact owned handle remains safe to release after its session grant is revoked.
+        if (!stopped.get() && process.isAlive()) stop();
     }
 }

@@ -27,6 +27,7 @@ import top.focess.veto.agent.intercept.*;
 import top.focess.veto.agent.intercept.IngressDefenseTestSupport;
 import top.focess.veto.agent.loop.ContextBudgetConfiguration;
 import top.focess.veto.agent.loop.PromptCompiler;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.tool.*;
 import top.focess.veto.agent.tool.builtin.*;
 import top.focess.veto.agent.tool.builtin.FixtureLoopTool;
@@ -661,7 +662,8 @@ class PlanExecutionTest {
                                         new ProtectedWorkspaceReadCapabilityImpl(eventManager))),
                         context,
                         sessionPlugins,
-                        eventManager) {
+                        eventManager,
+                        new DeployerPolicyConfiguration()) {
                     @Override
                     public @NonNull List<ToolDefinition> getActiveTools(Set<String> whitelist) {
                         return super.getActiveTools(whitelist).stream()

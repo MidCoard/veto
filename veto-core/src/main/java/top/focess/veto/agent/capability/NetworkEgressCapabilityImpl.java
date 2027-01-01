@@ -14,6 +14,7 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -22,15 +23,15 @@ import java.util.concurrent.TimeoutException;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-import top.focess.veto.agent.web.WebProxySelector;
 import top.focess.veto.api.agent.capability.NetworkEgressCapability;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolErrorCode;
 import top.focess.veto.api.agent.tool.ToolErrors;
 import top.focess.veto.api.agent.tool.ToolExecutionException;
-import top.focess.veto.api.credentials.ImportedCredentialLease;
+import top.focess.veto.api.credentials.CredentialLease;
 import top.focess.veto.api.http.ApprovedHttpDestination;
 import top.focess.veto.api.http.HttpDocument;
+import top.focess.veto.api.http.WebProxySelector;
 import top.focess.veto.integration.plugins.IsolatedExecutions;
 
 /** Fetches screened HTTP destinations under host-enforced timeout, size, and redirect rules. */
@@ -67,7 +68,7 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
                 HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(Math.min(timeoutSeconds, 15)))
                         .followRedirects(HttpClient.Redirect.NEVER);
-        ProxySelector proxySelector = WebProxySelector.fromEnvironment();
+        ProxySelector proxySelector = WebProxySelector.fromEnvironment(System.getenv());
         if (proxySelector != null) {
             builder.proxy(proxySelector);
         }
@@ -75,9 +76,8 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
     }
 
     @Override
-    public @NonNull ImportedCredentialLease openImportedCredential(
-            @NonNull String argument, @NonNull String service) {
-        return credentials.open(argument, service);
+    public @NonNull CredentialLease openCredential(@NonNull String argument) {
+        return credentials.open(argument);
     }
 
     @Override
@@ -168,7 +168,10 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
                             "HTTP error: " + status + " for " + current + ".");
                 }
                 String contentType =
-                        response.headers().firstValue("Content-Type").orElse("").toLowerCase();
+                        response.headers()
+                                .firstValue("Content-Type")
+                                .orElse("")
+                                .toLowerCase(Locale.ROOT);
                 BoundedBody bounded;
                 try (InputStream body = response.body()) {
                     bounded = readBounded(body, deadline);
@@ -281,6 +284,9 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
                     "URLs containing credentials are not allowed.");
         }
         if (!allowPrivateAddresses) {
+            // HttpClient and configured proxies resolve independently of this DNS preflight.
+            // Deploy an enforcing egress proxy or network ACL to prevent private-network access
+            // if the transport resolves a different address.
             try {
                 for (InetAddress address : InetAddress.getAllByName(uri.getHost())) {
                     if (isPrivateAddress(address)) {
@@ -301,7 +307,7 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
         return null;
     }
 
-    private static boolean isPrivateAddress(@NonNull InetAddress address) {
+    static boolean isPrivateAddress(@NonNull InetAddress address) {
         if (address.isAnyLocalAddress()
                 || address.isLoopbackAddress()
                 || address.isLinkLocalAddress()
@@ -309,8 +315,12 @@ public final class NetworkEgressCapabilityImpl implements NetworkEgressCapabilit
                 || address.isMulticastAddress()) {
             return true;
         }
+        byte[] raw = address.getAddress();
+        if (raw.length == 4) {
+            int first = Byte.toUnsignedInt(raw[0]);
+            return first == 0 || (first == 100 && (raw[1] & 0xc0) == 0x40);
+        }
         if (address instanceof Inet6Address) {
-            byte[] raw = address.getAddress();
             return raw.length > 0 && (raw[0] & 0xfe) == 0xfc;
         }
         return false;

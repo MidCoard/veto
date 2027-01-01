@@ -32,6 +32,15 @@ public final class GroupHistoryStore {
         grants.put(grant.scope().session(), grant);
     }
 
+    void forgetSession(Scope.@NonNull SessionScope scope) {
+        grants.computeIfPresent(
+                scope.session(), (id, grant) -> grant.scope().equals(scope) ? null : grant);
+    }
+
+    void forgetUser(Scope.@NonNull UserScope scope) {
+        grants.values().removeIf(grant -> grant.scope().userScope().equals(scope));
+    }
+
     private final @NonNull ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
 
     /** Creates a store persisting group history into the given plugin storage. */
@@ -124,8 +133,14 @@ public final class GroupHistoryStore {
                                                 "chunks",
                                                 new JsonValue.NumberValue(
                                                         BigDecimal.valueOf(count))))));
-            } catch (RuntimeException error) {
-                for (var chunk : chunks) store.delete(chunk.key(), chunk.revision());
+            } catch (Throwable error) {
+                for (var chunk : chunks) {
+                    try {
+                        store.delete(chunk.key(), chunk.revision());
+                    } catch (Throwable cleanup) {
+                        if (cleanup != error) error.addSuppressed(cleanup);
+                    }
+                }
                 throw error;
             }
             // Older immutable blobs remain valid for readers until session-scope cleanup.
@@ -262,76 +277,100 @@ public final class GroupHistoryStore {
         return load(sessionId, new GroupRegistry());
     }
 
-    // latest is assigned only inside the page loop; the NullnessChecker needs the guard to refine
-    // it.
     /** Rebuilds each group's latest snapshot and full change chain from storage. */
-    @SuppressWarnings("ConstantValue")
     public @NonNull List<GroupHistoryView> load(
             @NonNull String sessionId, @NonNull GroupRegistry registry) {
+        return load(capture(sessionId, registry));
+    }
+
+    // GroupRegistry owns the shared head/live-state publication boundary.
+    @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
+    @NonNull HistorySnapshot capture(@NonNull String sessionId, @NonNull GroupRegistry registry) {
         var store = session(sessionId);
+        synchronized (registry) {
+            List<@NonNull String> heads = new ArrayList<>();
+            String cursor = null;
+            do {
+                var page = store.list("group/", cursor, 200);
+                for (var head : page.entries()) heads.add(string(head.document().value()));
+                cursor = page.cursor();
+            } while (cursor != null);
+            return new HistorySnapshot(
+                    store,
+                    List.copyOf(heads),
+                    Set.copyOf(registry.snapshot().keySet()),
+                    registry.revision());
+        }
+    }
+
+    // The immutable history chains remain readable after their mutable heads advance.
+    // NullnessChecker needs the guard because latest is assigned inside the chain loop.
+    @SuppressWarnings("ConstantValue")
+    @NonNull List<GroupHistoryView> load(@NonNull HistorySnapshot snapshot) {
+        var store = snapshot.store();
         List<GroupHistoryView> result = new ArrayList<>();
-        String cursor = null;
-        do {
-            var page = store.list("group/", cursor, 200);
-            for (var head : page.entries()) {
-                String event = string(head.document().value());
-                GroupHistoryView latest = null;
-                List<GroupHistoryView.Change> changes = new ArrayList<>();
-                var visited = new HashSet<String>();
-                while (event != null) {
-                    if (!visited.add(event))
-                        throw new IllegalStateException("Cyclic group history");
-                    var header = store.get("group-event/" + event).orElseThrow();
-                    var fields = (JsonValue.ObjectValue) header.document().value();
-                    int chunks = chunkCount(fields.values().get("chunks"));
-                    var payload = new StringBuilder();
-                    for (int i = 0; i < chunks; i++)
-                        payload.append(
-                                string(
-                                        store.get("group-event/" + event + "/" + i)
-                                                .orElseThrow()
-                                                .document()
-                                                .value()));
-                    try {
-                        var view = mapper.readValue(payload.toString(), GroupHistoryView.class);
-                        if (latest == null) latest = view;
-                        changes.add(
-                                new GroupHistoryView.Change(
-                                        Instant.parse(string(fields.values().get("at"))),
-                                        view.state(),
-                                        view.nodes()));
-                    } catch (IOException error) {
-                        throw new IllegalStateException("Cannot read group history", error);
-                    }
-                    var prior = fields.values().get("previous");
-                    event = prior == null ? null : string(prior);
+        for (String head : snapshot.heads()) {
+            String event = head;
+            GroupHistoryView latest = null;
+            List<GroupHistoryView.Change> changes = new ArrayList<>();
+            var visited = new HashSet<String>();
+            while (event != null) {
+                if (!visited.add(event)) throw new IllegalStateException("Cyclic group history");
+                var header = store.get("group-event/" + event).orElseThrow();
+                var fields = (JsonValue.ObjectValue) header.document().value();
+                int chunks = chunkCount(fields.values().get("chunks"));
+                var payload = new StringBuilder();
+                for (int i = 0; i < chunks; i++)
+                    payload.append(
+                            string(
+                                    store.get("group-event/" + event + "/" + i)
+                                            .orElseThrow()
+                                            .document()
+                                            .value()));
+                try {
+                    var view = mapper.readValue(payload.toString(), GroupHistoryView.class);
+                    if (latest == null) latest = view;
+                    changes.add(
+                            new GroupHistoryView.Change(
+                                    Instant.parse(string(fields.values().get("at"))),
+                                    view.state(),
+                                    view.nodes()));
+                } catch (IOException error) {
+                    throw new IllegalStateException("Cannot read group history", error);
                 }
-                if (latest != null) {
-                    Collections.reverse(changes);
-                    result.add(
-                            new GroupHistoryView(
-                                            latest.id(),
-                                            latest.leaderId(),
-                                            latest.brief(),
-                                            latest.state(),
-                                            latest.createdAt(),
-                                            latest.nodes(),
-                                            latest.historical(),
-                                            isLive(latest, registry),
-                                            List.copyOf(changes),
-                                            latest.mates())
-                                    .withoutRuntime());
-                }
+                var prior = fields.values().get("previous");
+                event = prior == null ? null : string(prior);
             }
-            cursor = page.cursor();
-        } while (cursor != null);
+            if (latest != null) {
+                Collections.reverse(changes);
+                result.add(
+                        new GroupHistoryView(
+                                        latest.id(),
+                                        latest.leaderId(),
+                                        latest.brief(),
+                                        latest.state(),
+                                        latest.createdAt(),
+                                        latest.nodes(),
+                                        latest.historical(),
+                                        isLive(latest, snapshot.live()),
+                                        List.copyOf(changes),
+                                        latest.mates())
+                                .withoutRuntime());
+            }
+        }
         return List.copyOf(result);
     }
 
-    private static boolean isLive(@NonNull GroupHistoryView view, @NonNull GroupRegistry registry) {
+    record HistorySnapshot(
+            PluginStorage.@NonNull Store store,
+            @NonNull List<@NonNull String> heads,
+            @NonNull Set<UUID> live,
+            long revision) {}
+
+    private static boolean isLive(@NonNull GroupHistoryView view, @NonNull Set<UUID> live) {
         if (view.historical()) return false;
         try {
-            return registry.get(UUID.fromString(view.id())) != null;
+            return live.contains(UUID.fromString(view.id()));
         } catch (IllegalArgumentException invalidHistoricalId) {
             return false;
         }

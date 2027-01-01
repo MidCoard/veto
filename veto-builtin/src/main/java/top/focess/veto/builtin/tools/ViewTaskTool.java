@@ -22,7 +22,7 @@ import top.focess.veto.builtin.process.TaskInfo;
  * it returns that task's status (alive / exitCode / uptime) plus recent merged output; without a
  * {@code taskId} it lists every task the calling agent owns. Read-only.
  */
-@ToolSecurity(capability = ToolCapability.PLUGIN_LOCAL, defaultDanger = Danger.SAFE)
+@ToolSecurity(capability = ToolCapability.TASK_CONTROL, defaultDanger = Danger.SAFE)
 @ToolDoc(
         resultFormats = {ToolResultFormat.JSON},
         description =
@@ -82,12 +82,7 @@ import top.focess.veto.builtin.process.TaskInfo;
             "Task not found: bg-99"
         })
 public final class ViewTaskTool extends NativeTool<ViewTaskTool.Args> {
-    private final TaskControlCapability capability;
-
-    /** Declaration-only instance; the host supplies the capability at execution time. */
-    public ViewTaskTool() {
-        this.capability = null;
-    }
+    private final @NonNull TaskControlCapability capability;
 
     /** Creates an instance bound to the given host capability. */
     public ViewTaskTool(@NonNull TaskControlCapability capability) {
@@ -125,18 +120,6 @@ public final class ViewTaskTool extends NativeTool<ViewTaskTool.Args> {
 
     @Override
     public @NonNull String execute(@NonNull Args args) throws InterruptedException {
-        return execute(args, taskControlCapability());
-    }
-
-    /** Returns the host-supplied capability; throws if none was injected. */
-    public @NonNull TaskControlCapability taskControlCapability() {
-        if (capability == null) throw new SecurityException("Host must supply tool capability");
-        return capability;
-    }
-
-    /** Runs the tool against the supplied capability. */
-    public @NonNull String execute(@NonNull Args args, @NonNull TaskControlCapability capability)
-            throws InterruptedException {
         String taskId = args.taskId();
         if (taskId == null || taskId.isBlank()) {
             var all = capability.list();

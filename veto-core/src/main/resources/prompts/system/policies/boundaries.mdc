@@ -6,6 +6,7 @@ requires: [policy, workspace]
 
 ## Boundaries
 
+@if nonempty(workspace.roots)
 @if policy == "FULL_ACCESS"
 @if workspace.pathMode == "VIRTUAL"
 - File tools can address only the mounted workspace roots.
@@ -26,5 +27,8 @@ requires: [policy, workspace]
 @endif
 @if policy == "TENANT"
 - Work only within this user's listed workspace roots. Paths outside those roots are refused.
+@endif
+@else
+- No host workspace is mounted. You cannot read host files or run commands. Work from the conversation and available tools. Ask for the relevant content when needed.
 @endif
 - High-risk actions require user authorization. Prohibited actions remain refused.

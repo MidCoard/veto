@@ -6,7 +6,6 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -30,13 +29,7 @@ public class BraveSearchProvider implements SearchProvider, AutoCloseable {
 
     /** Creates the provider authenticating with the given Brave API key. */
     public BraveSearchProvider(String apiKey) {
-        this(
-                apiKey,
-                HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofSeconds(15))
-                        .followRedirects(HttpClient.Redirect.NORMAL)
-                        .build(),
-                ENDPOINT);
+        this(apiKey, SearchHttp.client(HttpClient.Redirect.NEVER), ENDPOINT);
     }
 
     BraveSearchProvider(String apiKey, @NonNull HttpClient httpClient, @NonNull String endpoint) {
@@ -74,8 +67,7 @@ public class BraveSearchProvider implements SearchProvider, AutoCloseable {
                         .build();
         var response =
                 Objects.requireNonNull(
-                        httpClient.<@NonNull String>send(
-                                request, HttpResponse.BodyHandlers.ofString()),
+                        httpClient.<@NonNull String>send(request, SearchHttp.body()),
                         "HttpClient.send returned null");
         if (response.statusCode() != 200) {
             throw new IllegalStateException("Brave search failed: HTTP " + response.statusCode());

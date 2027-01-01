@@ -17,6 +17,25 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(10)
 class ScriptHostConcurrencyTest {
     @Test
+    void launchFailureRemovesExtractedScriptImmediately() throws Exception {
+        try (var host = new ScriptHost(Path.of("missing-veto-test-node-binary"), 1000)) {
+            host.register("plugin", () -> {});
+            assertThrows(
+                    IOException.class,
+                    () ->
+                            host.invoke(
+                                    "plugin",
+                                    Path.of("unused.mjs"),
+                                    "unused",
+                                    ScriptPlugin.JSON.createObjectNode()));
+            var file = ScriptHost.class.getDeclaredField("hostFile");
+            file.setAccessible(true);
+            assertNull(file.get(host));
+            assertEquals(-1, host.processId());
+        }
+    }
+
+    @Test
     void interruptionBeforeLockAdmissionPropagatesWithoutStartingTheHost() throws Exception {
         try (var host = new ScriptHost(Path.of("unused-node"), 5_000)) {
             host.register("plugin", () -> {});

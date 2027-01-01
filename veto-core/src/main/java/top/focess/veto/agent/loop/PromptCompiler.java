@@ -34,6 +34,7 @@ import top.focess.veto.api.agent.tool.ToolPrompt;
 import top.focess.veto.api.agent.tool.ToolResultFormat;
 import top.focess.veto.api.agent.tool.ToolResultStatus;
 import top.focess.veto.api.llm.ChatMessage;
+import top.focess.veto.api.llm.LlmOptions.Invocation;
 import top.focess.veto.api.llm.NativeToolState;
 import top.focess.veto.api.llm.PromptSpan;
 import top.focess.veto.api.llm.ToolDefinition;
@@ -267,10 +268,32 @@ public class PromptCompiler {
             double correctionFactor,
             @NonNull ToolResultPresentationMode toolResultPresentation,
             Long inputBudgetOverride) {
+        return compile(
+                persona,
+                sessionWorkspace,
+                systemPromptBase,
+                history,
+                correctionFactor,
+                toolResultPresentation,
+                inputBudgetOverride,
+                Invocation.STANDARD);
+    }
+
+    /** Uses the selected model binding for this projection only. */
+    public @NonNull CompiledPrompt compile(
+            @NonNull AgentPersona persona,
+            @NonNull Workspace sessionWorkspace,
+            String systemPromptBase,
+            List<TurnRecord> history,
+            double correctionFactor,
+            @NonNull ToolResultPresentationMode toolResultPresentation,
+            Long inputBudgetOverride,
+            @NonNull Invocation invocation) {
         List<ToolDefinition> flatTools =
                 translator.translateTools(
                         availableTools(persona.whitelistedTools(), sessionWorkspace.hostRoots()));
-        List<ChatMessage> conversation = resolveRewinds(history, toolResultPresentation);
+        List<ChatMessage> conversation =
+                resolveRewinds(history, toolResultPresentation, invocation);
         String systemMessage =
                 conversation.stream()
                         .filter(message -> "system".equals(message.role()))
@@ -329,11 +352,31 @@ public class PromptCompiler {
             @NonNull Workspace sessionWorkspace,
             String systemPromptBase,
             @NonNull ToolResultPresentationMode toolResultPresentation) {
+        return linkSystemSource(
+                persona,
+                sessionWorkspace,
+                systemPromptBase,
+                toolResultPresentation,
+                Invocation.STANDARD);
+    }
+
+    /** Uses the selected model binding for this projection only. */
+    public PromptSource.@NonNull Rendered linkSystemSource(
+            @NonNull AgentPersona persona,
+            @NonNull Workspace sessionWorkspace,
+            String systemPromptBase,
+            @NonNull ToolResultPresentationMode toolResultPresentation,
+            @NonNull Invocation invocation) {
         List<ToolDefinition> flatTools =
                 translator.translateTools(
                         availableTools(persona.whitelistedTools(), sessionWorkspace.hostRoots()));
         return buildSystemMessage(
-                persona, sessionWorkspace, systemPromptBase, flatTools, toolResultPresentation);
+                persona,
+                sessionWorkspace,
+                systemPromptBase,
+                flatTools,
+                toolResultPresentation,
+                invocation);
     }
 
     /**
@@ -346,7 +389,14 @@ public class PromptCompiler {
             @NonNull Workspace workspace,
             String base,
             @NonNull ToolResultPresentationMode presentation) {
-        var source = buildSystemMessage(persona, workspace, base, request.tools(), presentation);
+        var source =
+                buildSystemMessage(
+                        persona,
+                        workspace,
+                        base,
+                        request.tools(),
+                        presentation,
+                        request.options().invocation());
         List<ChatMessage> messages = new ArrayList<>();
         messages.add(ChatMessage.system(source.text()).withPromptSources(source.sources()));
         request.messages().stream()
@@ -382,7 +432,14 @@ public class PromptCompiler {
             @NonNull Workspace sessionWorkspace,
             String base,
             @NonNull List<ToolDefinition> flatTools,
-            @NonNull ToolResultPresentationMode toolResultPresentation) {
+            @NonNull ToolResultPresentationMode toolResultPresentation,
+            @NonNull Invocation invocation) {
+        if (invocation == Invocation.LOCAL_NATIVE) {
+            if (base == null || base.isBlank())
+                throw new IllegalArgumentException(
+                        "A local native agent requires explicit instructions");
+            return new PromptSource.Rendered("local-native", base.stripTrailing(), List.of());
+        }
         String fixed = isolatedInstructions;
         Map<String, Object> data =
                 PromptInputs.standard(
@@ -491,6 +548,14 @@ public class PromptCompiler {
      */
     @NonNull List<ChatMessage> resolveRewinds(
             List<TurnRecord> history, @NonNull ToolResultPresentationMode toolResultPresentation) {
+        return resolveRewinds(history, toolResultPresentation, Invocation.STANDARD);
+    }
+
+    /** Uses the selected model binding for this projection only. */
+    @NonNull List<ChatMessage> resolveRewinds(
+            List<TurnRecord> history,
+            @NonNull ToolResultPresentationMode toolResultPresentation,
+            @NonNull Invocation invocation) {
         List<ChatMessage> compiled = new ArrayList<>();
         if (history == null) {
             return compiled;
@@ -592,7 +657,8 @@ public class PromptCompiler {
                                         ? List.of(pendingTurns.getFirst(), turn.turnNumber())
                                         : List.of(turn.turnNumber())));
             }
-            ChatMessage approval = approvalObservation(turn);
+            ChatMessage approval =
+                    invocation == Invocation.STANDARD ? approvalObservation(turn) : null;
             if (approval != null) compiled.add(approval);
             pendingThought = null;
             pendingReasoning = null;

@@ -68,6 +68,7 @@ class ToolErrorCodeTest {
                 "INVALID_QUESTIONS",
                 "INVALID_UTF8",
                 "SKILL_NOT_FOUND",
+                "SKILL_NAME_CONFLICT",
                 "UNKNOWN_TOOL");
         assertGroup(
                 Nullness.requireNonNull(ToolErrorCode.WORKSPACE.values()),

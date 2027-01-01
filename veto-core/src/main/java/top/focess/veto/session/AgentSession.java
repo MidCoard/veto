@@ -83,8 +83,8 @@ public final class AgentSession {
     }
 
     public @NonNull VetoAgent primary(@NonNull UUID user) {
-        var agent = agents.get().agent(scope.session());
         requireOwner(user);
+        var agent = agents.get().agent(scope.session());
         if (agent == null) throw new IllegalStateException("Session agent is unavailable");
         return agent;
     }

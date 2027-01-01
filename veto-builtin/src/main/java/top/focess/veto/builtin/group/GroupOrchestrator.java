@@ -5,8 +5,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -80,7 +82,7 @@ public class GroupOrchestrator {
      * the lastSeenSeq read-modify-write and the ingest/dispatch/maybeComplete sequence are atomic
      * per-group. Different groups can tick concurrently; only same-group ticks are serialized.
      */
-    private final @NonNull ConcurrentMap<UUID, ReentrantLock> tickLocks = new ConcurrentHashMap<>();
+    private final @NonNull Map<UUID, @NonNull GroupLock> tickLocks = new HashMap<>();
 
     /** Test-friendly orchestrator with an isolated registry, blackboard, and default leader. */
     public GroupOrchestrator() {
@@ -130,26 +132,50 @@ public class GroupOrchestrator {
                     closingGroups.add(group);
                     close.run();
                     onGroupDisbanded(group);
+                    // A later activation can reuse the same id only after shutdown succeeded.
+                    closingGroups.remove(group);
                     return true;
                 });
     }
 
+    private @NonNull GroupLock lockGroup(@NonNull UUID groupId) {
+        GroupLock lock;
+        synchronized (tickLocks) {
+            lock = tickLocks.computeIfAbsent(groupId, id -> new GroupLock());
+            lock.users++;
+        }
+        lock.lock.lock();
+        return lock;
+    }
+
+    private void unlockGroup(@NonNull UUID groupId, @NonNull GroupLock held) {
+        held.lock.unlock();
+        synchronized (tickLocks) {
+            if (--held.users == 0) tickLocks.remove(groupId);
+        }
+    }
+
+    private static final class GroupLock {
+        final @NonNull ReentrantLock lock = new ReentrantLock();
+        // Guarded by tickLocks. Includes waiters before they take the group lock.
+        int users;
+    }
+
     /** Run {@code op} under the per-group lock (shared with {@link #tick}). */
     private <T> T withGroupLock(@NonNull UUID groupId, @NonNull Supplier<T> op) {
-        ReentrantLock lock = tickLocks.computeIfAbsent(groupId, k -> new ReentrantLock());
-        lock.lock();
+        GroupLock lock = lockGroup(groupId);
         try {
             return op.get();
         } finally {
-            lock.unlock();
+            unlockGroup(groupId, lock);
         }
     }
 
     /**
-     * Add a node to the group's plan (the {@code create_node} op). Atomic and validated: the group
-     * must be active, the id unique, and every dependency must reference an existing, live (not
-     * STALE) node - so the plan stays acyclic by construction. The new node starts PENDING; the
-     * next tick dispatches it once its dependencies verify.
+     * Add a node to the group's plan. Atomic and validated: the group must be active, the id
+     * unique, and every dependency must reference an existing, live (not STALE) node - so the plan
+     * stays acyclic by construction. The new node starts PENDING; the next tick dispatches it once
+     * its dependencies verify.
      */
     public @NonNull NodeEdit addNode(
             @NonNull UUID groupId,
@@ -196,13 +222,9 @@ public class GroupOrchestrator {
         return withGroupLock(
                 groupId,
                 () -> {
-                    Group group = registry.get(groupId);
+                    Group group = editableGroup(groupId);
                     if (group == null) {
-                        return new NodeEdit.Rejected("group not found: " + groupId);
-                    }
-                    if (group.state() == GroupState.DISBANDED
-                            || group.state() == GroupState.RECOVERING) {
-                        return new NodeEdit.Rejected("group is no longer active");
+                        return new NodeEdit.Rejected("group is unavailable: " + groupId);
                     }
                     if (nodeId.isBlank()) {
                         return new NodeEdit.Rejected("blank node id");
@@ -293,17 +315,22 @@ public class GroupOrchestrator {
         return withGroupLock(
                 groupId,
                 () -> {
-                    Group group = registry.get(groupId);
-                    if (group == null
-                            || group.state() == GroupState.DISBANDED
-                            || group.state() == GroupState.RECOVERING)
+                    Group group = editableGroup(groupId);
+                    if (group == null)
                         throw new IllegalStateException("Group is no longer available");
                     if (name.isBlank() || responsibility.isBlank())
                         throw new IllegalArgumentException(
                                 "Name and responsibility must not be blank");
                     String mateId =
                             spawner.createNamedMate(groupId, name.strip(), responsibility.strip());
-                    registry.put(group.withMate(mateId, responsibility.strip()));
+                    try {
+                        registry.put(group.withMate(mateId, responsibility.strip()));
+                    } catch (Throwable failure) {
+                        var registered = registry.get(groupId);
+                        if (registered == null || !registered.mates().containsKey(mateId))
+                            spawner.cleanupUnregisteredMate(groupId, mateId, failure);
+                        throw failure;
+                    }
                     return mateId;
                 });
     }
@@ -311,50 +338,85 @@ public class GroupOrchestrator {
     /** Cancels a task node, confirming execution exit for running attempts; idempotent. */
     public @NonNull NodeEdit cancelTask(
             @NonNull UUID groupId, @NonNull String taskId, @NonNull GroupSpawner spawner) {
+        String mate;
+        String dispatch;
+        var lock = lockGroup(groupId);
+        try {
+            Group group = editableGroup(groupId);
+            if (group == null) return new NodeEdit.Rejected("Group unavailable");
+            DagNode node = findTask(group, taskId);
+            if (node == null) return new NodeEdit.Rejected("Unknown task: " + taskId);
+            if (node.state() == DagNode.NodeState.CANCELLED) return new NodeEdit.Applied();
+            if (node.state() == DagNode.NodeState.INTERRUPTED)
+                return new NodeEdit.Rejected(
+                        "Task was interrupted by runtime loss. Exit cannot be confirmed. Inspect"
+                                + " prior side effects before replanning.");
+            if (node.state() == DagNode.NodeState.VERIFIED
+                    || node.state() == DagNode.NodeState.STALE)
+                return new NodeEdit.Rejected("Task is already terminal: " + node.state());
+            if (node.state() != DagNode.NodeState.RUNNING
+                    && node.state() != DagNode.NodeState.CANCEL_REQUESTED) {
+                persistCancellation(group, node, DagNode.NodeState.CANCELLED);
+                return new NodeEdit.Applied();
+            }
+
+            mate = node.assignedMateId();
+            dispatch = node.dispatchId();
+            if (mate == null || dispatch == null)
+                return new NodeEdit.Rejected(
+                        "Missing assignment or dispatch identity. Exit cannot be confirmed.");
+            cancellationSpawners.put(groupId, spawner);
+            if (node.state() == DagNode.NodeState.RUNNING)
+                persistCancellation(group, node, DagNode.NodeState.CANCEL_REQUESTED);
+        } finally {
+            unlockGroup(groupId, lock);
+        }
+
+        // Waiting on one child must not block siblings, scheduler ticks or shutdown.
+        boolean exited = spawner.cancelDispatch(groupId, mate, dispatch, Duration.ofSeconds(2));
         return withGroupLock(
                 groupId,
                 () -> {
-                    Group group = registry.get(groupId);
-                    if (group == null
-                            || group.state() == GroupState.DISBANDED
-                            || group.state() == GroupState.RECOVERING)
-                        return new NodeEdit.Rejected("Group unavailable");
-                    DagNode node =
-                            group.dag().nodes().stream()
-                                    .filter(n -> n.nodeId().equals(taskId))
-                                    .findFirst()
-                                    .orElse(null);
-                    if (node == null) return new NodeEdit.Rejected("Unknown task: " + taskId);
-                    if (node.state() == DagNode.NodeState.CANCELLED) return new NodeEdit.Applied();
-                    if (node.state() == DagNode.NodeState.VERIFIED
-                            || node.state() == DagNode.NodeState.STALE)
-                        return new NodeEdit.Rejected("Task is already terminal: " + node.state());
-                    boolean running =
-                            node.state() == DagNode.NodeState.RUNNING
-                                    || node.state() == DagNode.NodeState.CANCEL_REQUESTED;
-                    DagNode updated =
-                            cancellationState(
-                                    node,
-                                    running
-                                            ? DagNode.NodeState.CANCEL_REQUESTED
-                                            : DagNode.NodeState.CANCELLED);
-                    group = group.withDag(group.dag().withNode(taskId, updated));
-                    registry.put(group);
-                    cancellationSpawners.put(groupId, spawner);
-                    group = advanceCancellations(group, Duration.ofSeconds(2));
-                    registry.put(group);
-                    boolean confirmed =
-                            group.dag().nodes().stream()
-                                    .anyMatch(
-                                            n ->
-                                                    n.nodeId().equals(taskId)
-                                                            && n.state()
-                                                                    == DagNode.NodeState.CANCELLED);
-                    return confirmed
-                            ? new NodeEdit.Applied()
-                            : new NodeEdit.Rejected(
-                                    "Cancellation requested; execution exit is not confirmed. The task still occupies its Mate. Inspect or retry for confirmation.");
+                    Group current = editableGroup(groupId);
+                    if (current == null) return new NodeEdit.Rejected("Group unavailable");
+                    var task = findTask(current, taskId);
+                    if (task == null
+                            || !dispatch.equals(task.dispatchId())
+                            || !mate.equals(task.assignedMateId()))
+                        return new NodeEdit.Rejected(
+                                "Task assignment changed while waiting for cancellation");
+                    if (task.state() == DagNode.NodeState.CANCELLED) return new NodeEdit.Applied();
+                    if (task.state() != DagNode.NodeState.CANCEL_REQUESTED)
+                        return new NodeEdit.Rejected(
+                                "Task is no longer awaiting cancellation: " + task.state());
+                    if (!exited)
+                        return new NodeEdit.Rejected(
+                                "Cancellation requested; execution exit is not confirmed. The task still occupies its Mate. Inspect or retry for confirmation.");
+                    persistCancellation(current, task, DagNode.NodeState.CANCELLED);
+                    return new NodeEdit.Applied();
                 });
+    }
+
+    private void persistCancellation(
+            @NonNull Group group, @NonNull DagNode task, DagNode.@NonNull NodeState state) {
+        var updated = cancellationState(task, state);
+        registry.put(group.withDag(group.dag().withNode(task.nodeId(), updated)));
+    }
+
+    private Group editableGroup(@NonNull UUID groupId) {
+        Group group = registry.get(groupId);
+        if (group == null
+                || closingGroups.contains(groupId)
+                || group.state() == GroupState.DISBANDED
+                || group.state() == GroupState.RECOVERING) return null;
+        return group;
+    }
+
+    private static DagNode findTask(@NonNull Group group, @NonNull String taskId) {
+        return group.dag().nodes().stream()
+                .filter(n -> n.nodeId().equals(taskId))
+                .findFirst()
+                .orElse(null);
     }
 
     private static @NonNull DagNode cancellationState(
@@ -376,7 +438,7 @@ public class GroupOrchestrator {
                 node.requestId());
     }
 
-    private @NonNull Group advanceCancellations(@NonNull Group group, @NonNull Duration timeout) {
+    private @NonNull Group advanceCancellations(@NonNull Group group) {
         GroupSpawner spawner = cancellationSpawners.get(group.groupId());
         if (spawner == null) return group;
         ExecutionDag dag = group.dag();
@@ -386,7 +448,7 @@ public class GroupOrchestrator {
             if (node.state() == DagNode.NodeState.CANCEL_REQUESTED
                     && mate != null
                     && dispatch != null
-                    && spawner.cancelDispatch(group.groupId(), mate, dispatch, timeout))
+                    && spawner.cancelDispatch(group.groupId(), mate, dispatch, Duration.ZERO))
                 dag =
                         dag.withNode(
                                 node.nodeId(),
@@ -398,34 +460,48 @@ public class GroupOrchestrator {
     /** Removes an idle mate after confirming execution exit; unfinished tasks block removal. */
     public @NonNull NodeEdit removeMate(
             @NonNull UUID groupId, @NonNull String mateId, @NonNull GroupSpawner spawner) {
+        String key = groupId + ":" + mateId;
+        NodeEdit admission =
+                withGroupLock(
+                        groupId,
+                        () -> {
+                            Group group = editableGroup(groupId);
+                            if (group == null) return new NodeEdit.Rejected("Group is unavailable");
+                            if (!group.mates().containsKey(mateId))
+                                return new NodeEdit.Rejected(
+                                        "Unknown Mate in this group: " + mateId);
+                            List<String> blockers =
+                                    group.dag().nodes().stream()
+                                            .filter(node -> mateId.equals(node.assignedMateId()))
+                                            .filter(
+                                                    node ->
+                                                            node.state()
+                                                                            != DagNode.NodeState
+                                                                                    .VERIFIED
+                                                                    && node.state()
+                                                                            != DagNode.NodeState
+                                                                                    .CANCELLED
+                                                                    && node.state()
+                                                                            != DagNode.NodeState
+                                                                                    .STALE)
+                                            .map(DagNode::nodeId)
+                                            .toList();
+                            if (!blockers.isEmpty())
+                                return new NodeEdit.Rejected(
+                                        "Mate has unfinished tasks: "
+                                                + String.join(", ", blockers));
+                            retiringMates.add(key);
+                            return new NodeEdit.Applied();
+                        });
+        if (admission instanceof NodeEdit.Rejected) return admission;
+        boolean exited = spawner.stopMateAndConfirm(groupId, mateId);
         return withGroupLock(
                 groupId,
                 () -> {
-                    Group group = registry.get(groupId);
-                    if (group == null
-                            || group.state() == GroupState.DISBANDED
-                            || group.state() == GroupState.RECOVERING)
-                        return new NodeEdit.Rejected("Group is unavailable");
-                    if (!group.mates().containsKey(mateId))
-                        return new NodeEdit.Rejected("Unknown Mate in this group: " + mateId);
-                    List<String> blockers =
-                            group.dag().nodes().stream()
-                                    .filter(node -> mateId.equals(node.assignedMateId()))
-                                    .filter(
-                                            node ->
-                                                    node.state() != DagNode.NodeState.VERIFIED
-                                                            && node.state()
-                                                                    != DagNode.NodeState.CANCELLED
-                                                            && node.state()
-                                                                    != DagNode.NodeState.STALE)
-                                    .map(DagNode::nodeId)
-                                    .toList();
-                    if (!blockers.isEmpty())
-                        return new NodeEdit.Rejected(
-                                "Mate has unfinished tasks: " + String.join(", ", blockers));
-                    String key = groupId + ":" + mateId;
-                    retiringMates.add(key);
-                    if (!spawner.stopMateAndConfirm(groupId, mateId))
+                    Group group = editableGroup(groupId);
+                    if (group == null) return new NodeEdit.Rejected("Group is unavailable");
+                    if (!group.mates().containsKey(mateId)) return new NodeEdit.Applied();
+                    if (!exited)
                         return new NodeEdit.Rejected(
                                 "Stop requested but execution exit is not confirmed. Member retained; retry remove_mate. Independent background processes are not stopped.");
                     registry.put(group.withoutMate(mateId));
@@ -444,12 +520,9 @@ public class GroupOrchestrator {
         return withGroupLock(
                 groupId,
                 () -> {
-                    Group group = registry.get(groupId);
+                    Group group = editableGroup(groupId);
                     if (group == null) {
-                        return new NodeEdit.Rejected("group not found: " + groupId);
-                    }
-                    if (!group.isActive()) {
-                        return new NodeEdit.Rejected("group is no longer active");
+                        return new NodeEdit.Rejected("group is unavailable: " + groupId);
                     }
                     ExecutionDag dag = group.dag();
                     DagNode target = null;
@@ -523,21 +596,21 @@ public class GroupOrchestrator {
                 () -> {
                     Group group = registry.get(groupId);
                     if (group == null) return null;
-                    group = advanceCancellations(group, Duration.ZERO);
                     List<BlackboardMessage> captured = blackboard.readAll(groupId);
-                    long seen = lastSeenSeq.getOrDefault(groupId, 0L);
-                    for (BlackboardMessage message : captured) {
-                        if (message.turnSeq() > seen && group.isActive())
-                            group = ingest(group, message);
+                    if (group.isActive() && !closingGroups.contains(groupId)) {
+                        group = advanceCancellations(group);
+                        long seen = lastSeenSeq.getOrDefault(groupId, 0L);
+                        long through = seen;
+                        for (BlackboardMessage message : captured) {
+                            if (message.turnSeq() > seen) {
+                                group = ingest(group, message);
+                                through = message.turnSeq();
+                            }
+                        }
+                        group = maybeComplete(group);
+                        registry.put(group);
+                        lastSeenSeq.put(groupId, through);
                     }
-                    long through =
-                            captured.stream()
-                                    .mapToLong(BlackboardMessage::turnSeq)
-                                    .max()
-                                    .orElse(seen);
-                    group = maybeComplete(group);
-                    registry.put(group);
-                    lastSeenSeq.put(groupId, Math.max(seen, through));
                     Group current = group;
                     return new Inspection(
                             new GroupSnapshot(
@@ -570,7 +643,7 @@ public class GroupOrchestrator {
             return group;
         }
 
-        group = advanceCancellations(group, Duration.ZERO);
+        group = advanceCancellations(group);
         // 0. Leader's "reasoning" step: assign Mates to PENDING nodes that have no Mate yet. Only
         //    used when no lazy provisioner is wired (the test path) - the HeuristicLeader assigns
         // at
@@ -965,11 +1038,17 @@ public class GroupOrchestrator {
         return group.withState(GroupState.COMPLETED, Instant.now());
     }
 
+    /** On recovery, existing messages remain inspectable without feeding them into the new run. */
+    void resumeAfterExistingMessages(@NonNull UUID groupId) {
+        lastSeenSeq.put(groupId, blackboard.latestSequence(groupId));
+    }
+
     // The removed GroupSpawner is a shared handle owned by GroupRuntime and closed there.
     /** Records completion of an explicitly disbanded group. */
     @SuppressWarnings("resource")
     public void onGroupDisbanded(@NonNull UUID groupId) {
         pendingDispatches.remove(groupId);
+        lastSeenSeq.remove(groupId);
         retiringMates.removeIf(key -> key.startsWith(groupId + ":"));
         cancellationSpawners.remove(groupId);
         log.info("GroupOrchestrator: group {} disbanded", groupId);

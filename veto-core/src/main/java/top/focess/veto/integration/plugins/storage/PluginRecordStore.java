@@ -20,7 +20,6 @@ import top.focess.veto.api.plugin.storage.PluginStorage.Conflict;
 import top.focess.veto.api.plugin.storage.PluginStorage.Document;
 import top.focess.veto.api.plugin.storage.PluginStorage.Entry;
 import top.focess.veto.api.plugin.storage.PluginStorage.Page;
-import top.focess.veto.integration.plugins.storage.PluginStorageBinding.IssuedStorageGrant;
 import top.focess.veto.plugin.runtime.PluginJson;
 import top.focess.veto.util.Nullness;
 import top.focess.veto.vault.UserEntity;
@@ -177,12 +176,11 @@ final class PluginRecordStore implements PluginStorage.Store {
                             row.schemaVersion = document.schemaVersion();
                             row.payload = payload;
                             if (grant != null) {
-                                IssuedStorageGrant issued = binding.validate(grant);
-                                row.user = database.find(UserEntity.class, issued.userId());
+                                UUID userId = binding.validate(grant);
+                                row.user = database.find(UserEntity.class, userId);
                                 if (grant.scope() instanceof Scope.SessionScope session)
                                     row.session =
-                                            binding.validateSession(
-                                                    issued.userId(), session.session());
+                                            binding.validateSession(userId, session.session());
                             }
                             database.persist(row);
                             database.flush();

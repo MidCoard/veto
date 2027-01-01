@@ -5,6 +5,7 @@ import java.util.List;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.agent.tool.RemoteTool;
 import top.focess.veto.api.agent.tool.Tool;
+import top.focess.veto.api.credentials.TemporaryCredentialSource;
 import top.focess.veto.api.event.EventPriority;
 import top.focess.veto.api.event.Listener;
 import top.focess.veto.api.llm.LlmProvider;
@@ -83,6 +84,23 @@ public final class StandardContributionPoints {
                     1,
                     Listener.class,
                     ContributionPoint.Cardinality.MULTIPLE);
+
+    /** Vetoes applied before a proposed action can be published or executed. */
+    public static final @NonNull ContributionPoint<ToolCallPolicy> TOOL_CALL_POLICY =
+            new ContributionPoint<>(
+                    new ContributionId("veto:tool-call-policy"),
+                    1,
+                    ToolCallPolicy.class,
+                    ContributionPoint.Cardinality.MULTIPLE);
+
+    /** Owner-scoped temporary credentials for an approved service invocation. */
+    public static final @NonNull ContributionPoint<TemporaryCredentialSource>
+            TEMPORARY_CREDENTIALS =
+                    new ContributionPoint<>(
+                            new ContributionId("veto:temporary-credentials"),
+                            1,
+                            TemporaryCredentialSource.class,
+                            ContributionPoint.Cardinality.MULTIPLE);
 
     /** Trusted frontend modules and backend action handlers. */
     public static final @NonNull ContributionPoint<FrontendContribution> FRONTEND =
@@ -175,6 +193,8 @@ public final class StandardContributionPoints {
                     LLM_PROVIDERS,
                     LISTENERS,
                     MODEL_RESPONSE,
+                    TOOL_CALL_POLICY,
+                    TEMPORARY_CREDENTIALS,
                     FRONTEND,
                     DATA_LIFECYCLE,
                     RESOURCES,

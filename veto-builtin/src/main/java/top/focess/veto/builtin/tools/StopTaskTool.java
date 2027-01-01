@@ -18,7 +18,7 @@ import top.focess.veto.builtin.process.TaskControlCapability;
  * {@code stop_task} - force-stop a background task launched by {@code run_task}. Idempotent:
  * stopping an already-exited task reports its final status without error.
  */
-@ToolSecurity(capability = ToolCapability.PLUGIN_LOCAL, defaultDanger = Danger.SAFE)
+@ToolSecurity(capability = ToolCapability.TASK_CONTROL, defaultDanger = Danger.SAFE)
 @ToolDoc(
         resultFormats = {ToolResultFormat.JSON},
         description =
@@ -28,7 +28,7 @@ import top.focess.veto.builtin.process.TaskControlCapability;
                 """,
         behavior =
                 """
-                Requests a force-stop of the task's direct process and waits up to five seconds for its final \
+                Requests a force-stop of the task's direct process and waits up to two seconds for its final \
                 status. Idempotent: stopping a task that already exited reports `already_exited` and its \
                 final status without error. The task remains queryable with `view_task`, including its final \
                 output.\
@@ -53,7 +53,7 @@ import top.focess.veto.builtin.process.TaskControlCapability;
                 """,
         errorsAndEdgeCases =
                 """
-                - If the process does not exit within the five-second wait, the returned status may still be \
+                - If the process does not exit within the two-second wait, the returned status may still be \
                 alive; inspect it with `view_task` before assuming termination completed.\
                 """,
         security =

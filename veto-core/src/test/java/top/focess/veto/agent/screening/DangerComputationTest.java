@@ -512,4 +512,29 @@ class DangerComputationTest {
         if (parent == null) throw new AssertionError("expected parent for " + path);
         return parent;
     }
+
+    @Test
+    void uppercaseSecretAndCacheLocationsAreClassified() throws Exception {
+        var secret = Files.createFile(root.resolve(".ENV"));
+        var build = Files.createDirectory(root.resolve("BUILD"));
+        var cached = Files.createFile(build.resolve("data.txt"));
+        var workspace = ws(root);
+        var definition = readDef();
+        assertEquals(
+                Danger.DANGEROUS,
+                dc.compute(
+                        definition,
+                        new ToolCall("view_file", Map.of("path", secret.toString())),
+                        workspace,
+                        DeployerPolicy.FULL_ACCESS,
+                        ProtectedSet.empty()));
+        assertEquals(
+                Danger.ELEVATED,
+                dc.compute(
+                        definition,
+                        new ToolCall("view_file", Map.of("path", cached.toString())),
+                        workspace,
+                        DeployerPolicy.FULL_ACCESS,
+                        ProtectedSet.empty()));
+    }
 }

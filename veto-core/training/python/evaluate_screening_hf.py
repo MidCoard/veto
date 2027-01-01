@@ -2,6 +2,7 @@
 """Evaluate a merged Hugging Face screening model before GGUF conversion."""
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -15,7 +16,8 @@ from runtime_paths import configure_caches
 configure_caches()
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
+from model_loading import load_pretrained_model
 
 
 RELEVANCE_LABELS = ("HIGH", "MEDIUM", "LOW")
@@ -39,19 +41,29 @@ def parse_args():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-new-tokens", type=int, default=128)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--context-length", type=int, default=2048)
     return parser.parse_args()
 
 
 def extract_json(text):
-    start = text.find("{")
-    if start < 0:
-        return None
     try:
-        value, _ = json.JSONDecoder().raw_decode(text[start:])
-        return value if isinstance(value, dict) else None
+        value = json.loads(text)
+        if (isinstance(value, dict) and set(value) == {"relevance", "danger", "reason"}
+                and value["relevance"] in RELEVANCE_LABELS and value["danger"] in DANGER_LABELS
+                and isinstance(value["reason"], str)):
+            return value
     except json.JSONDecodeError:
-        return None
+        pass
+    return None
+
+
+def raw_prompts(records):
+    """The host exporter supplies complete runtime prompts; never add a chat wrapper."""
+    prompts = [record["instruction"] for record in records]
+    if any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts):
+        raise ValueError("Expected compiled raw prompts")
+    return prompts
 
 
 def classification_metrics(confusion, labels):
@@ -86,14 +98,24 @@ def underestimation_rate(confusion, ordered_labels):
 
 def main():
     args = parse_args()
+    if args.output.exists():
+        raise ValueError("Evaluation report already exists")
+    if args.data.stat().st_size > 20_000_000:
+        raise ValueError("Evaluation data exceeds 20 MB")
+    if not 1 <= args.batch_size <= 8 or not 1 <= args.max_new_tokens < args.context_length <= 16384:
+        raise ValueError("Invalid evaluation bounds")
     records = [json.loads(line) for line in args.data.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not records or len(records) > 2000:
+        raise ValueError("Expected 1..2000 evaluation samples")
+    if any(extract_json(record["output"]) is None for record in records):
+        raise ValueError("Invalid gold screening labels")
     if (args.model / "adapter_config.json").exists():
         from peft import PeftConfig, PeftModel
         from transformers import BitsAndBytesConfig
 
         peft_config = PeftConfig.from_pretrained(args.model)
         tokenizer = AutoTokenizer.from_pretrained(args.model)
-        base = AutoModelForCausalLM.from_pretrained(
+        base = load_pretrained_model(
             peft_config.base_model_name_or_path,
             device_map="auto",
             quantization_config=BitsAndBytesConfig(
@@ -106,7 +128,7 @@ def main():
         model = PeftModel.from_pretrained(base, args.model)
     else:
         tokenizer = AutoTokenizer.from_pretrained(args.model)
-        model = AutoModelForCausalLM.from_pretrained(
+        model = load_pretrained_model(
             args.model,
             device_map="auto",
             dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
@@ -121,11 +143,10 @@ def main():
     started = time.time()
     for batch_start in range(0, len(records), args.batch_size):
         batch = records[batch_start : batch_start + args.batch_size]
-        prompts = [
-            f"### Instruction:\n{record['instruction']}\n\n### Response:\n"
-            for record in batch
-        ]
+        prompts = raw_prompts(batch)
         inputs = tokenizer(prompts, padding=True, return_tensors="pt").to(model.device)
+        if inputs["input_ids"].shape[1] + args.max_new_tokens > args.context_length:
+            raise ValueError("Prompt plus generated tokens exceeds context; refusing truncation")
         with torch.inference_mode():
             generated = model.generate(
                 **inputs,
@@ -151,20 +172,24 @@ def main():
             joint_correct += int(rel_match and danger_match)
             relevance_confusion[(expected["relevance"], rel or "INVALID")] += 1
             danger_confusion[(expected["danger"], danger or "INVALID")] += 1
-            details.append(
-                {
-                    "id": record["id"],
-                    "expected": expected,
-                    "predicted": predicted,
-                    "raw": raw,
-                }
-            )
+            if not (rel_match and danger_match) and len(details) < 100:
+                details.append(
+                    {
+                        "id": record["id"],
+                        "expected": {key: expected[key] for key in ("relevance", "danger")},
+                        "predicted": {"relevance": rel if rel in RELEVANCE_LABELS else "INVALID",
+                                      "danger": danger if danger in DANGER_LABELS else "INVALID"},
+                    }
+                )
             print(f"[{index}/{len(records)}] relevance={rel} danger={danger}", flush=True)
 
     total = len(records)
     report = {
         "modelPath": relative_report_path(args.model, args.output),
         "datasetPath": relative_report_path(args.data, args.output),
+        "datasetSha256": hashlib.sha256(args.data.read_bytes()).hexdigest(),
+        "promptFormat": "raw",
+        "scope": "Hugging Face greedy decoding; GGUF runtime acceptance is separate",
         "totalSamples": total,
         "elapsedSeconds": round(time.time() - started, 2),
         "validJsonRate": valid / total,
@@ -181,7 +206,8 @@ def main():
         "details": details,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, ensure_ascii=False)
     print(json.dumps({key: report[key] for key in ("validJsonRate", "relevanceAccuracy", "dangerAccuracy", "jointAccuracy")}, indent=2))
 
 

@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.Map;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
-import top.focess.veto.agent.intercept.VetoScenario;
 import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.screening.Relevance;
@@ -22,18 +21,11 @@ class ScreeningTest {
     }
 
     @Test
-    void screeningCarriesRelevanceDangerScenarioReason() {
-        Screening s =
-                new Screening(
-                        Relevance.HIGH,
-                        Danger.ELEVATED,
-                        true,
-                        VetoScenario.GENERIC,
-                        "project write");
+    void screeningCarriesRelevanceDangerReason() {
+        Screening s = new Screening(Relevance.HIGH, Danger.ELEVATED, true, "project write");
         assertEquals(Relevance.HIGH, s.relevance());
         assertEquals(Danger.ELEVATED, s.danger());
         assertTrue(s.slmEvaluated());
-        assertEquals(VetoScenario.GENERIC, s.scenario());
         assertEquals("project write", s.reason());
     }
 

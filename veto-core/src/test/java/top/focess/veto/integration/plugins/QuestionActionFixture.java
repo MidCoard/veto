@@ -49,8 +49,7 @@ public final class QuestionActionFixture implements AutoCloseable {
         ReflectionTestUtils.setField(unselected, "id", session.getId());
         unselected.setPluginBindings(List.of());
         when(sessions.findById(session.getId())).thenReturn(Optional.of(unselected));
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-                        session.getName(), session.getUserId()))
+        when(sessions.findByIdAndUserId(session.getId(), session.getUserId()))
                 .thenReturn(Optional.of(unselected));
     }
 
@@ -136,8 +135,7 @@ public final class QuestionActionFixture implements AutoCloseable {
                         UUID.fromString("58e341e3-0de3-571d-81db-520951bc691b"),
                         session.getId(),
                         "agent");
-        when(sessions.findFirstByNameAndUserIdOrderByLastActiveAtDesc(
-                        "session", session.getUserId()))
+        when(sessions.findByIdAndUserId(session.getId(), session.getUserId()))
                 .thenReturn(Optional.of(session));
         selected = spy(new SessionPlugins(manager, sessions));
         when(sessions.findById(session.getId())).thenReturn(Optional.of(session));

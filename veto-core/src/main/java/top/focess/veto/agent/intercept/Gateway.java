@@ -2,11 +2,12 @@ package top.focess.veto.agent.intercept;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Optional;
 import java.util.function.UnaryOperator;
 import org.jspecify.annotations.NonNull;
@@ -50,6 +51,8 @@ public class Gateway {
 
     private static final @NonNull Logger log =
             LoggerFactory.getLogger("top.focess.veto.agent.intercept.Gateway");
+
+    private static final @NonNull ObjectMapper JSON = new ObjectMapper();
 
     private final @NonNull Workspace workspace;
     private final @NonNull DangerComputation dangerComputation;
@@ -173,7 +176,7 @@ public class Gateway {
             var context = new LinkedHashMap<String, Object>();
             if (executionContext != null) context.put("execution", executionContext);
             context.put("action", planStep);
-            executionContext = new ObjectMapper().valueToTree(context).toString();
+            executionContext = JSON.valueToTree(context).toString();
         }
         if (def instanceof AgentToolDefinition) {
             return new GatewayResult.NotScreened();
@@ -182,19 +185,11 @@ public class Gateway {
                 accessScope.apply(
                         ToolExecutionPermit.capture(call, def, workspace, policy, protectedSet));
         if (prepared != null) executionPermit = executionPermit.withPreparation(prepared);
-        List<@NonNull String> paths = executionPermit.requestedPaths();
-        // drift is a correctness check on writes — checked before danger.
-        if (def.capability() == ToolCapability.WORKSPACE_WRITE) {
-            GatewayResult.DriftResult drift = checkWriteDrift(paths, executionPermit);
-            if (drift != null) {
-                return drift;
-            }
-        }
         Danger deterministicDanger =
                 dangerComputation.compute(
                         def, call, workspace, policy, protectedSet, executionPermit);
         Optional<SlmScreening> advisory =
-                prepared != null && prepared.intent() instanceof ToolPreparation.DisclosureIntent
+                prepared != null && prepared.intent() instanceof ToolPreparation.CredentialIntent
                         ? Optional.empty()
                         : slmScreeningProvider.screen(
                                 call, def, activeTask, thought, executionContext);
@@ -207,12 +202,14 @@ public class Gateway {
             danger = maxDanger(danger, Danger.DANGEROUS);
         }
         Relevance relevance = advisory.map(SlmScreening::relevance).orElse(Relevance.HIGH);
-        VetoScenario scenario = scenarioFor(danger, def);
+        if (danger != Danger.CRITICAL && def.capability() == ToolCapability.WORKSPACE_WRITE) {
+            var drift = checkWriteDrift(executionPermit);
+            if (drift != null) return drift;
+        }
         String reason = reasonFor(deterministicDanger, advisory.orElse(null), danger, def);
         if (prepared != null) reason += "\nPrepared execution: " + prepared.summary();
         return new GatewayResult.Screened(
-                new Screening(relevance, danger, advisory.isPresent(), scenario, reason),
-                executionPermit);
+                new Screening(relevance, danger, advisory.isPresent(), reason), executionPermit);
     }
 
     /**
@@ -247,29 +244,6 @@ public class Gateway {
         return left.ordinal() >= right.ordinal() ? left : right;
     }
 
-    private @NonNull VetoScenario scenarioFor(@NonNull Danger danger, @NonNull ToolDefinition def) {
-        if (danger == Danger.CRITICAL)
-            return VetoScenario
-                    .EXEC_DETERMINISTIC; // E1-style; the registry offers options per scenario
-        return switch (def.capability()) {
-            case WORKSPACE_READ -> VetoScenario.READ;
-            case WORKSPACE_WRITE ->
-                    VetoScenario
-                            .GENERIC; // non-drift write — generic (no WRITE_DRIFT scenario here)
-            case PROCESS_EXECUTION, NETWORK_EGRESS, REMOTE_UNKNOWN ->
-                    VetoScenario.EXEC_FIRST_TIME; // E3 first-time pattern
-            case TASK_CONTROL,
-                    PRIVILEGED,
-                    LOOP_CONTROL,
-                    DELEGATION,
-                    GROUP_CONTROL,
-                    PLUGIN_LOCAL,
-                    USER_INTERACTION,
-                    AGENT_CONTROL ->
-                    VetoScenario.GENERIC;
-        };
-    }
-
     private @NonNull String reasonFor(
             @NonNull Danger deterministicDanger,
             SlmScreening advisory,
@@ -294,17 +268,17 @@ public class Gateway {
 
     /** Returns a drift result if a write target changed since the agent last read it, else null. */
     private GatewayResult.DriftResult checkWriteDrift(
-            @NonNull List<@NonNull String> paths, @NonNull ToolExecutionPermit executionPermit) {
-        for (String path : paths) {
-            ReadHistory.Snapshot prior = readHistory.lookup(path).orElse(null);
-            if (prior == null) {
-                continue; // write without prior read — nothing to compare, proceed
-            }
-            Path hostPath = workspace.pathResolver().resolveToHost(path).hostPath();
-            String currentHash = hostPath == null ? "<unresolved>" : computeHash(hostPath);
+            @NonNull ToolExecutionPermit executionPermit) {
+        for (var target : executionPermit.filesystemPaths().values()) {
+            Path hostPath = target.hostPath();
+            if (hostPath == null) continue;
+            ReadHistory.Snapshot prior = readHistory.lookup(hostPath.toString()).orElse(null);
+            if (prior == null) continue;
+            String currentHash = computeHash(hostPath, prior.fileSize());
             if (!prior.sha256Hash().equals(currentHash)) {
+                String requested = target.requestedPath();
                 return new GatewayResult.DriftResult(
-                        path, buildDiff(path, prior, currentHash), executionPermit);
+                        requested, buildDiff(requested, prior, currentHash), executionPermit);
             }
         }
         return null;
@@ -330,16 +304,28 @@ public class Gateway {
 
     // ── Hashing ──────────────────────────────────────────────────────────────
 
-    private static @NonNull String computeHash(@NonNull Path path) {
+    private static @NonNull String computeHash(@NonNull Path path, long expectedSize) {
         try {
-            if (!Files.exists(path)) {
-                return "<missing>";
+            long size = Files.size(path);
+            if (size != expectedSize) return "<different size>";
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return "<not a file>";
+            MessageDigest digest = ReadHistory.digest();
+            try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] buffer = new byte[64 * 1024];
+                long remaining = size;
+                while (remaining > 0) {
+                    int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                    if (count < 0) return "<different size>";
+                    digest.update(buffer, 0, count);
+                    remaining -= count;
+                }
+                if (input.read() != -1) return "<different size>";
+                return HexFormat.of().formatHex(digest.digest());
             }
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(Files.readAllBytes(path));
-            return HexFormat.of().formatHex(digest);
-        } catch (Exception e) {
-            log.warn("Failed to hash {}", path, e);
+        } catch (NoSuchFileException ignored) {
+            return "<missing>";
+        } catch (Exception failure) {
+            log.warn("Failed to hash {}", path, failure);
             return "<error>";
         }
     }

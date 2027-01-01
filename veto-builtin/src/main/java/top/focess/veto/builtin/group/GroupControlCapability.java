@@ -44,17 +44,6 @@ public interface GroupControlCapability {
     /** Posts a blackboard message to the given receiver. */
     void post(@NonNull String receiver, @NonNull MessageType type, @NonNull String payload);
 
-    /**
-     * Adds a plan node; {@code mateId} pins an existing mate and {@code newMate} forces a new one.
-     */
-    @NonNull NodeEdit addNode(
-            @NonNull String id,
-            @NonNull String description,
-            @NonNull String skillset,
-            @NonNull Set<String> dependencies,
-            String mateId,
-            boolean newMate);
-
     /** Retires the plan node with the given id. */
     @NonNull NodeEdit removeNode(@NonNull String id);
 

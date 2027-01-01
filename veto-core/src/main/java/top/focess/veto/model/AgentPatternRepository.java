@@ -18,17 +18,11 @@ public interface AgentPatternRepository extends JpaRepository<AgentPatternEntity
     /** All patterns owned by {@code userId}. */
     @NonNull List<AgentPatternEntity> findByUserId(@NonNull UUID userId);
 
-    /**
-     * The user's pattern with the given name; throws {@code NonUniqueResultException} if legacy
-     * duplicate rows share the {@code (name, userId)} pair (see {@link #existsByNameAndUserId}).
-     */
+    /** The user's pattern with the given name. */
     @NonNull Optional<AgentPatternEntity> findByNameAndUserId(
             @NonNull String name, @NonNull UUID userId);
 
-    /**
-     * Duplicate-tolerant existence check (unlike {@link #findByNameAndUserId}, which throws when
-     * legacy duplicate rows exist).
-     */
+    /** Whether the user already has a pattern with this name. */
     boolean existsByNameAndUserId(@NonNull String name, @NonNull UUID userId);
 
     /**

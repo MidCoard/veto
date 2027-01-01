@@ -55,9 +55,7 @@ public final class ScriptPlugin extends VetoPlugin {
             @NonNull String digest,
             @NonNull List<ScriptTool> descriptors,
             @NonNull Path snapshot,
-            @NonNull Path node,
             @NonNull Path executable,
-            long timeoutMillis,
             @NonNull ScriptHost host,
             boolean ownsHost) {
         this.host = host;

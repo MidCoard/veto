@@ -17,13 +17,13 @@ import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.tool.*;
 
 /**
- * {@code read_github_repository} - read GitHub repository information using an imported credential.
+ * {@code read_github_repository} - read GitHub repository information using a protected credential.
  */
 @ToolSecurity(capability = ToolCapability.NETWORK_EGRESS, defaultDanger = Danger.DANGEROUS)
 @ToolDoc(
         description =
                 """
-                Read GitHub repository information using an imported credential.\
+                Read GitHub repository information using a protected credential.\
                 """,
         behavior =
                 """
@@ -31,11 +31,11 @@ import top.focess.veto.api.agent.tool.*;
                 """,
         whenToUse =
                 """
-                Read a repository using an imported GitHub credential_ref.\
+                Use a GitHub credential reference or an unassigned reference approved for this GitHub request.\
                 """,
         whenNotToUse =
                 """
-                No plaintext or arbitrary URLs. Import approval does not authorize this request.\
+                Never send plaintext or arbitrary URLs. Do not use credentials assigned to other services.\
                 """,
         resultContract =
                 """
@@ -51,8 +51,7 @@ import top.focess.veto.api.agent.tool.*;
                 """,
         security =
                 """
-                The credential is used by reference only; its secret never enters arguments, results, or \
-                URLs. Requests go only to api.github.com.\
+                Each approval permits one use at api.github.com. Temporary references stay out of the vault.\
                 """,
         resultFormats = {ToolResultFormat.JSON},
         returnExamples = {
@@ -103,7 +102,11 @@ public final class ReadGitHubRepositoryTool extends NetworkEgressTool<ReadGitHub
 
     /** Model-facing arguments of {@code read_github_repository}. */
     public record Args(
-            @Doc("Imported credential_ref; never a plaintext token.") @NonNull String credentialRef,
+            @CredentialReference(service = "github")
+                    @StringConstraint(pattern = CredentialReference.PATTERN)
+                    @Doc(
+                            "Pass the entire [SECRET_REF:...] marker or its cred_ or s_ ID. Never send plaintext.")
+                    @NonNull String credentialRef,
             @StringConstraint(pattern = "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
                     @Doc("GitHub repository owner login, not the credential owner.")
                     @NonNull String repositoryOwner,
@@ -134,7 +137,7 @@ public final class ReadGitHubRepositoryTool extends NetworkEgressTool<ReadGitHub
             @NonNull Args args, @NonNull NetworkEgressCapability restricted) {
         var answer = new AtomicReference<String>();
         var status = new AtomicInteger();
-        try (var lease = restricted.openImportedCredential("credentialRef", "github")) {
+        try (var lease = restricted.openCredential("credentialRef")) {
             lease.use(
                     value -> {
                         String secret = new String(value);

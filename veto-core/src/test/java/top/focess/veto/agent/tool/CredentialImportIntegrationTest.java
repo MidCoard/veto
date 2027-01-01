@@ -55,7 +55,8 @@ class CredentialImportIntegrationTest {
                         List.of(),
                         context,
                         PluginTestSupport.sessionPlugins(plugins),
-                        PluginTestSupport.eventManager(plugins));
+                        PluginTestSupport.eventManager(plugins),
+                        new DeployerPolicyConfiguration());
         engine.afterSingletonsInstantiated();
         return engine;
     }
@@ -84,17 +85,7 @@ class CredentialImportIntegrationTest {
             var workspace = Workspace.single(directory, PathMode.REAL);
             var call =
                     new ToolCall(
-                            IMPORT_TOOL,
-                            Map.of(
-                                    "value",
-                                    reference,
-                                    "visibility",
-                                    "PRIVATE",
-                                    "service",
-                                    "github",
-                                    "label",
-                                    "Repository"),
-                            "call");
+                            IMPORT_TOOL, selectionArgs(reference, "github", "Repository"), "call");
             assertThrows(
                     SecurityException.class, () -> open(access, reference, "github", "Repository"));
 
@@ -123,7 +114,13 @@ class CredentialImportIntegrationTest {
                             new ToolCall(
                                     call.toolName(),
                                     Map.of(
-                                            "value",
+                                            "startLine",
+                                            1,
+                                            "endLine",
+                                            1,
+                                            "startText",
+                                            reference,
+                                            "endText",
                                             reference,
                                             "visibility",
                                             "PRIVATE",
@@ -177,21 +174,31 @@ class CredentialImportIntegrationTest {
         }
     }
 
+    private static @NonNull Map<@NonNull String, Object> selectionArgs(
+            @NonNull String reference, @NonNull String service, @NonNull String label) {
+        return Map.of(
+                "startLine",
+                1,
+                "endLine",
+                1,
+                "startText",
+                reference,
+                "endText",
+                reference,
+                "visibility",
+                "PRIVATE",
+                "service",
+                service,
+                "label",
+                label);
+    }
+
     private static VaultAccess.@NonNull Handle open(
             @NonNull VaultAccess access,
             @NonNull String reference,
             @NonNull String service,
             @NonNull String label) {
-        return access.open(
-                Map.of(
-                        "value",
-                        reference,
-                        "visibility",
-                        "PRIVATE",
-                        "service",
-                        service,
-                        "label",
-                        label));
+        return access.open(selectionArgs(reference, service, label));
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"}) // The contributed handler is a CapabilityTool<?>.
@@ -214,12 +221,7 @@ class CredentialImportIntegrationTest {
         Object args =
                 Nullness.requireNonNull(
                         mapper.treeToValue(
-                                mapper.valueToTree(
-                                        Map.of(
-                                                "value", reference,
-                                                "visibility", "PRIVATE",
-                                                "service", service,
-                                                "label", label)),
+                                mapper.valueToTree(selectionArgs(reference, service, label)),
                                 tool.getArgsClass()));
         return ((CapabilityTool) tool).execute(args);
     }

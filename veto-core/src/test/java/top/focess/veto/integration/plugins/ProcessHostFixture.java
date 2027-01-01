@@ -20,6 +20,7 @@ import top.focess.veto.agent.SessionAgentRegistry;
 import top.focess.veto.agent.VetoAgent;
 import top.focess.veto.agent.capability.CapabilityAccess;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.tool.*;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.tool.*;
@@ -201,7 +202,8 @@ public final class ProcessHostFixture implements AutoCloseable {
                             extra,
                             app,
                             selected,
-                            Mockito.mock(EventManager.class));
+                            Mockito.mock(EventManager.class),
+                            new DeployerPolicyConfiguration());
             ReflectionTestUtils.invokeMethod(engine, "init");
         } catch (Exception failure) {
             lifecycle.shutdown();

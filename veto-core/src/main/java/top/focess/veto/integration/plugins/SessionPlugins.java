@@ -11,11 +11,14 @@ import java.util.stream.Collectors;
 import org.jspecify.annotations.NonNull;
 import org.springframework.stereotype.Service;
 import top.focess.veto.agent.loop.PromptLibrary;
+import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.api.agent.control.SourceEvidence;
+import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.llm.VetoResponse;
 import top.focess.veto.api.plugin.PluginBinding;
 import top.focess.veto.api.plugin.PluginState;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.plugin.agent.AgentHost;
 import top.focess.veto.api.plugin.agent.AgentProfile;
 import top.focess.veto.api.plugin.contract.AgentConfiguration;
@@ -24,6 +27,7 @@ import top.focess.veto.api.plugin.contract.JsonValues;
 import top.focess.veto.api.plugin.contract.ModelResponsePolicy;
 import top.focess.veto.api.plugin.contract.PluginFailure;
 import top.focess.veto.api.plugin.contract.StandardContributionPoints;
+import top.focess.veto.api.plugin.contract.ToolCallPolicy;
 import top.focess.veto.api.plugin.contribution.ContributionPoint;
 import top.focess.veto.api.plugin.storage.PluginStorage;
 import top.focess.veto.integration.plugins.storage.PluginInvocationContext;
@@ -130,6 +134,51 @@ public class SessionPlugins {
             }
         }
         return result;
+    }
+
+    /** Obtain a temporary buffer from the unique selected source. The lease wipes this copy. */
+    @SuppressWarnings("resource") // The manager owns the activation handle.
+    public char @NonNull [] copyTemporaryCredential(
+            Scope.@NonNull AgentScope owner, @NonNull String reference, @NonNull String service) {
+        var publication = manager.registry();
+        var ids = selectedIds(owner.session(), publication);
+        var sources =
+                publication.entries(StandardContributionPoints.TEMPORARY_CREDENTIALS).stream()
+                        .filter(entry -> ids.contains(entry.source().namespace()))
+                        .toList();
+        if (sources.size() != 1) throw new SecurityException("Credential source is unavailable");
+        var source = sources.getFirst();
+        var plugin = publication.plugin(source.source().namespace());
+        try {
+            return plugin.execute(() -> source.implementation().copy(owner, reference, service))
+                    .orElseThrow(() -> new SecurityException("Temporary credential unavailable"));
+        } catch (PluginFailure failure) {
+            throw new SecurityException("Temporary credential unavailable");
+        }
+    }
+
+    /** Consult every selected policy under its own activation before the first side effect. */
+    // WHY: the registry owns the selected activation handles.
+    @SuppressWarnings("resource")
+    public void checkToolCall(
+            Scope.@NonNull AgentScope owner, @NonNull ToolCall call, ToolDefinition definition) {
+        var publication = manager.registry();
+        var ids = selectedIds(owner.session(), publication);
+        var registration =
+                definition instanceof NativeToolDefinition nativeTool
+                        ? new ToolCallPolicy.Registration(
+                                nativeTool.toolClass(), nativeTool.argsClass())
+                        : null;
+        for (var entry : publication.entries(StandardContributionPoints.TOOL_CALL_POLICY)) {
+            if (!ids.contains(entry.source().namespace())) continue;
+            var plugin = publication.plugin(entry.source().namespace());
+            try {
+                if (!plugin.execute(() -> entry.implementation().allows(owner, call, registration)))
+                    throw new SecurityException("Tool batch rejected by plugin policy");
+            } catch (PluginFailure failure) {
+                throw new SecurityException("Tool policy unavailable");
+            }
+        }
     }
 
     /** Opens the model-response policies of the session's selected plugins in catalog order. */
@@ -259,8 +308,7 @@ public class SessionPlugins {
         try {
             var installed = publication.plugin(canonical);
             if (installed.state() != PluginState.ACTIVE) return BoundPluginAvailability.INACTIVE;
-            if (!selected.version().equals(installed.identity().version())
-                    || !selected.revision().equals(installed.binding().revision()))
+            if (!installed.matchesBinding(selected))
                 return BoundPluginAvailability.REVISION_MISMATCH;
             return BoundPluginAvailability.AVAILABLE;
         } catch (IllegalArgumentException missing) {

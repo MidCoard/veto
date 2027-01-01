@@ -92,6 +92,7 @@ public interface ToolErrorCode {
          * The named skill is not registered or its stored content failed integrity verification.
          */
         SKILL_NOT_FOUND,
+        SKILL_NAME_CONFLICT,
 
         /** The requested tool name is not registered for this agent. */
         UNKNOWN_TOOL

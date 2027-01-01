@@ -1,5 +1,6 @@
 package top.focess.veto.agent.tool.builtin;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -171,6 +172,25 @@ class PathToolsTest {
 
         assertEquals("ok", replaced.get("status").asText());
         assertEquals("first\nupdated\n", Files.readString(file));
+    }
+
+    @Test
+    void replacementRejectsInvalidUtf8WithoutChangingBytes(@TempDir @NonNull Path root)
+            throws Exception {
+        var file = root.resolve("invalid.txt");
+        byte[] original = {'a', 'b', (byte) 0xff};
+        Files.write(file, original);
+        permit("replace_file_content", root, Map.of("absolutePath", file.toString()));
+        var error =
+                assertThrows(
+                        ToolExecutionException.class,
+                        () ->
+                                CapabilityTestCalls.execute(
+                                        new ReplaceFileContentTool(),
+                                        new ReplaceFileContentTool.Args(
+                                                file.toString(), 1, 1, "ab", "updated")));
+        assertEquals(ToolErrorCode.VALIDATION.INVALID_UTF8, error.errorCode());
+        assertArrayEquals(original, Files.readAllBytes(file));
     }
 
     @Test

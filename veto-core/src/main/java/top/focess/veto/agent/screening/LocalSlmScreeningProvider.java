@@ -74,7 +74,7 @@ public class LocalSlmScreeningProvider implements SlmScreeningProvider {
         }
     }
 
-    private static @NonNull String buildPrompt(
+    static @NonNull String buildPrompt(
             @NonNull ToolCall call,
             @NonNull ToolDefinition def,
             String activeTask,

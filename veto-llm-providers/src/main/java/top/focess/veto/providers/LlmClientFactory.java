@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.llm.LlmClient;
 import top.focess.veto.api.llm.PromptRenderer;
+import top.focess.veto.api.llm.ResolvedRequest;
 
 /**
  * Generic, type-safe cache for LLM SDK clients. SDK clients (the expensive part with OkHttp pools)
@@ -118,6 +119,17 @@ public class LlmClientFactory implements AutoCloseable {
     }
 
     // ── Convenience methods (return our own LlmClient, not SDK types) ────────
+
+    /** A local port belongs to one model process and may change after each restart. */
+    LlmClient.@NonNull RawCompletion completeLocal(
+            @NonNull String endpoint, @NonNull ResolvedRequest request) throws Exception {
+        var sdk = LlmClientRegistration.openAiClient(endpoint, request.apiKey());
+        try {
+            return new OpenAiLlmClient(sdk, true, "Local", objectMapper, prompts).complete(request);
+        } finally {
+            sdk.close();
+        }
+    }
 
     /**
      * Returns an {@link LlmClient} backed by a cached {@code OpenAIClient}. For OpenAI and

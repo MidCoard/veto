@@ -93,6 +93,11 @@ final class AgentToolExecution {
         this.sessionId = sessionId;
     }
 
+    void checkProposals(@NonNull List<ToolCall> calls) {
+        for (var call : calls)
+            hooks.checkToolCall(call, toolEngine.resolveDefinition(call.toolName()));
+    }
+
     ToolCallContextHolder.ResponseDirective executeToolCalls(
             @NonNull List<ToolCall> calls,
             String thought,
@@ -167,6 +172,7 @@ final class AgentToolExecution {
 
             // 2. Hold phase
             List<ToolCall> skippedCalls = new ArrayList<>();
+            List<ToolCall> rereadCalls = new ArrayList<>();
             if (hasVeto || hasRefused) {
                 boolean batchApproved = true;
                 // Why the batch aborts - recorded into the synthesized REFUSED observations so
@@ -191,7 +197,7 @@ final class AgentToolExecution {
                         List<VetoOption> offered = List.of(VetoOption.EXEC_DECLINE);
                         toolBoundary.register(screened, offered, Danger.CRITICAL, null);
                         output.emitVetoRequired(
-                                call,
+                                screened.displayCall(),
                                 new ApprovalDecision.Prompt(
                                         VetoScenario.GENERIC, offered, Danger.CRITICAL, null),
                                 offered,
@@ -209,10 +215,15 @@ final class AgentToolExecution {
                         List<VetoOption> offered = p.options();
                         toolBoundary.register(screened, offered, p.danger(), p.relevance());
                         output.emitVetoRequired(
-                                call, p, offered, toolBoundary.approvalSequence(callId));
+                                screened.displayCall(),
+                                p,
+                                offered,
+                                toolBoundary.approvalSequence(callId));
                         InterceptResolution resolution = awaitResolution(callId, invocation);
 
-                        if (resolution.option() == VetoOption.DECLINE_AND_CONTINUE) {
+                        if (resolution.option() == VetoOption.REREAD) {
+                            rereadCalls.add(call);
+                        } else if (resolution.option() == VetoOption.DECLINE_AND_CONTINUE) {
                             skippedCalls.add(call);
                             invocation
                                     .request()
@@ -251,6 +262,13 @@ final class AgentToolExecution {
                 ToolCall call = calls.get(i);
                 if (cancelledCalls.contains(call.callId())) {
                     cancelledCall(call, batch);
+                } else if (rereadCalls.contains(call)) {
+                    output.appendToolCall(call, batch.modelCallId());
+                    output.appendToolResponse(
+                            call.toolName(),
+                            call.callId(),
+                            refusedObservation(resolutionRereadReason()),
+                            false);
                 } else if (skippedCalls.contains(call)) {
                     output.appendToolCall(call, batch.modelCallId());
                     output.appendToolResponse(
@@ -339,7 +357,8 @@ final class AgentToolExecution {
                         sessionId,
                         invocation.presentation(),
                         executionPermit.withCaller(agentId, userId, sessionId),
-                        invocation.request().episode.id()));
+                        invocation.request().episode.id(),
+                        toolBoundary.readHistory()));
         try {
             if (responses.submissionKind(call.toolName()) != null) {
                 var exchange = batch.exchange;
@@ -438,6 +457,7 @@ final class AgentToolExecution {
         if (!invocation.whitelistedTools().contains(call.toolName()))
             throw new SecurityException("Tool is not available in this role: " + call.toolName());
         ToolDefinition def = toolEngine.resolveDefinition(call.toolName());
+        hooks.checkToolCall(call, def);
         if (def == null) {
             return toolNotFound(call, batch);
         }
@@ -559,7 +579,8 @@ final class AgentToolExecution {
         List<VetoOption> offered = p.options();
         String callId = call.callId();
         toolBoundary.register(screened, offered, p.danger(), p.relevance());
-        output.emitVetoRequired(call, p, offered, toolBoundary.approvalSequence(callId));
+        output.emitVetoRequired(
+                screened.displayCall(), p, offered, toolBoundary.approvalSequence(callId));
         InterceptResolution resolution = awaitResolution(callId, invocation);
         runner.setActivity(ExecutionControl.Activity.TOOL);
         if (resolution.isRefusal()) {
@@ -567,10 +588,18 @@ final class AgentToolExecution {
             output.appendToolResponse(
                     call.toolName(),
                     call.callId(),
-                    AgentToolExecution.refusedObservation(resolution.refusalReason()),
+                    AgentToolExecution.refusedObservation(
+                            resolution.option() == VetoOption.REREAD
+                                    ? resolutionRereadReason()
+                                    : resolution.refusalReason()),
                     false);
             return null;
         }
         return call;
+    }
+
+    private static @NonNull String resolutionRereadReason() {
+        return "The client requested a reread. Read the current target before proposing another"
+                + " write.";
     }
 }

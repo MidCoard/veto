@@ -6,8 +6,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import org.jspecify.annotations.NonNull;
-import top.focess.veto.agent.tool.AgentToolDefinition;
-import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.agent.workspace.Resolution;
 import top.focess.veto.agent.workspace.Workspace;
@@ -44,7 +42,7 @@ public final class MatchKeyExtractor {
         if (def == null) {
             return null;
         }
-        Map<@NonNull String, @NonNull ParamCategory> hints = paramHints(def);
+        Map<@NonNull String, @NonNull ParamCategory> hints = def.paramHints();
         if (hints.isEmpty()) {
             return null;
         }
@@ -125,16 +123,5 @@ public final class MatchKeyExtractor {
             }
         }
         return new ArrayList<>(flags);
-    }
-
-    private static @NonNull Map<@NonNull String, @NonNull ParamCategory> paramHints(
-            @NonNull ToolDefinition def) {
-        if (def instanceof NativeToolDefinition n) {
-            return n.paramHints();
-        }
-        if (def instanceof AgentToolDefinition a) {
-            return a.paramHints();
-        }
-        return Map.of();
     }
 }

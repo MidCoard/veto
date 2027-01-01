@@ -77,6 +77,7 @@ class SessionPluginsUnavailableTest {
         when(runtime.state()).thenReturn(PluginState.ACTIVE);
         when(runtime.identity()).thenReturn(new PluginIdentity("changed.plugin", "1.0.0"));
         when(runtime.binding()).thenReturn(new PluginBinding("changed.plugin", "1.0.0", "1.0.0"));
+        when(runtime.matchesBinding(any())).thenCallRealMethod();
         var publication = publication(manager, List.of(runtime));
         when(publication.disabled())
                 .thenReturn(
@@ -187,6 +188,7 @@ class SessionPluginsUnavailableTest {
         var pin = new PluginBinding("workspace.plugin", "1.0.0", "revision");
         when(runtime.identity()).thenReturn(new PluginIdentity(pin.id(), pin.version()));
         when(runtime.binding()).thenReturn(pin);
+        when(runtime.matchesBinding(any())).thenCallRealMethod();
         when(runtime.displayName()).thenReturn("Workspace Tools");
         when(runtime.state()).thenReturn(PluginState.ACTIVE);
         var registry = publication(manager, List.of(runtime));

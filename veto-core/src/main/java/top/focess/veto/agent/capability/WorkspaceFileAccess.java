@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -18,9 +19,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
+import top.focess.veto.agent.drift.ReadHistory;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
 import top.focess.veto.agent.intercept.ToolExecutionPermit.FileIdentity;
 import top.focess.veto.agent.screening.DeployerPolicy;
+import top.focess.veto.agent.tool.ToolCallContextHolder;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolErrorCode;
 import top.focess.veto.api.agent.tool.ToolErrors;
@@ -32,6 +35,7 @@ import top.focess.veto.api.agent.tool.ToolResultStatus;
 final class WorkspaceFileAccess {
     static final long MAX_BYTES = 16L * 1024 * 1024;
     private static final int MAX_CHILDREN = 50_000;
+    private static final long MAX_ENUMERATION_NANOS = 10_000_000_000L;
     private final @NonNull ToolExecutionPermit permit;
     private final @NonNull Path path;
     private final boolean writable;
@@ -142,26 +146,40 @@ final class WorkspaceFileAccess {
                 Files.newInputStream(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
         try {
             verify();
-            return new WorkspaceInputStream(this, stream);
-        } catch (RuntimeException | IOException exception) {
-            stream.close();
-            throw exception;
+            var context = ToolCallContextHolder.get();
+            var history = writable || context == null ? null : context.readHistory();
+            return new WorkspaceInputStream(this, stream, history);
+        } catch (Throwable failure) {
+            try {
+                stream.close();
+            } catch (Throwable closeFailure) {
+                if (closeFailure != failure) failure.addSuppressed(closeFailure);
+            }
+            throw failure;
         }
     }
 
+    void recordRead(@NonNull ReadHistory history, long bytes, @NonNull String hash) {
+        history.record(
+                path.toString(), bytes, Instant.ofEpochMilli(identity.lastModifiedMillis()), hash);
+    }
+
     @NonNull List<@NonNull WorkspaceFileAccess> children() throws IOException {
+        return children(MAX_CHILDREN, System.nanoTime());
+    }
+
+    private @NonNull List<@NonNull WorkspaceFileAccess> children(int limit, long started)
+            throws IOException {
         verify();
         refuseLink(path);
         if (!identity.directory()) {
             throw new IOException("Not a directory");
         }
         List<@NonNull WorkspaceFileAccess> result = new ArrayList<>();
-        long started = System.nanoTime();
         try (var entries = Files.newDirectoryStream(path)) {
             for (Path child : entries) {
                 verify();
-                if (result.size() >= MAX_CHILDREN
-                        || System.nanoTime() - started > 10_000_000_000L) {
+                if (result.size() >= limit || System.nanoTime() - started > MAX_ENUMERATION_NANOS) {
                     throw new IOException("Directory enumeration exceeded its safety limit");
                 }
                 Path normalized = child.toAbsolutePath().normalize();
@@ -330,9 +348,9 @@ final class WorkspaceFileAccess {
         for (int index = 0; index < tree.size(); index++) {
             WorkspaceFileAccess entry = tree.get(index);
             if ("directory".equals(entry.kind())) {
-                tree.addAll(entry.children());
+                tree.addAll(entry.children(MAX_CHILDREN - tree.size(), started));
             }
-            if (tree.size() > MAX_CHILDREN || System.nanoTime() - started > 10_000_000_000L) {
+            if (System.nanoTime() - started > MAX_ENUMERATION_NANOS) {
                 throw new IOException("Move preflight exceeded its safety limit");
             }
         }

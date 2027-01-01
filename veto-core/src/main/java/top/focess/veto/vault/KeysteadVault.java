@@ -37,6 +37,7 @@ import top.focess.keystead.service.DefaultVaultService;
 import top.focess.keystead.service.FullVaultBackupService;
 import top.focess.keystead.service.VaultHandle;
 import top.focess.keystead.service.VaultService;
+import top.focess.veto.api.plugin.Scope;
 
 /**
  * Keystead-backed credential vault. Replaces the old {@code CredentialVault} + {@code SecureStore}
@@ -503,7 +504,7 @@ public class KeysteadVault {
      * Trusted operation seam; the caller must independently authorize the fixed service request.
      */
     public void withImportedCredential(
-            @NonNull UUID userId,
+            Scope.@NonNull AgentScope owner,
             @NonNull String credentialRef,
             @NonNull String service,
             @NonNull Consumer<char @NonNull []> operation) {
@@ -511,7 +512,7 @@ public class KeysteadVault {
                 || !credentialRef.matches(
                         "cred_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"))
             throw new IllegalArgumentException("Invalid credential binding");
-        VaultHandle handle = handles.get(userId);
+        VaultHandle handle = handles.get(owner.userId());
         if (handle == null || handle.isClosed())
             throw new VaultLockedException("Credential owner vault is locked");
         synchronized (handle) {
@@ -525,8 +526,14 @@ public class KeysteadVault {
                                                     "Credential is unavailable"));
             var attributes = metadata.profile().attributes();
             String importId = attributes.get("veto.import.id");
+            var assigned = attributes.get("veto.import.service");
+            boolean allowed =
+                    "local".equals(assigned)
+                            ? !service.equals("local")
+                                    && "permanent".equals(attributes.get("veto.import.retention"))
+                            : service.equals(assigned);
             if (metadata.secretType() != SecretType.SECURE_NOTE
-                    || !service.equals(attributes.get("veto.import.service"))
+                    || !allowed
                     || importId == null
                     || !importId.matches("s_[a-f0-9]{32}")
                     || !metadata.profile().title().equals("veto.import." + importId))

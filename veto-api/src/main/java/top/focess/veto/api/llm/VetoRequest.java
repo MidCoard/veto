@@ -42,6 +42,9 @@ public record VetoRequest(
 
     /** Copies tool definitions and messages to prevent later caller mutation. */
     public VetoRequest {
+        if (options.localNative() && (providerType != ProviderType.LOCAL || systemPrompt.isBlank()))
+            throw new IllegalArgumentException(
+                    "A local native request requires explicit instructions");
         tools = List.copyOf(tools);
         messages = List.copyOf(messages);
     }
@@ -53,6 +56,14 @@ public record VetoRequest(
      */
     public boolean hasMessages() {
         return !messages.isEmpty();
+    }
+
+    /** A local native tool loop may explicitly stop without a user-facing answer. */
+    public boolean allowsEmptyStop() {
+        return providerType == ProviderType.LOCAL
+                && responseContract.mode() == ResponseContract.Mode.ORDINARY
+                && nativeToolsEnabled
+                && !tools.isEmpty();
     }
 
     /**

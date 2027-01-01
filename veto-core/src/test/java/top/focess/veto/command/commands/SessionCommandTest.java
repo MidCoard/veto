@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.stream.IntStream;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,8 @@ import top.focess.veto.vault.TestUsers;
 class SessionCommandTest {
 
     private static final @NonNull String CWD = currentDir();
+    private static final @NonNull UUID SESSION = UUID.randomUUID();
+    private static final @NonNull UUID OTHER = UUID.randomUUID();
 
     private final @NonNull WorkspaceAdmissionPolicy workspaceAdmission =
             new WorkspaceAdmissionPolicy(
@@ -46,7 +49,7 @@ class SessionCommandTest {
     }
 
     @Test
-    void historyReadsNamedSessionWithoutActivationAndBoundsLargeRecordPreviews() {
+    void historyReadsSessionByIdWithoutActivationAndBoundsLargeRecordPreviews() {
         SessionService service = mock(SessionService.class);
         VetoCommandSender sender = mock(VetoCommandSender.class);
         when(sender.hasPermission(any(CommandPermission.class))).thenReturn(true);
@@ -54,7 +57,7 @@ class SessionCommandTest {
         when(sender.requireUserId()).thenReturn(TestUsers.ALICE);
         when(sender.cwd()).thenReturn(CWD);
         String largeOutput = "a".repeat(3_999) + "😀" + "b".repeat(5_000);
-        when(service.history("40", TestUsers.ALICE, CWD))
+        when(service.history(SESSION, TestUsers.ALICE, CWD))
                 .thenReturn(
                         List.of(
                                 new TurnRecord(
@@ -70,7 +73,8 @@ class SessionCommandTest {
         manager.register(new SessionCommand(service, workspaceAdmission));
 
         assertEquals(
-                CommandResult.ALLOW, manager.dispatch(sender, "session history 40 2").result());
+                CommandResult.ALLOW,
+                manager.dispatch(sender, "session history " + SESSION + " 2").result());
         ArgumentCaptor<String> output = ArgumentCaptor.forClass(String.class);
         verify(sender, times(3)).output(output.capture());
         assertEquals(
@@ -82,7 +86,7 @@ class SessionCommandTest {
                         + "\n[Preview truncated; open this session's Web Records for the full content.]",
                 output.getAllValues().get(1));
         assertEquals("[USER_INTERRUPT #5]\nuser feedback", output.getAllValues().get(2));
-        verify(service, never()).activate(anyString(), anyString(), any(), anyString());
+        verify(service, never()).activate(anyString(), any(UUID.class), any(), anyString());
         verify(service, never()).activeSession(anyString());
     }
 
@@ -94,7 +98,7 @@ class SessionCommandTest {
         when(sender.isLoggedIn()).thenReturn(true);
         when(sender.requireUserId()).thenReturn(TestUsers.ALICE);
         when(sender.cwd()).thenReturn(CWD);
-        when(service.history("old", TestUsers.ALICE, CWD))
+        when(service.history(SESSION, TestUsers.ALICE, CWD))
                 .thenReturn(
                         IntStream.rangeClosed(1, 41)
                                 .mapToObj(i -> TurnRecord.userPrompt(i, "question " + i))
@@ -102,7 +106,9 @@ class SessionCommandTest {
         CommandManager manager = new CommandManager();
         manager.register(new SessionCommand(service, workspaceAdmission));
 
-        assertEquals(CommandResult.ALLOW, manager.dispatch(sender, "session history old").result());
+        assertEquals(
+                CommandResult.ALLOW,
+                manager.dispatch(sender, "session history " + SESSION).result());
         verify(sender).output("Conversation history: 40 of 41 effective records (primary agent).");
         verify(sender, never()).output("[USER_PROMPT #1]\nquestion 1");
         verify(sender).output("[USER_PROMPT #2]\nquestion 2");
@@ -110,13 +116,14 @@ class SessionCommandTest {
         for (String limit : List.of("0", "201", "nope")) {
             assertEquals(
                     CommandResult.REFUSE,
-                    manager.dispatch(sender, "session history old " + limit).result());
+                    manager.dispatch(sender, "session history " + SESSION + " " + limit).result());
         }
         verifyNoInteractions(service);
-        when(service.history("missing", TestUsers.ALICE, CWD))
+        when(service.history(OTHER, TestUsers.ALICE, CWD))
                 .thenThrow(new IllegalArgumentException("Session unavailable"));
         assertEquals(
-                CommandResult.REFUSE, manager.dispatch(sender, "session history missing").result());
+                CommandResult.REFUSE,
+                manager.dispatch(sender, "session history " + OTHER).result());
         verify(sender).output("Session unavailable");
     }
 
@@ -134,7 +141,7 @@ class SessionCommandTest {
                         List.of()))
                 .thenReturn(session);
         when(service.activeSession("term-1")).thenReturn(Optional.empty());
-        when(service.activate("term-1", "coder", TestUsers.ALICE, CWD))
+        when(service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD))
                 .thenReturn(Optional.of(new LlmConfig(ProviderType.DEEPSEEK, "deepseek-v4", "k")));
 
         VetoCommandSender sender = mock(VetoCommandSender.class);
@@ -161,7 +168,7 @@ class SessionCommandTest {
                         0,
                         ToolResultPresentationMode.BASIC,
                         List.of());
-        verify(service).activate("term-1", "coder", TestUsers.ALICE, CWD);
+        verify(service).activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
     }
 
     @Test
@@ -204,7 +211,7 @@ class SessionCommandTest {
                         0,
                         ToolResultPresentationMode.BASIC,
                         List.of());
-        verify(service, never()).activate(anyString(), anyString(), any(), anyString());
+        verify(service, never()).activate(anyString(), any(UUID.class), any(), anyString());
     }
 
     @Test
@@ -251,7 +258,7 @@ class SessionCommandTest {
                         List.of("provider", "tools")))
                 .thenReturn(session);
         when(service.activeSession("term-1")).thenReturn(Optional.empty());
-        when(service.activate("term-1", "mysession", TestUsers.ALICE, CWD))
+        when(service.activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD))
                 .thenReturn(Optional.of(new LlmConfig(ProviderType.DEEPSEEK, "deepseek-v4", "k")));
 
         VetoCommandSender sender = mock(VetoCommandSender.class);
@@ -279,6 +286,45 @@ class SessionCommandTest {
                         0,
                         ToolResultPresentationMode.BASIC,
                         List.of("provider", "tools"));
-        verify(service).activate("term-1", "mysession", TestUsers.ALICE, CWD);
+        verify(service).activate("term-1", UUID.fromString(session.getId()), TestUsers.ALICE, CWD);
+    }
+
+    @Test
+    void sameDisplayNameProducesSeparateSessionChoicesAndCannotBeUsedToAttach() {
+        var service = mock(SessionService.class);
+        var sender = mock(VetoCommandSender.class);
+        when(sender.hasPermission(any(CommandPermission.class))).thenReturn(true);
+        when(sender.isLoggedIn()).thenReturn(true);
+        when(sender.requireUserId()).thenReturn(TestUsers.ALICE);
+        when(sender.cwd()).thenReturn(CWD);
+        when(sender.terminalId()).thenReturn("terminal");
+        var first = new SessionEntity(TestUsers.ALICE, "shared name", CWD);
+        var second = new SessionEntity(TestUsers.ALICE, "shared name", CWD);
+        when(service.listSessions(TestUsers.ALICE, CWD)).thenReturn(List.of(first, second));
+        var manager = new CommandManager();
+        manager.register(new SessionCommand(service, workspaceAdmission));
+
+        var candidates = manager.route(sender, "session activate ").getCompletions();
+        assertEquals(
+                List.of(first.getId(), second.getId()),
+                candidates.stream().map(candidate -> candidate.candidate()).toList());
+        assertTrue(
+                candidates.stream()
+                        .allMatch(
+                                candidate ->
+                                        String.valueOf(candidate.description())
+                                                .startsWith("shared name")));
+        assertEquals(
+                CommandResult.REFUSE,
+                manager.dispatch(sender, "session activate \"shared name\"").result());
+        verify(service, never()).activate(anyString(), any(UUID.class), any(), anyString());
+
+        var secondId = UUID.fromString(second.getId());
+        when(service.activate("terminal", secondId, TestUsers.ALICE, CWD))
+                .thenReturn(Optional.of(new LlmConfig(ProviderType.DEEPSEEK, "model", "profile")));
+        assertEquals(
+                CommandResult.ALLOW,
+                manager.dispatch(sender, "session activate " + secondId).result());
+        verify(service).activate("terminal", secondId, TestUsers.ALICE, CWD);
     }
 }

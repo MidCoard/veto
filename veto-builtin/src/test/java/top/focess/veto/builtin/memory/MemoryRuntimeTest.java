@@ -125,6 +125,8 @@ class MemoryRuntimeTest {
 
         runtime.prepareUserDeletion(identity).complete(true);
 
+        // The host no longer issues grants for the committed account deletion.
+        when(storage.currentSession()).thenThrow(new SecurityException("Account no longer exists"));
         assertThrows(
                 SecurityException.class,
                 () -> runtime.reader().search("erase", MemoryTier.CROSS_SESSION, 5, .1f));

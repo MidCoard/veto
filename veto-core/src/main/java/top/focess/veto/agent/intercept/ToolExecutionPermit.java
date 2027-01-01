@@ -19,7 +19,6 @@ import java.util.stream.Collectors;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.agent.screening.DeployerPolicy;
 import top.focess.veto.agent.screening.ProtectedSet;
-import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.tool.PreparedInvocation;
 import top.focess.veto.agent.tool.Provenance;
@@ -28,6 +27,7 @@ import top.focess.veto.agent.tool.ToolCallContext;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.agent.workspace.Resolution;
 import top.focess.veto.agent.workspace.Workspace;
+import top.focess.veto.api.agent.tool.CredentialReference;
 import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.llm.ToolCall;
@@ -50,7 +50,8 @@ public record ToolExecutionPermit(
         @NonNull Map<@NonNull String, @NonNull URI> httpDestinations,
         PreparedInvocation preparation,
         @NonNull List<@NonNull Path> accessRoots,
-        @NonNull Set<@NonNull Path> occupiedRoots) {
+        @NonNull Set<@NonNull Path> occupiedRoots,
+        CredentialBinding credential) {
 
     private static final @NonNull ToolExecutionPermit EMPTY =
             new ToolExecutionPermit(
@@ -87,39 +88,8 @@ public record ToolExecutionPermit(
                 executionRoot,
                 deployerPolicy,
                 protectedPaths,
-                preparation,
-                Map.of());
-    }
-
-    /**
-     * Convenience constructor taking the preparation before the HTTP destinations; delegates to the
-     * canonical form.
-     */
-    public ToolExecutionPermit(
-            @NonNull ToolCall call,
-            @NonNull ToolCapability capability,
-            String remoteServerName,
-            CallerBinding caller,
-            @NonNull Map<@NonNull String, @NonNull AuthorizedPath> filesystemPaths,
-            @NonNull List<@NonNull Path> workspaceRoots,
-            Path executionRoot,
-            @NonNull DeployerPolicy deployerPolicy,
-            @NonNull Set<@NonNull Path> protectedPaths,
-            PreparedInvocation preparation,
-            @NonNull Map<@NonNull String, @NonNull URI> httpDestinations) {
-        this(
-                call,
-                capability,
-                remoteServerName,
-                caller,
-                filesystemPaths,
-                workspaceRoots,
-                executionRoot,
-                deployerPolicy,
-                protectedPaths,
-                httpDestinations,
-                preparation,
-                workspaceRoots);
+                Map.of(),
+                preparation);
     }
 
     /** Session roots remain distinct from the deployment scope available to filesystem tools. */
@@ -177,7 +147,8 @@ public record ToolExecutionPermit(
                 httpDestinations,
                 preparation,
                 accessRoots,
-                Set.of());
+                Set.of(),
+                null);
     }
 
     /** Projects current deployment scope and occupied workspace claims into this invocation. */
@@ -196,7 +167,8 @@ public record ToolExecutionPermit(
                 httpDestinations,
                 preparation,
                 List.copyOf(roots),
-                Set.copyOf(occupied));
+                Set.copyOf(occupied),
+                credential);
     }
 
     /** Global protected paths plus workspaces inaccessible to this caller. */
@@ -221,7 +193,8 @@ public record ToolExecutionPermit(
                 httpDestinations,
                 prepared,
                 accessRoots,
-                occupiedRoots);
+                occupiedRoots,
+                credential);
     }
 
     /** Normalizes collections to immutable copies and canonicalizes all captured paths. */
@@ -272,7 +245,7 @@ public record ToolExecutionPermit(
             @NonNull DeployerPolicy deployerPolicy,
             @NonNull ProtectedSet protectedSet) {
         String serverName = externalBinding(definition);
-        Map<@NonNull String, @NonNull ParamCategory> hints = parameterHints(definition);
+        Map<@NonNull String, @NonNull ParamCategory> hints = definition.paramHints();
         Map<@NonNull String, @NonNull URI> destinations = new LinkedHashMap<>();
         for (var hint : hints.entrySet()) {
             if (hint.getValue() == ParamCategory.URL
@@ -280,23 +253,11 @@ public record ToolExecutionPermit(
                 destinations.put(hint.getKey(), URI.create(url.trim()));
         }
         List<Path> roots = workspace.hostRoots();
-        Path executionRoot = workspace.currentHostRoot();
+        if (roots.isEmpty() && definition.capability().requiresWorkspace())
+            throw new SecurityException("This tool requires a mounted workspace");
+        Path executionRoot = roots.isEmpty() ? null : workspace.currentHostRoot();
         Set<Path> denied =
                 deployerPolicy == DeployerPolicy.FULL_ACCESS ? Set.of() : protectedSet.paths();
-        if (hints.isEmpty()) {
-            return new ToolExecutionPermit(
-                    call,
-                    definition.capability(),
-                    serverName,
-                    null,
-                    Map.of(),
-                    roots,
-                    executionRoot,
-                    deployerPolicy,
-                    denied,
-                    null,
-                    destinations);
-        }
         Map<@NonNull String, @NonNull AuthorizedPath> paths = new LinkedHashMap<>();
         for (var entry : hints.entrySet()) {
             if (entry.getValue() != ParamCategory.FILESYSTEM_PATH) {
@@ -337,8 +298,11 @@ public record ToolExecutionPermit(
                 executionRoot,
                 deployerPolicy,
                 denied,
+                destinations,
                 null,
-                destinations);
+                roots,
+                Set.of(),
+                CredentialBinding.capture(definition));
     }
 
     /** Binds authorization to the runtime caller immediately before dispatch. */
@@ -357,7 +321,8 @@ public record ToolExecutionPermit(
                 httpDestinations,
                 preparation,
                 accessRoots,
-                occupiedRoots);
+                occupiedRoots,
+                credential);
     }
 
     private static String externalBinding(@NonNull ToolDefinition definition) {
@@ -377,6 +342,7 @@ public record ToolExecutionPermit(
             @NonNull ToolCallContext context) {
         return matchesCall(call)
                 && capability == definition.capability()
+                && Objects.equals(credential, CredentialBinding.capture(definition))
                 && Objects.equals(remoteServerName, externalBinding(definition))
                 && authorizesCaller(context);
     }
@@ -387,6 +353,27 @@ public record ToolExecutionPermit(
                 && caller.agentId().equals(context.agentId())
                 && caller.userId().equals(context.userId())
                 && Objects.equals(caller.sessionId(), context.sessionId());
+    }
+
+    /** The selected native tool declares the argument and service together. */
+    public record CredentialBinding(@NonNull String argument, @NonNull String service) {
+        static CredentialBinding capture(@NonNull ToolDefinition definition) {
+            if (!(definition instanceof NativeToolDefinition nativeTool)
+                    || !nativeTool.argsClass().isRecord()) return null;
+            CredentialBinding result = null;
+            for (var field : nativeTool.argsClass().getRecordComponents()) {
+                var declaration = field.getAnnotation(CredentialReference.class);
+                if (declaration == null) continue;
+                if (result != null
+                        || field.getType() != String.class
+                        || definition.capability() != ToolCapability.NETWORK_EGRESS
+                        || !declaration.service().matches("[a-z][a-z0-9._-]{0,63}")
+                        || declaration.service().equals("local"))
+                    throw new SecurityException("Invalid credential service declaration");
+                result = new CredentialBinding(field.getName(), declaration.service());
+            }
+            return result;
+        }
     }
 
     /** The runtime identity (agent, user, session) an authorization is bound to. */
@@ -400,6 +387,7 @@ public record ToolExecutionPermit(
     /** Whether this permit and a fresh capture still bind the same call and resources. */
     public boolean sameTargets(@NonNull ToolExecutionPermit current) {
         if (!call.equals(current.call)
+                || !Objects.equals(credential, current.credential)
                 || capability != current.capability
                 || !Objects.equals(remoteServerName, current.remoteServerName)) {
             return false;
@@ -423,11 +411,6 @@ public record ToolExecutionPermit(
             }
         }
         return true;
-    }
-
-    /** The requested (pre-canonicalization) path strings of all captured filesystem arguments. */
-    public @NonNull List<@NonNull String> requestedPaths() {
-        return filesystemPaths.values().stream().map(AuthorizedPath::requestedPath).toList();
     }
 
     /** The authorized path captured for {@code argumentName}, or null when it was not captured. */
@@ -464,15 +447,6 @@ public record ToolExecutionPermit(
         return parent;
     }
 
-    private static @NonNull Map<@NonNull String, @NonNull ParamCategory> parameterHints(
-            @NonNull ToolDefinition definition) {
-        return switch (definition) {
-            case NativeToolDefinition nativeDefinition -> nativeDefinition.paramHints();
-            case AgentToolDefinition agentDefinition -> agentDefinition.paramHints();
-            case RemoteToolDefinition remoteDefinition -> Map.of();
-        };
-    }
-
     /** One security-relevant path argument and the canonical target screened for it. */
     public record AuthorizedPath(
             @NonNull String argumentName,
@@ -500,6 +474,7 @@ public record ToolExecutionPermit(
             @NonNull String fileKey,
             long size,
             long lastModifiedMillis,
+            long createdMillis,
             boolean directory,
             boolean symbolicLink) {
 
@@ -516,8 +491,10 @@ public record ToolExecutionPermit(
             if (!fileKey.isEmpty() || !current.fileKey.isEmpty()) {
                 return fileKey.equals(current.fileKey);
             }
+            // Child creation and deletion legitimately change directory size and mtime.
             return directory
-                    || (size == current.size && lastModifiedMillis == current.lastModifiedMillis);
+                    ? createdMillis == current.createdMillis
+                    : size == current.size && lastModifiedMillis == current.lastModifiedMillis;
         }
 
         /** Captures the target's no-follow identity; MISSING or UNAVAILABLE when unreadable. */
@@ -534,6 +511,7 @@ public record ToolExecutionPermit(
                         Objects.toString(attributes.fileKey(), ""),
                         attributes.size(),
                         attributes.lastModifiedTime().toMillis(),
+                        attributes.creationTime().toMillis(),
                         attributes.isDirectory(),
                         attributes.isSymbolicLink());
             } catch (NoSuchFileException e) {
@@ -545,12 +523,12 @@ public record ToolExecutionPermit(
 
         /** Identity for a target that did not exist at capture time. */
         public static @NonNull FileIdentity missing() {
-            return new FileIdentity(State.MISSING, "", 0, 0, false, false);
+            return new FileIdentity(State.MISSING, "", 0, 0, 0, false, false);
         }
 
         /** Identity for a target whose attributes could not be read at capture time. */
         public static @NonNull FileIdentity unavailable() {
-            return new FileIdentity(State.UNAVAILABLE, "", 0, 0, false, false);
+            return new FileIdentity(State.UNAVAILABLE, "", 0, 0, 0, false, false);
         }
 
         /** Whether the target existed and its attributes were readable when captured. */

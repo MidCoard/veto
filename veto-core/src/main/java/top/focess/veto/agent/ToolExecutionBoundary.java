@@ -1,5 +1,6 @@
 package top.focess.veto.agent;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -17,14 +18,17 @@ import top.focess.veto.agent.intercept.IngressDefense;
 import top.focess.veto.agent.intercept.InterceptResolution;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
 import top.focess.veto.agent.intercept.VetoOption;
+import top.focess.veto.agent.intercept.VetoScenario;
 import top.focess.veto.agent.tool.ToolDefinition;
 import top.focess.veto.agent.tool.ToolEngine;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.screening.Relevance;
 import top.focess.veto.api.agent.tool.ToolCapability;
+import top.focess.veto.api.agent.tool.ToolPreparation;
 import top.focess.veto.api.agent.tool.ToolResult;
 import top.focess.veto.api.agent.workflow.ActionContext;
+import top.focess.veto.api.credentials.VaultAccess;
 import top.focess.veto.api.event.BeforeToolEvent;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.plugin.PluginHost;
@@ -84,15 +88,25 @@ public final class ToolExecutionBoundary {
             @NonNull List<VetoOption> offered,
             Danger danger,
             Relevance relevance) {
-        pending.put(screened.call.callId(), screened);
-        hitl.register(
-                agentId,
-                screened.call.callId(),
-                screened.call,
-                screened.definition,
-                offered,
-                danger,
-                relevance);
+        String callId = screened.call.callId();
+        if (pending.putIfAbsent(callId, screened) != null)
+            throw new IllegalStateException("Tool approval is already registered: " + callId);
+        try {
+            hitl.register(
+                    agentId,
+                    callId,
+                    screened.displayCall(),
+                    screened.definition,
+                    offered,
+                    danger,
+                    relevance,
+                    screened.decision instanceof ApprovalDecision.Prompt prompt
+                            ? prompt.scenario()
+                            : VetoScenario.GENERIC);
+        } catch (Throwable failure) {
+            pending.remove(callId, screened);
+            throw failure;
+        }
     }
 
     long approvalSequence(@NonNull String callId) {
@@ -105,11 +119,28 @@ public final class ToolExecutionBoundary {
             InterceptResolution resolution = hitl.await(agentId, callId);
             if (screened != null
                     && !resolution.isRefusal()
-                    && resolution.option() != VetoOption.DECLINE_AND_CONTINUE)
+                    && resolution.option() != VetoOption.DECLINE_AND_CONTINUE) {
+                if (screened.decision instanceof ApprovalDecision.Prompt prompt
+                        && prompt.scenario() == VetoScenario.CREDENTIAL_IMPORT) {
+                    var preparation = screened.permit.preparation();
+                    if (preparation == null
+                            || resolution.source() != InterceptResolution.Source.CLIENT_RESPONSE)
+                        throw new SecurityException("Missing credential approval");
+                    preparation.chooseImport(
+                            switch (resolution.option()) {
+                                case SAVE_TEMPORARY -> VaultAccess.ImportDecision.TEMPORARY;
+                                case SAVE_PERMANENT -> VaultAccess.ImportDecision.PERMANENT;
+                                case DECLINE_IMPORT -> VaultAccess.ImportDecision.DECLINE;
+                                default ->
+                                        throw new SecurityException(
+                                                "Unexpected credential approval");
+                            });
+                }
                 approved.put(
                         screened,
                         screened.definition.capability() != ToolCapability.WORKSPACE_READ
                                 || resolution.maskObservation());
+            }
             return resolution;
         } finally {
             pending.remove(callId);
@@ -177,6 +208,27 @@ public final class ToolExecutionBoundary {
         final @NonNull ToolDefinition definition;
         final @NonNull ApprovalDecision decision;
         private final @NonNull ToolExecutionPermit permit;
+
+        /**
+         * Never forward untrusted selection text, metadata or provider state to an approval client.
+         */
+        @NonNull ToolCall displayCall() {
+            var preparation = permit.preparation();
+            if (preparation == null
+                    || !(preparation.intent() instanceof ToolPreparation.CredentialIntent effect))
+                return call;
+            Map<@NonNull String, Object> safe = new LinkedHashMap<>();
+            if (effect instanceof ToolPreparation.CredentialRead) {
+                if (call.args().get("reference") instanceof String ref
+                        && ref.matches("cred_[0-9a-f-]{36}")) safe.put("reference", ref);
+            } else if (effect instanceof ToolPreparation.CredentialImport selection) {
+                safe.put("startLine", selection.startLine());
+                safe.put("endLine", selection.endLine());
+                safe.put("startColumn", selection.startColumn());
+                safe.put("endColumn", selection.endColumn());
+            }
+            return new ToolCall(call.toolName(), safe, call.callId());
+        }
 
         private ScreenedToolInvocation(
                 @NonNull ToolCall call,

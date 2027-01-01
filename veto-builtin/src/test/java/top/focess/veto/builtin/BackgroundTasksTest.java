@@ -33,19 +33,61 @@ class BackgroundTasksTest {
         var process = new Running("");
         var host = new Host(process);
         var tasks = new BackgroundTasks(() -> host);
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var scope = process.invocation().scope();
         process.refuseClose = true;
-        assertThrows(
-                IllegalStateException.class,
-                () -> tasks.stopOrRemove(scope, info.taskId(), process.id()));
+        assertTrue(
+                tasks.stop(scope, info.taskId(), BackgroundTasks.ExitCause.USER_STOP)
+                        .orElseThrow()
+                        .alive());
+        assertEquals(
+                "stop_requested", tasks.stopOrRemove(scope, info.taskId(), process.id()).status());
         assertTrue(tasks.exact(scope, info.taskId(), process.id()).alive());
         assertThrows(IllegalStateException.class, tasks::close);
         assertEquals(1, tasks.list(scope).size());
-        assertThrows(IllegalStateException.class, tasks::start);
+        assertThrows(IllegalStateException.class, () -> tasks.start(scope));
         process.refuseClose = false;
         tasks.close();
         assertTrue(tasks.list(scope).isEmpty());
+    }
+
+    @Test
+    void sessionDeletionRevokesPendingHostStartWithoutWaitingForTheLaunch() throws Exception {
+        var process = new Running("");
+        var scope = process.invocation().scope();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var tasks =
+                new BackgroundTasks(
+                        () -> {
+                            entered.countDown();
+                            try {
+                                if (!release.await(2, TimeUnit.SECONDS))
+                                    throw new AssertionError(
+                                            "Session deletion did not release the launch");
+                            } catch (InterruptedException failure) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(failure);
+                            }
+                            return new Host(process);
+                        });
+        var started = new FutureTask<>(() -> tasks.start(scope));
+        Thread launcher = Thread.startVirtualThread(started);
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            tasks.onSessionDeleted(scope.sessionScope());
+            release.countDown();
+
+            var failure =
+                    assertThrows(ExecutionException.class, () -> started.get(2, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, failure.getCause());
+            assertFalse(process.isAlive());
+            assertTrue(tasks.list(scope).isEmpty());
+        } finally {
+            release.countDown();
+            launcher.join(2000);
+            tasks.close();
+        }
     }
 
     @Test
@@ -56,7 +98,7 @@ class BackgroundTasksTest {
                 (scope, info, cause, change) -> {
                     throw new IllegalStateException("offline");
                 });
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var scope = process.invocation().scope();
         assertTrue(
                 tasks.list(
@@ -80,7 +122,7 @@ class BackgroundTasksTest {
         var process = new Running("");
         var host = new Host(process);
         var tasks = new BackgroundTasks(() -> host);
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var scope = process.invocation().scope();
         try {
             assertTrue(tasks.enqueueApprovedInput(scope, info.taskId()).queued());
@@ -102,7 +144,7 @@ class BackgroundTasksTest {
         for (int i = 0; i < 5003; i++) lines.append("line-").append(i).append('\n');
         var process = new Running(lines.toString());
         var tasks = new BackgroundTasks(() -> new Host(process));
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var scope = process.invocation().scope();
         process.close();
         tasks.awaitExit(scope, info.taskId());
@@ -126,7 +168,7 @@ class BackgroundTasksTest {
     void waitingIsInterruptibleWithoutStoppingDetachedProcess() throws Exception {
         var process = new Running("");
         var tasks = new BackgroundTasks(() -> new Host(process));
-        var info = tasks.start();
+        var info = tasks.start(process.invocation().scope());
         var scope = process.invocation().scope();
         var wait = new FutureTask<>(() -> tasks.awaitExit(scope, info.taskId()));
         Thread thread = Thread.startVirtualThread(wait);
@@ -167,9 +209,9 @@ class BackgroundTasksTest {
                 (scope, info, cause, change) -> {
                     if (change == BackgroundTasks.Change.EXITED) causes.add(cause);
                 });
-        tasks.start();
-        tasks.start();
-        var remaining = tasks.start();
+        tasks.start(first.invocation().scope());
+        tasks.start(second.invocation().scope());
+        var remaining = tasks.start(other.invocation().scope());
         var scope = first.invocation().scope();
         tasks.onAgentTerminated(scope);
         assertFalse(first.isAlive());

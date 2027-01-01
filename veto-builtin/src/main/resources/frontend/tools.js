@@ -345,28 +345,44 @@ var zh = {
 };
 
 // runtime.tsx
-var React;
+var Vue;
 var host;
-var Locale;
+var Disclosure;
+var Button;
+var localeKey = /* @__PURE__ */ Symbol("tool locale");
 function configure(value) {
   host = value;
-  React = value.React;
-  Locale = React.createContext("en");
+  Button = value.components.Button;
+  Disclosure = value.components.Disclosure;
+  Vue = value.Vue;
 }
+function component(setup, options) {
+  return { ...options, setup };
+}
+var LocaleScope = component(
+  (props, { slots }) => {
+    Vue.provide(
+      localeKey,
+      Vue.computed(() => props.locale)
+    );
+    return () => slots.default?.();
+  },
+  { name: "LocaleScope", props: ["locale"], inheritAttrs: false }
+);
 function useI18n() {
-  const lang = React.useContext(Locale);
+  const lang = Vue.inject(localeKey)?.value ?? "en";
   const dictionary = lang.startsWith("zh") ? zh : en;
-  const t = (key, values = {}) => (dictionary[key] ?? en[key] ?? key).replace(/\{(\w+)\}/g, (_match, name) => String(values[name] ?? `{${name}}`));
+  const t = (key, values = {}) => (dictionary[key] ?? en[key] ?? key).replace(
+    /\{(\w+)\}/g,
+    (_match, name) => String(values[name] ?? `{${name}}`)
+  );
   return { t, lang };
 }
-function LocaleScope({ locale, children }) {
-  return /* @__PURE__ */ React.createElement(Locale.Provider, { value: locale }, children);
-}
 function CodeHighlight(props) {
-  return /* @__PURE__ */ React.createElement(host.components.CodeBlock, { ...props });
+  return /* @__PURE__ */ Vue.h(host.components.CodeBlock, { ...props });
 }
 function StreamingMarkdown(props) {
-  return /* @__PURE__ */ React.createElement(host.components.Markdown, { ...props });
+  return /* @__PURE__ */ Vue.h(host.components.Markdown, { ...props });
 }
 
 // toolLabels.ts
@@ -375,56 +391,80 @@ var toolFieldLabel = (t, field) => lookup(t, `tool.field.${field}`, field);
 var toolValueLabel = (t, field, value) => lookup(t, `tool.enum.${field}.${value}`, value);
 
 // ExpandableText.tsx
-var TEXT_PREVIEW_CHARACTERS = 32 * 1024;
-function ExpandableText({ text, className = "text-xs font-mono text-dim whitespace-pre-wrap break-words bg-panel border border-rule rounded-lg p-2 max-h-64 overflow-y-auto", children }) {
+function previewRegion() {
   const { t } = useI18n();
-  const [limit, setLimit] = React.useState(TEXT_PREVIEW_CHARACTERS);
-  let end = Math.min(limit, text.length);
-  const last = text.charCodeAt(end - 1);
-  if (end < text.length && last >= 55296 && last <= 56319) end -= 1;
-  const visible = text.slice(0, end);
-  return /* @__PURE__ */ React.createElement("div", { className: "min-w-0 space-y-2" }, children?.(visible) ?? /* @__PURE__ */ React.createElement("pre", { className }, visible), end < text.length && /* @__PURE__ */ React.createElement(
-    "button",
-    {
-      type: "button",
-      className: "cursor-pointer rounded border border-rule px-3 py-1 text-xs text-dim hover:text-paper focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
-      onClick: () => setLimit((value) => value + TEXT_PREVIEW_CHARACTERS)
-    },
-    t("tool.showMoreResult", { count: text.length - end })
-  ));
+  return { tabindex: 0, role: "group", "aria-label": t("tool.contentPreview") };
 }
+var TEXT_PREVIEW_CHARACTERS = 32 * 1024;
+var ExpandableText = component(
+  (props) => {
+    const limitState = Vue.shallowRef(TEXT_PREVIEW_CHARACTERS);
+    return () => {
+      const {
+        text,
+        className = "text-xs font-mono text-dim whitespace-pre-wrap break-words bg-panel border border-rule rounded-lg p-2 max-h-64 overflow-y-auto",
+        render
+      } = props;
+      const { t } = useI18n();
+      const limit = limitState.value;
+      let end = Math.min(limit, text.length);
+      const last = text.charCodeAt(end - 1);
+      if (end < text.length && last >= 55296 && last <= 56319) end -= 1;
+      const visible = text.slice(0, end);
+      return /* @__PURE__ */ Vue.h("div", { class: "min-w-0 space-y-2" }, render?.(visible) ?? /* @__PURE__ */ Vue.h("pre", { ...props.embedded ? {} : previewRegion(), class: className }, visible), end < text.length && /* @__PURE__ */ Vue.h(
+        Button,
+        {
+          size: "sm",
+          variant: "secondary",
+          class: "cursor-pointer rounded border border-rule px-3 py-1 text-xs text-dim hover:text-paper focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
+          onClick: () => limitState.value = limitState.value + TEXT_PREVIEW_CHARACTERS
+        },
+        t("tool.showMoreResult", { count: text.length - end })
+      ));
+    };
+  },
+  { name: "ExpandableText", props: ["text", "className", "embedded", "render"], inheritAttrs: false }
+);
 
 // ToolDetailViews.tsx
 var surface = "rounded-lg border border-rule bg-panel p-3 text-xs space-y-2 max-h-80 overflow-auto";
 var pre = "whitespace-pre-wrap break-words font-mono text-xs";
 function ResultText({ text }) {
-  return /* @__PURE__ */ React.createElement(ExpandableText, { text, className: `${surface} ${pre} text-dim` });
+  return /* @__PURE__ */ Vue.h(ExpandableText, { text, className: `${surface} ${pre} text-dim` });
 }
-function SourceLink({ url, children }) {
-  let safe = false;
-  try {
-    const parsed = new URL(url);
-    safe = ["http:", "https:"].includes(parsed.protocol) && !parsed.username && !parsed.password;
-  } catch {
-  }
-  return safe ? /* @__PURE__ */ React.createElement("a", { className: "text-accent break-all hover:underline", href: url, target: "_blank", rel: "noopener noreferrer" }, children ?? url) : /* @__PURE__ */ React.createElement("span", { className: "break-all" }, children ?? url);
-}
+var SourceLink = component(
+  (props, { slots }) => {
+    return () => {
+      const { url } = props;
+      const children = slots.default?.();
+      let safe = false;
+      try {
+        const parsed = new URL(url);
+        safe = ["http:", "https:"].includes(parsed.protocol) && !parsed.username && !parsed.password;
+      } catch {
+      }
+      return safe ? /* @__PURE__ */ Vue.h("a", { class: "text-accent break-all hover:underline", href: url, target: "_blank", rel: "noopener noreferrer" }, children ?? url) : /* @__PURE__ */ Vue.h("span", { class: "break-all" }, children ?? url);
+    };
+  },
+  { name: "SourceLink", props: ["url"], inheritAttrs: false }
+);
 function LegacyWebFetchResult({ text }) {
   const match = /^\[(\d{3})\] (\S+)\r?\n\r?\n([\s\S]*)$/.exec(text);
-  if (!match) return /* @__PURE__ */ React.createElement(ResultText, { text });
-  return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, match[1]), /* @__PURE__ */ React.createElement(SourceLink, { url: match[2] })), /* @__PURE__ */ React.createElement(ExpandableText, { text: match[3], className: pre }));
+  if (!match) return /* @__PURE__ */ Vue.h(ResultText, { text });
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h("div", { class: "flex gap-2" }, /* @__PURE__ */ Vue.h("span", { class: "font-mono" }, match[1]), /* @__PURE__ */ Vue.h(SourceLink, { url: match[2] })), /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: match[3], className: pre }));
 }
 function WebSearchResult({ text }) {
   const { t } = useI18n();
-  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(ResultText, { text });
-  if (text === "(no results)") return /* @__PURE__ */ React.createElement("p", { className: "text-xs text-dim" }, t("tool.noResults"));
+  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(ResultText, { text });
+  if (text === "(no results)") return /* @__PURE__ */ Vue.h("p", { class: "text-xs text-dim" }, t("tool.noResults"));
   const header = /^Found (\d+) results:\r?\n\r?\n/.exec(text);
   const sourceAt = text.lastIndexOf("\nSources:\n");
-  if (!header || sourceAt < 0) return /* @__PURE__ */ React.createElement(ResultText, { text });
+  if (!header || sourceAt < 0) return /* @__PURE__ */ Vue.h(ResultText, { text });
   const body = text.slice(header[0].length, sourceAt);
   const matches = [...body.matchAll(/^(\d+)\. (.+)\n   (\S+)\n([\s\S]*?)(?=^\d+\. |$(?![\s\S]))/gm)];
-  if (matches.length !== Number(header[1]) || matches.map((m) => m[0]).join("") !== body) return /* @__PURE__ */ React.createElement(ResultText, { text });
-  return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement("p", { className: "text-dim" }, t("tool.resultCount", { count: matches.length })), /* @__PURE__ */ React.createElement("ol", { className: "space-y-3" }, matches.map((m, index) => /* @__PURE__ */ React.createElement("li", { key: index }, /* @__PURE__ */ React.createElement(SourceLink, { url: m[3] }, m[1], ". ", m[2]), /* @__PURE__ */ React.createElement("div", { className: "text-dim break-all" }, m[3]), /* @__PURE__ */ React.createElement("p", { className: "whitespace-pre-wrap" }, m[4].trim())))), /* @__PURE__ */ React.createElement("details", null, /* @__PURE__ */ React.createElement("summary", { className: "cursor-pointer text-dim" }, t("tool.rawResult")), /* @__PURE__ */ React.createElement(ExpandableText, { text, className: pre })));
+  if (matches.length !== Number(header[1]) || matches.map((m) => m[0]).join("") !== body)
+    return /* @__PURE__ */ Vue.h(ResultText, { text });
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h("p", { class: "text-dim" }, t("tool.resultCount", { count: matches.length })), /* @__PURE__ */ Vue.h("ol", { class: "space-y-3" }, matches.map((m, index) => /* @__PURE__ */ Vue.h("li", { key: index }, /* @__PURE__ */ Vue.h(SourceLink, { url: m[3] }, () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, m[1], ". ", m[2])), /* @__PURE__ */ Vue.h("div", { class: "text-dim break-all" }, m[3]), /* @__PURE__ */ Vue.h("p", { class: "whitespace-pre-wrap" }, m[4].trim())))), /* @__PURE__ */ Vue.h(Disclosure, { summary: t("tool.rawResult") }, /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text, className: pre })));
 }
 function object(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -434,7 +474,7 @@ function webReadEvidence(value) {
 }
 function WebFetchResult({ text }) {
   const { t } = useI18n();
-  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(ResultText, { text });
+  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(ResultText, { text });
   let value;
   try {
     value = JSON.parse(text);
@@ -442,40 +482,44 @@ function WebFetchResult({ text }) {
       value = JSON.parse(value.content);
     }
   } catch {
-    return /* @__PURE__ */ React.createElement(LegacyWebFetchResult, { text });
+    return /* @__PURE__ */ Vue.h(LegacyWebFetchResult, { text });
   }
   if (!object(value) || !["complete", "partial", "not_found"].includes(String(value.outcome)) || typeof value.answer !== "string" || !Array.isArray(value.evidence) || !value.evidence.every(webReadEvidence) || !Array.isArray(value.limitations) || !value.limitations.every((item) => typeof item === "string")) {
-    return /* @__PURE__ */ React.createElement(ResultText, { text });
+    return /* @__PURE__ */ Vue.h(ResultText, { text });
   }
   const outcome = value.outcome;
-  return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement("span", { className: "inline-block rounded border border-rule px-2 py-0.5 text-dim" }, t(`tool.webRead.${outcome}`)), /* @__PURE__ */ React.createElement("p", { className: "whitespace-pre-wrap break-words text-paper" }, value.answer), value.evidence.length > 0 && /* @__PURE__ */ React.createElement("section", { className: "space-y-2" }, /* @__PURE__ */ React.createElement("h4", { className: "text-dim" }, t("tool.webRead.evidence")), value.evidence.map((item, index) => /* @__PURE__ */ React.createElement("figure", { key: index, className: "space-y-1" }, /* @__PURE__ */ React.createElement("figcaption", null, /* @__PURE__ */ React.createElement(SourceLink, { url: item.url }, item.section || item.url), /* @__PURE__ */ React.createElement("div", { className: "text-dim break-all" }, item.url)), /* @__PURE__ */ React.createElement("blockquote", { className: "border-l-2 border-accent/40 pl-3 whitespace-pre-wrap break-words" }, item.quote)))), value.limitations.length > 0 && /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement("h4", { className: "text-dim" }, t("tool.webRead.limitations")), /* @__PURE__ */ React.createElement("ul", { className: "list-disc pl-4 space-y-1" }, value.limitations.map((item, index) => /* @__PURE__ */ React.createElement("li", { className: "whitespace-pre-wrap break-words", key: index }, item)))), /* @__PURE__ */ React.createElement("details", null, /* @__PURE__ */ React.createElement("summary", { className: "cursor-pointer text-dim" }, t("tool.rawResult")), /* @__PURE__ */ React.createElement(ExpandableText, { text, className: pre })));
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h("span", { class: "inline-block rounded border border-rule px-2 py-0.5 text-dim" }, t(`tool.webRead.${outcome}`)), /* @__PURE__ */ Vue.h("p", { class: "whitespace-pre-wrap break-words text-paper" }, value.answer), value.evidence.length > 0 && /* @__PURE__ */ Vue.h("section", { class: "space-y-2" }, /* @__PURE__ */ Vue.h("h4", { class: "text-dim" }, t("tool.webRead.evidence")), value.evidence.map((item, index) => /* @__PURE__ */ Vue.h("figure", { key: index, class: "space-y-1" }, /* @__PURE__ */ Vue.h("figcaption", null, /* @__PURE__ */ Vue.h(SourceLink, { url: item.url }, () => item.section || item.url), /* @__PURE__ */ Vue.h("div", { class: "text-dim break-all" }, item.url)), /* @__PURE__ */ Vue.h("blockquote", { class: "border-l-2 border-accent/40 pl-3 whitespace-pre-wrap break-words" }, item.quote)))), value.limitations.length > 0 && /* @__PURE__ */ Vue.h("section", null, /* @__PURE__ */ Vue.h("h4", { class: "text-dim" }, t("tool.webRead.limitations")), /* @__PURE__ */ Vue.h("ul", { class: "list-disc pl-4 space-y-1" }, value.limitations.map((item, index) => /* @__PURE__ */ Vue.h("li", { class: "whitespace-pre-wrap break-words", key: index }, item)))), /* @__PURE__ */ Vue.h(Disclosure, { summary: t("tool.rawResult") }, /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text, className: pre })));
 }
 function Fields({ values, literal = false }) {
   const { t } = useI18n();
   const text = JSON.stringify(values, null, 2);
-  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(ResultText, { text });
-  return /* @__PURE__ */ React.createElement("dl", { className: "space-y-2" }, Object.entries(values).map(([key, value]) => /* @__PURE__ */ React.createElement("div", { key }, /* @__PURE__ */ React.createElement("dt", { className: "font-mono text-dim" }, literal ? key : toolFieldLabel(t, key)), /* @__PURE__ */ React.createElement("dd", { className: "whitespace-pre-wrap break-words text-paper" }, value === null ? "\u2014" : typeof value === "boolean" ? t(value ? "tool.yes" : "tool.no") : Array.isArray(value) ? /* @__PURE__ */ React.createElement("ul", { className: "space-y-1" }, value.map((item, index) => /* @__PURE__ */ React.createElement("li", { key: index }, object(item) ? /* @__PURE__ */ React.createElement(Fields, { values: item, literal }) : String(item)))) : object(value) ? /* @__PURE__ */ React.createElement(Fields, { values: value, literal }) : literal ? String(value) : toolValueLabel(t, key, String(value))))));
+  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(ResultText, { text });
+  return /* @__PURE__ */ Vue.h("dl", { class: "space-y-2" }, Object.entries(values).map(([key, value]) => /* @__PURE__ */ Vue.h("div", { key }, /* @__PURE__ */ Vue.h("dt", { class: "font-mono text-dim" }, literal ? key : toolFieldLabel(t, key)), /* @__PURE__ */ Vue.h("dd", { class: "whitespace-pre-wrap break-words text-paper" }, value === null ? "\u2014" : typeof value === "boolean" ? t(value ? "tool.yes" : "tool.no") : Array.isArray(value) ? /* @__PURE__ */ Vue.h("ul", { class: "space-y-1" }, value.map((item, index) => /* @__PURE__ */ Vue.h("li", { key: index }, object(item) ? /* @__PURE__ */ Vue.h(Fields, { values: item, literal }) : String(item)))) : object(value) ? /* @__PURE__ */ Vue.h(Fields, { values: value, literal }) : literal ? String(value) : toolValueLabel(t, key, String(value))))));
 }
 function StructuredToolResult({ toolName, text }) {
   const { t } = useI18n();
-  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(ResultText, { text });
+  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(ResultText, { text });
   let value;
   try {
     value = JSON.parse(text);
   } catch {
-    return /* @__PURE__ */ React.createElement(ResultText, { text });
+    return /* @__PURE__ */ Vue.h(ResultText, { text });
   }
-  if (!object(value)) return /* @__PURE__ */ React.createElement(ResultText, { text });
+  if (!object(value)) return /* @__PURE__ */ Vue.h(ResultText, { text });
   if (toolName === "find_files") {
-    if (typeof value.base !== "string" || typeof value.pattern !== "string" || !Array.isArray(value.matches) || !value.matches.every((v) => typeof v === "string")) return /* @__PURE__ */ React.createElement(ResultText, { text });
+    if (typeof value.base !== "string" || typeof value.pattern !== "string" || !Array.isArray(value.matches) || !value.matches.every((v) => typeof v === "string"))
+      return /* @__PURE__ */ Vue.h(ResultText, { text });
     const { matches, ...metadata } = value;
-    return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement(Fields, { values: metadata }), /* @__PURE__ */ React.createElement("p", { className: "text-dim" }, t("tool.resultCount", { count: matches.length })), /* @__PURE__ */ React.createElement("ul", { className: "font-mono space-y-1" }, matches.map((path, i) => /* @__PURE__ */ React.createElement("li", { className: "break-all", key: i }, path))));
+    return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h(Fields, { values: metadata }), /* @__PURE__ */ Vue.h("p", { class: "text-dim" }, t("tool.resultCount", { count: matches.length })), /* @__PURE__ */ Vue.h("ul", { class: "font-mono space-y-1" }, matches.map((path, i) => /* @__PURE__ */ Vue.h("li", { class: "break-all", key: i }, path))));
   }
-  return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement(Fields, { values: value }));
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h(Fields, { values: value }));
 }
-function DetailCallCard({ toolName, args }) {
+function DetailCallCard({
+  toolName,
+  args
+}) {
   const { t } = useI18n();
-  return /* @__PURE__ */ React.createElement("div", { className: surface }, /* @__PURE__ */ React.createElement("div", { className: "font-mono text-accent" }, toolName), args && Object.keys(args).length > 0 ? /* @__PURE__ */ React.createElement(Fields, { values: args }) : /* @__PURE__ */ React.createElement("p", { className: "text-dim" }, t("tool.noParameters")));
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: surface }, /* @__PURE__ */ Vue.h("div", { class: "font-mono text-accent" }, toolName), args && Object.keys(args).length > 0 ? /* @__PURE__ */ Vue.h(Fields, { values: args }) : /* @__PURE__ */ Vue.h("p", { class: "text-dim" }, t("tool.noParameters")));
 }
 
 // toolContent.ts
@@ -690,12 +734,17 @@ function toolSummary(toolName, args) {
       return pickString(args, "memoryId");
     case "create_group":
       return excerpt(pickString(args, "task"));
-    case "create_node": {
-      const id = pickString(args, "nodeId");
-      const description = excerpt(pickString(args, "description"));
-      if (id !== "" && description !== "") return `${id} \u2014 ${description}`;
-      return id !== "" ? id : description;
+    case "create_task":
+    case "create_mate": {
+      const task = toolName === "create_task";
+      const id = pickString(args, task ? "taskId" : "name");
+      const details = excerpt(pickString(args, task ? "description" : "responsibility"));
+      return [id, details].filter(Boolean).join(" \u2014 ");
     }
+    case "cancel_group_task":
+      return pickString(args, "taskId");
+    case "remove_mate":
+      return pickString(args, "mateId");
     case "remove_node":
       return pickString(args, "nodeId");
     case "post_message": {
@@ -712,7 +761,10 @@ function toolSummary(toolName, args) {
 var MEMORY_TOOLS = ["write_memory", "recall_memory", "forget_memory"];
 var GROUP_TOOLS = [
   "create_group",
-  "create_node",
+  "create_mate",
+  "create_task",
+  "cancel_group_task",
+  "remove_mate",
   "remove_node",
   "post_message",
   "disband_group",
@@ -723,268 +775,354 @@ var GROUP_TOOLS = [
 var CODE_TEXT = "text-[#DDE3EA]";
 var CODE_MUTED = "text-[#7A8694]";
 var CardShell = ({
-  header,
-  children
-}) => /* @__PURE__ */ React.createElement("div", { className: "bg-panel border border-rule rounded-lg overflow-hidden" }, /* @__PURE__ */ React.createElement("div", { className: "px-3 py-1.5 border-b border-rule font-mono text-xs flex items-center gap-2 min-w-0" }, header), children);
+  header
+}, { slots }) => /* @__PURE__ */ Vue.h("div", { class: "bg-panel border border-rule rounded-lg overflow-hidden" }, /* @__PURE__ */ Vue.h("div", { class: "px-3 py-1.5 border-b border-rule font-mono text-xs flex items-center gap-2 min-w-0" }, header), slots.default?.());
 var Chip = ({
-  children,
   className = "",
   title
-}) => /* @__PURE__ */ React.createElement(
+}, { slots }) => /* @__PURE__ */ Vue.h(
   "span",
   {
     title,
-    className: `text-[10px] uppercase tracking-wider rounded px-1.5 py-0.5 border border-rule text-dim shrink-0 ${className}`
+    class: `text-[10px] uppercase tracking-wider rounded px-1.5 py-0.5 border border-rule text-dim shrink-0 ${className}`
   },
-  children
+  slots.default?.()
 );
 var RunCommandCallCard = ({ command }) => {
   const { t } = useI18n();
   const showConnect = command.connect !== null && command.connect !== "STOP_ON_FAILURE";
-  return /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h(
     CardShell,
     {
-      header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "run_command"), showConnect && /* @__PURE__ */ React.createElement(Chip, null, command.connect), command.timeout !== null && /* @__PURE__ */ React.createElement(Chip, { title: t("tool.timeout") }, command.timeout === 0 ? t("tool.timeoutNoCap") : t("tool.timeoutValue", { s: command.timeout })))
+      header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "run_command"), showConnect && /* @__PURE__ */ Vue.h(Chip, null, () => command.connect), command.timeout !== null && /* @__PURE__ */ Vue.h(Chip, { title: t("tool.timeout") }, () => command.timeout === 0 ? t("tool.timeoutNoCap") : t("tool.timeoutValue", { s: command.timeout })))
     },
-    /* @__PURE__ */ React.createElement("div", { className: "code-surface bg-codebg px-3 py-2 font-mono text-xs leading-relaxed max-h-64 overflow-y-auto" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: command.commands.map((cmd) => [cmd.executable, ...cmd.args].map((part) => /[\s"']/.test(part) || part === "" ? JSON.stringify(part) : part).join(" ")).join("\n") }, (visible) => visible.split("\n").filter((line) => line !== "").map((line, index) => /* @__PURE__ */ React.createElement("div", { key: index, className: "whitespace-pre-wrap break-words" }, /* @__PURE__ */ React.createElement("span", { className: `${CODE_MUTED} select-none` }, "$ "), /* @__PURE__ */ React.createElement("span", { className: CODE_TEXT }, line)))), command.cwd !== null && /* @__PURE__ */ React.createElement("div", { className: `mt-1 text-[11px] ${CODE_MUTED} whitespace-pre-wrap break-words` }, t("tool.cwd"), ": ", command.cwd))
+    () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "code-surface bg-codebg px-3 py-2 font-mono text-xs leading-relaxed max-h-64 overflow-y-auto" }, /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: command.commands.map(
+          (cmd) => [cmd.executable, ...cmd.args].map((part) => /[\s"']/.test(part) || part === "" ? JSON.stringify(part) : part).join(" ")
+        ).join("\n"),
+        render: (visible) => visible.split("\n").filter((line) => line !== "").map((line, index) => /* @__PURE__ */ Vue.h("div", { key: index, class: "whitespace-pre-wrap break-words" }, /* @__PURE__ */ Vue.h("span", { class: `${CODE_MUTED} select-none` }, "$ "), /* @__PURE__ */ Vue.h("span", { class: CODE_TEXT }, line)))
+      }
+    ), command.cwd !== null && /* @__PURE__ */ Vue.h("div", { class: `mt-1 text-[11px] ${CODE_MUTED} whitespace-pre-wrap break-words` }, t("tool.cwd"), ": ", command.cwd)))
   );
 };
 var RunCommandResultView = ({ text }) => {
   const { t } = useI18n();
   const output = parseCommandOutput(text);
-  return /* @__PURE__ */ React.createElement("div", { className: "mt-1 code-surface bg-codebg border border-rule rounded-lg p-2 font-mono text-xs max-h-64 overflow-y-auto" }, output.stdout.length > 0 && /* @__PURE__ */ React.createElement(ExpandableText, { text: output.stdout, className: `whitespace-pre-wrap break-words ${CODE_TEXT}` }), output.stderr !== null && output.stderr.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: `text-[10px] ${CODE_MUTED} select-none` }, "[stderr]"), /* @__PURE__ */ React.createElement(ExpandableText, { text: output.stderr, className: "whitespace-pre-wrap break-words text-verdict" })), output.exitCode !== null && /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "mt-1 code-surface bg-codebg border border-rule rounded-lg p-2 font-mono text-xs max-h-64 overflow-y-auto" }, output.stdout.length > 0 && /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: output.stdout, className: `whitespace-pre-wrap break-words ${CODE_TEXT}` }), output.stderr !== null && output.stderr.length > 0 && /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { class: `text-[10px] ${CODE_MUTED} select-none` }, "[stderr]"), /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: output.stderr, className: "whitespace-pre-wrap break-words text-verdict" })), output.exitCode !== null && /* @__PURE__ */ Vue.h(
     "span",
     {
-      className: `inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] ${output.exitCode === 0 ? "bg-pass/15 text-pass" : "bg-verdict/15 text-verdict"}`
+      class: `inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] ${output.exitCode === 0 ? "bg-pass/15 text-pass" : "bg-verdict/15 text-verdict"}`
     },
     t("tool.exitCode", { code: output.exitCode })
   ));
 };
 var RunTaskCallCard = ({ command }) => {
   const { t } = useI18n();
-  return /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h(
     CardShell,
     {
-      header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "run_task"), /* @__PURE__ */ React.createElement(Chip, { className: "text-pass border-pass/40" }, t("tool.task")), command.timeout !== null && /* @__PURE__ */ React.createElement(Chip, { title: t("tool.timeout") }, command.timeout === 0 ? t("tool.timeoutNoCap") : t("tool.timeoutValue", { s: command.timeout })))
+      header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "run_task"), /* @__PURE__ */ Vue.h(Chip, { className: "text-pass border-pass/40" }, () => t("tool.task")), command.timeout !== null && /* @__PURE__ */ Vue.h(Chip, { title: t("tool.timeout") }, () => command.timeout === 0 ? t("tool.timeoutNoCap") : t("tool.timeoutValue", { s: command.timeout })))
     },
-    /* @__PURE__ */ React.createElement("div", { className: "code-surface bg-codebg px-3 py-2 font-mono text-xs leading-relaxed max-h-64 overflow-y-auto" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: command.commands.map((cmd) => [cmd.executable, ...cmd.args].map((part) => /[\s"']/.test(part) || part === "" ? JSON.stringify(part) : part).join(" ")).join("\n") }, (visible) => visible.split("\n").filter((line) => line !== "").map((line, index) => /* @__PURE__ */ React.createElement("div", { key: index, className: "whitespace-pre-wrap break-words" }, /* @__PURE__ */ React.createElement("span", { className: `${CODE_MUTED} select-none` }, "$ "), /* @__PURE__ */ React.createElement("span", { className: CODE_TEXT }, line)))), command.cwd !== null && /* @__PURE__ */ React.createElement("div", { className: `mt-1 text-[11px] ${CODE_MUTED} whitespace-pre-wrap break-words` }, t("tool.cwd"), ": ", command.cwd))
+    () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "code-surface bg-codebg px-3 py-2 font-mono text-xs leading-relaxed max-h-64 overflow-y-auto" }, /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: command.commands.map(
+          (cmd) => [cmd.executable, ...cmd.args].map((part) => /[\s"']/.test(part) || part === "" ? JSON.stringify(part) : part).join(" ")
+        ).join("\n"),
+        render: (visible) => visible.split("\n").filter((line) => line !== "").map((line, index) => /* @__PURE__ */ Vue.h("div", { key: index, class: "whitespace-pre-wrap break-words" }, /* @__PURE__ */ Vue.h("span", { class: `${CODE_MUTED} select-none` }, "$ "), /* @__PURE__ */ Vue.h("span", { class: CODE_TEXT }, line)))
+      }
+    ), command.cwd !== null && /* @__PURE__ */ Vue.h("div", { class: `mt-1 text-[11px] ${CODE_MUTED} whitespace-pre-wrap break-words` }, t("tool.cwd"), ": ", command.cwd)))
   );
 };
 var TaskStartedView = ({ text }) => {
   const { t } = useI18n();
   const started = parseTaskStarted(text);
-  if (started === null) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
-  return /* @__PURE__ */ React.createElement("div", { className: "mt-1 flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-pass/10 border border-pass/30 text-xs text-pass" }, /* @__PURE__ */ React.createElement("span", { className: "w-1.5 h-1.5 rounded-full bg-pass animate-pulse" }), t("tool.taskStarted")), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-xs text-paper" }, started.taskId), started.pid !== null && /* @__PURE__ */ React.createElement(Chip, null, "pid ", started.pid), started.command !== null && /* @__PURE__ */ React.createElement("div", { className: "w-full" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: started.command, className: "whitespace-pre-wrap break-words text-xs font-mono" })), started.cwd !== null && /* @__PURE__ */ React.createElement("p", { className: "w-full text-xs text-dim break-all" }, t("tool.cwd"), ": ", started.cwd));
+  if (started === null) return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
+  return /* @__PURE__ */ Vue.h("div", { class: "mt-1 flex flex-wrap items-center gap-2" }, /* @__PURE__ */ Vue.h("span", { class: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-pass/10 border border-pass/30 text-xs text-pass" }, /* @__PURE__ */ Vue.h("span", { class: "w-1.5 h-1.5 rounded-full bg-pass animate-pulse" }), t("tool.taskStarted")), /* @__PURE__ */ Vue.h("span", { class: "font-mono text-xs text-paper" }, started.taskId), started.pid !== null && /* @__PURE__ */ Vue.h(Chip, null, () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, "pid ", started.pid)), started.command !== null && /* @__PURE__ */ Vue.h("div", { class: "w-full" }, /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: started.command, className: "whitespace-pre-wrap break-words text-xs font-mono" })), started.cwd !== null && /* @__PURE__ */ Vue.h("p", { class: "w-full text-xs text-dim break-all" }, t("tool.cwd"), ": ", started.cwd));
 };
-var TaskRefCallCard = ({
-  toolName,
-  taskId
-}) => /* @__PURE__ */ React.createElement(
+var TaskRefCallCard = ({ toolName, taskId }) => /* @__PURE__ */ Vue.h(
   CardShell,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, toolName), /* @__PURE__ */ React.createElement(Chip, { className: "normal-case" }, taskId !== null ? taskId : "\xB7 all \xB7"))
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, toolName), /* @__PURE__ */ Vue.h(Chip, { className: "normal-case" }, () => taskId !== null ? taskId : "\xB7 all \xB7"))
   },
-  null
+  () => null
 );
 var TaskStatusResultView = ({ text }) => {
   const { t } = useI18n();
   const status = parseTaskStatusContent(text);
-  if (status === null) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
+  if (status === null) return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
   if ("count" in status) {
-    if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-xs font-mono text-dim" }, t("tool.taskCount", { count: status.count })), status.tasks.map((task) => /* @__PURE__ */ React.createElement(TaskStatusResultView, { key: task.taskId, text: JSON.stringify(task) })));
+    if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
+    return /* @__PURE__ */ Vue.h("div", { class: "space-y-2" }, /* @__PURE__ */ Vue.h("p", { class: "text-xs font-mono text-dim" }, t("tool.taskCount", { count: status.count })), status.tasks.map((task) => /* @__PURE__ */ Vue.h(TaskStatusResultView, { key: task.taskId, text: JSON.stringify(task) })));
   }
-  return /* @__PURE__ */ React.createElement("div", { className: "mt-1 space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono text-xs text-paper" }, status.taskId), status.alive ? /* @__PURE__ */ React.createElement("span", { className: "inline-flex items-center gap-1.5 text-xs text-pass" }, /* @__PURE__ */ React.createElement("span", { className: "w-1.5 h-1.5 rounded-full bg-pass animate-pulse" }), t("tool.taskAlive")) : /* @__PURE__ */ React.createElement(Chip, null, t("tool.taskExit", { code: status.exitCode ?? -1 }))), /* @__PURE__ */ React.createElement(Fields, { values: Object.fromEntries(Object.entries(status).filter(([key]) => !["taskId", "alive", "exitCode", "recentOutput"].includes(key))) }), status.recentOutput !== null && status.recentOutput.length > 0 && /* @__PURE__ */ React.createElement(ExpandableText, { text: status.recentOutput, className: `code-surface bg-codebg border border-rule rounded-lg p-2 font-mono text-xs whitespace-pre-wrap break-words max-h-48 overflow-y-auto ${CODE_TEXT}` }));
+  return /* @__PURE__ */ Vue.h("div", { class: "mt-1 space-y-1" }, /* @__PURE__ */ Vue.h("div", { class: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ Vue.h("span", { class: "font-mono text-xs text-paper" }, status.taskId), status.alive ? /* @__PURE__ */ Vue.h("span", { class: "inline-flex items-center gap-1.5 text-xs text-pass" }, /* @__PURE__ */ Vue.h("span", { class: "w-1.5 h-1.5 rounded-full bg-pass animate-pulse" }), t("tool.taskAlive")) : /* @__PURE__ */ Vue.h(Chip, null, () => t("tool.taskExit", { code: status.exitCode ?? -1 }))), /* @__PURE__ */ Vue.h(
+    Fields,
+    {
+      values: Object.fromEntries(
+        Object.entries(status).filter(([key]) => !["taskId", "alive", "exitCode", "recentOutput"].includes(key))
+      )
+    }
+  ), status.recentOutput !== null && status.recentOutput.length > 0 && /* @__PURE__ */ Vue.h(
+    ExpandableText,
+    {
+      text: status.recentOutput,
+      className: `code-surface bg-codebg border border-rule rounded-lg p-2 font-mono text-xs whitespace-pre-wrap break-words max-h-48 overflow-y-auto ${CODE_TEXT}`
+    }
+  ));
 };
 var WriteFileCallCard = ({ args }) => {
   const { t } = useI18n();
-  return /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h(
     CardShell,
     {
-      header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "write_to_file"), /* @__PURE__ */ React.createElement("span", { className: "text-paper truncate" }, args.absolutePath), args.overwrite && /* @__PURE__ */ React.createElement(Chip, null, t("tool.overwrite")))
+      header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "write_to_file"), /* @__PURE__ */ Vue.h("span", { class: "text-paper truncate" }, args.absolutePath), args.overwrite && /* @__PURE__ */ Vue.h(Chip, null, () => t("tool.overwrite")))
     },
-    /* @__PURE__ */ React.createElement("div", { className: "max-h-96 overflow-y-auto" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: args.codeContent }, (code) => /* @__PURE__ */ React.createElement(CodeHighlight, { code, language: "text", showLineNumbers: false })))
+    () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "max-h-96 overflow-y-auto" }, /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: args.codeContent,
+        render: (code) => /* @__PURE__ */ Vue.h(CodeHighlight, { code, language: "text", showLineNumbers: false })
+      }
+    )))
   );
 };
 var ReplaceFileCallCard = ({ args }) => {
   const { t } = useI18n();
-  return /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h(
     CardShell,
     {
-      header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "replace_file_content"), /* @__PURE__ */ React.createElement("span", { className: "text-paper truncate" }, args.absolutePath))
+      header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "replace_file_content"), /* @__PURE__ */ Vue.h("span", { class: "text-paper truncate" }, args.absolutePath))
     },
-    /* @__PURE__ */ React.createElement("div", { className: "p-2 space-y-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-wider text-dim mb-1" }, t("tool.replaceBefore")), /* @__PURE__ */ React.createElement(ExpandableText, { text: args.targetContent, className: "font-mono text-xs text-paper whitespace-pre-wrap break-words bg-verdict/10 border-l-2 border-verdict rounded-r p-2 max-h-48 overflow-y-auto" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] uppercase tracking-wider text-dim mb-1" }, t("tool.replaceAfter")), /* @__PURE__ */ React.createElement(ExpandableText, { text: args.replacementContent, className: "font-mono text-xs text-paper whitespace-pre-wrap break-words bg-pass/10 border-l-2 border-pass rounded-r p-2 max-h-48 overflow-y-auto" })))
+    () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { class: "p-2 space-y-2" }, /* @__PURE__ */ Vue.h("div", null, /* @__PURE__ */ Vue.h("div", { class: "text-[10px] uppercase tracking-wider text-dim mb-1" }, t("tool.replaceBefore")), /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: args.targetContent,
+        className: "font-mono text-xs text-paper whitespace-pre-wrap break-words bg-verdict/10 border-l-2 border-verdict rounded-r p-2 max-h-48 overflow-y-auto"
+      }
+    )), /* @__PURE__ */ Vue.h("div", null, /* @__PURE__ */ Vue.h("div", { class: "text-[10px] uppercase tracking-wider text-dim mb-1" }, t("tool.replaceAfter")), /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: args.replacementContent,
+        className: "font-mono text-xs text-paper whitespace-pre-wrap break-words bg-pass/10 border-l-2 border-pass rounded-r p-2 max-h-48 overflow-y-auto"
+      }
+    ))))
   );
 };
-var ViewFileCallCard = ({ args }) => /* @__PURE__ */ React.createElement(
+var ViewFileCallCard = ({ args }) => /* @__PURE__ */ Vue.h(
   CardShell,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "view_file"), /* @__PURE__ */ React.createElement("span", { className: "text-paper truncate", title: args.path }, args.path), (args.startLine !== null || args.endLine !== null) && /* @__PURE__ */ React.createElement(Chip, null, ":", args.startLine ?? "", "-", args.endLine ?? ""))
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "view_file"), /* @__PURE__ */ Vue.h("span", { class: "text-paper truncate", title: args.path }, args.path), (args.startLine !== null || args.endLine !== null) && /* @__PURE__ */ Vue.h(Chip, null, () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, ":", args.startLine ?? "", "-", args.endLine ?? "")))
   },
-  null
+  () => null
 );
-var ViewFileResultView = ({ text }) => /* @__PURE__ */ React.createElement(ExpandableText, { text }, (visible) => {
-  const lines = parseViewFileContent(visible);
-  if (lines === null) return null;
-  const gutterWidth = `${String(lines[lines.length - 1]?.n ?? 1).length + 1}ch`;
-  return /* @__PURE__ */ React.createElement("div", { className: "code-surface bg-codebg border border-rule rounded-lg px-3 py-2 font-mono text-xs max-h-80 overflow-y-auto" }, lines.map((line) => /* @__PURE__ */ React.createElement("div", { key: line.n, className: "flex whitespace-pre-wrap break-words" }, /* @__PURE__ */ React.createElement(
-    "span",
-    {
-      className: `${CODE_MUTED} text-right select-none shrink-0 pr-3`,
-      style: { minWidth: gutterWidth }
-    },
-    line.n
-  ), /* @__PURE__ */ React.createElement("span", { className: CODE_TEXT }, line.text))));
-});
-var FolderGlyph = ({ className = "" }) => /* @__PURE__ */ React.createElement("svg", { className, fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ React.createElement(
+var ViewFileResultView = ({ text }) => /* @__PURE__ */ Vue.h(
+  ExpandableText,
+  {
+    text,
+    render: (visible) => {
+      const lines = parseViewFileContent(visible);
+      if (lines === null) return null;
+      const gutterWidth = `${String(lines[lines.length - 1]?.n ?? 1).length + 1}ch`;
+      return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "code-surface bg-codebg border border-rule rounded-lg px-3 py-2 font-mono text-xs max-h-80 overflow-y-auto" }, lines.map((line) => /* @__PURE__ */ Vue.h("div", { key: line.n, class: "flex whitespace-pre-wrap break-words" }, /* @__PURE__ */ Vue.h("span", { class: `${CODE_MUTED} text-right select-none shrink-0 pr-3`, style: { minWidth: gutterWidth } }, line.n), /* @__PURE__ */ Vue.h("span", { class: CODE_TEXT }, line.text))));
+    }
+  }
+);
+var FolderGlyph = ({ className = "" }) => /* @__PURE__ */ Vue.h("svg", { class: className, fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ Vue.h(
   "path",
   {
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    strokeWidth: 2,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "stroke-width": 2,
     d: "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"
   }
 ));
-var FileGlyph = ({ className = "" }) => /* @__PURE__ */ React.createElement("svg", { className, fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ React.createElement(
+var FileGlyph = ({ className = "" }) => /* @__PURE__ */ Vue.h("svg", { class: className, fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ Vue.h(
   "path",
   {
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    strokeWidth: 2,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "stroke-width": 2,
     d: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
   }
 ));
-var ListDirCallCard = ({ path }) => /* @__PURE__ */ React.createElement(
+var ListDirCallCard = ({ path }) => /* @__PURE__ */ Vue.h(
   CardShell,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "list_dir"), /* @__PURE__ */ React.createElement(FolderGlyph, { className: "w-3.5 h-3.5 text-dim shrink-0" }), /* @__PURE__ */ React.createElement("span", { className: "text-paper truncate", title: path }, path))
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "list_dir"), /* @__PURE__ */ Vue.h(FolderGlyph, { className: "w-3.5 h-3.5 text-dim shrink-0" }), /* @__PURE__ */ Vue.h("span", { class: "text-paper truncate", title: path }, path))
   },
-  null
+  () => null
 );
-var ListDirResultView = ({ text }) => /* @__PURE__ */ React.createElement(ExpandableText, { text }, (visible) => {
-  const entries = parseListDirContent(visible);
-  if (entries === null) return null;
-  return /* @__PURE__ */ React.createElement("div", { className: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-64 overflow-y-auto" }, entries.map((entry) => /* @__PURE__ */ React.createElement("div", { key: `${entry.isDir ? "d" : "f"}:${entry.name}`, className: "flex items-center gap-1.5 py-0.5" }, entry.isDir ? /* @__PURE__ */ React.createElement(FolderGlyph, { className: "w-3.5 h-3.5 text-accent/70 shrink-0" }) : /* @__PURE__ */ React.createElement(FileGlyph, { className: "w-3.5 h-3.5 text-dim/60 shrink-0" }), /* @__PURE__ */ React.createElement(
-    "span",
-    {
-      className: `font-mono text-xs truncate ${entry.isDir ? "text-paper" : "text-dim"}`,
-      title: entry.name
-    },
-    entry.name,
-    entry.isDir && "/"
-  ))));
-});
-var GrepSearchCallCard = ({ args }) => /* @__PURE__ */ React.createElement(
-  CardShell,
+var ListDirResultView = ({ text }) => /* @__PURE__ */ Vue.h(
+  ExpandableText,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "grep_search"), /* @__PURE__ */ React.createElement("span", { className: "text-paper truncate", title: args.query }, "\u201C", args.query, "\u201D"))
-  },
-  /* @__PURE__ */ React.createElement("div", { className: "px-3 py-2 flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono text-[11px] text-dim truncate", title: args.searchPath }, args.searchPath), args.caseInsensitive && /* @__PURE__ */ React.createElement(Chip, null, "Aa"), args.includes.map((glob) => /* @__PURE__ */ React.createElement(Chip, { key: glob }, glob)))
-);
-var GrepResultView = ({ text }) => /* @__PURE__ */ React.createElement(ExpandableText, { text }, (visible) => {
-  if (visible === GREP_NO_MATCHES) {
-    return /* @__PURE__ */ React.createElement("p", { className: "text-xs font-mono text-dim/70 italic" }, GREP_NO_MATCHES);
+    text,
+    render: (visible) => {
+      const entries = parseListDirContent(visible);
+      if (entries === null) return null;
+      return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-64 overflow-y-auto" }, entries.map((entry) => /* @__PURE__ */ Vue.h("div", { key: `${entry.isDir ? "d" : "f"}:${entry.name}`, class: "flex items-center gap-1.5 py-0.5" }, entry.isDir ? /* @__PURE__ */ Vue.h(FolderGlyph, { className: "w-3.5 h-3.5 text-accent/70 shrink-0" }) : /* @__PURE__ */ Vue.h(FileGlyph, { className: "w-3.5 h-3.5 text-dim/60 shrink-0" }), /* @__PURE__ */ Vue.h(
+        "span",
+        {
+          class: `font-mono text-xs truncate ${entry.isDir ? "text-paper" : "text-dim"}`,
+          title: entry.name
+        },
+        entry.name,
+        entry.isDir && "/"
+      ))));
+    }
   }
-  const rows = parseGrepContent(visible);
-  if (rows === null) return null;
-  return /* @__PURE__ */ React.createElement("div", { className: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-80 overflow-y-auto" }, rows.map((row, index) => /* @__PURE__ */ React.createElement("div", { key: index, className: "font-mono text-xs whitespace-pre-wrap break-words py-0.5" }, /* @__PURE__ */ React.createElement("span", { className: "text-dim" }, row.path), /* @__PURE__ */ React.createElement("span", { className: "text-accent" }, ":", row.line), /* @__PURE__ */ React.createElement("span", { className: "text-paper/80" }, ": ", row.text))));
-});
-var LoadSkillCallCard = ({ skillName }) => /* @__PURE__ */ React.createElement(
+);
+var GrepSearchCallCard = ({ args }) => /* @__PURE__ */ Vue.h(
   CardShell,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, "load_skill"), /* @__PURE__ */ React.createElement(Chip, { className: "normal-case" }, skillName))
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "grep_search"), /* @__PURE__ */ Vue.h("span", { class: "text-paper truncate", title: args.query }, "\u201C", args.query, "\u201D"))
   },
-  null
+  () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { class: "px-3 py-2 flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ Vue.h("span", { class: "font-mono text-[11px] text-dim truncate", title: args.searchPath }, args.searchPath), args.caseInsensitive && /* @__PURE__ */ Vue.h(Chip, null, () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, "Aa")), args.includes.map((glob) => /* @__PURE__ */ Vue.h(Chip, { key: glob }, () => glob))))
+);
+var GrepResultView = ({ text }) => /* @__PURE__ */ Vue.h(
+  ExpandableText,
+  {
+    text,
+    render: (visible) => {
+      if (visible === GREP_NO_MATCHES) {
+        return /* @__PURE__ */ Vue.h("p", { class: "text-xs font-mono text-dim/70 italic" }, GREP_NO_MATCHES);
+      }
+      const rows = parseGrepContent(visible);
+      if (rows === null) return null;
+      return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-80 overflow-y-auto" }, rows.map((row, index) => /* @__PURE__ */ Vue.h("div", { key: index, class: "font-mono text-xs whitespace-pre-wrap break-words py-0.5" }, /* @__PURE__ */ Vue.h("span", { class: "text-dim" }, row.path), /* @__PURE__ */ Vue.h("span", { class: "text-accent" }, ":", row.line), /* @__PURE__ */ Vue.h("span", { class: "text-paper/80" }, ": ", row.text))));
+    }
+  }
+);
+var LoadSkillCallCard = ({ skillName }) => /* @__PURE__ */ Vue.h(
+  CardShell,
+  {
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, "load_skill"), /* @__PURE__ */ Vue.h(Chip, { className: "normal-case" }, () => skillName))
+  },
+  () => null
 );
 var LoadSkillResultView = ({ text }) => {
-  if (text.startsWith("{")) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
-  return /* @__PURE__ */ React.createElement("div", { className: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-96 overflow-y-auto" }, /* @__PURE__ */ React.createElement(ExpandableText, { text }, (content) => /* @__PURE__ */ React.createElement(StreamingMarkdown, { content, isStreaming: false })));
+  if (text.startsWith("{")) return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
+  return /* @__PURE__ */ Vue.h("div", { ...previewRegion(), class: "bg-panel border border-rule rounded-lg px-3 py-2 max-h-96 overflow-y-auto" }, /* @__PURE__ */ Vue.h(
+    ExpandableText,
+    {
+      text,
+      render: (content) => /* @__PURE__ */ Vue.h(StreamingMarkdown, { content, isStreaming: false })
+    }
+  ));
 };
 var ThinkRow = () => {
   const { t } = useI18n();
-  return /* @__PURE__ */ React.createElement("span", { className: "inline-flex items-center gap-1.5 text-xs text-dim italic py-1" }, /* @__PURE__ */ React.createElement("span", { className: "w-1.5 h-1.5 rounded-full bg-dim/50" }), t("tool.thinking"));
+  return /* @__PURE__ */ Vue.h("span", { class: "inline-flex items-center gap-1.5 text-xs text-dim italic py-1" }, /* @__PURE__ */ Vue.h("span", { class: "w-1.5 h-1.5 rounded-full bg-dim/50" }), t("tool.thinking"));
 };
-var MemoryToolRow = ({ toolName, args }) => {
+var MemoryToolRow = ({
+  toolName,
+  args
+}) => {
   const summary = toolSummary(toolName, args);
-  return /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 py-1 min-w-0" }, /* @__PURE__ */ React.createElement("svg", { className: "w-3 h-3 text-dim shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ React.createElement(
-    "path",
-    {
-      strokeLinecap: "round",
-      strokeLinejoin: "round",
-      strokeWidth: 2,
-      d: "M12 3l7 9-7 9-7-9 7-9z"
-    }
-  )), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-xs text-dim shrink-0" }, toolName), summary !== "" && /* @__PURE__ */ React.createElement("span", { className: "text-xs text-paper/70 truncate", title: summary }, summary));
+  return /* @__PURE__ */ Vue.h("div", { class: "flex items-center gap-2 py-1 min-w-0" }, /* @__PURE__ */ Vue.h("svg", { class: "w-3 h-3 text-dim shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ Vue.h("path", { "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-width": 2, d: "M12 3l7 9-7 9-7-9 7-9z" })), /* @__PURE__ */ Vue.h("span", { class: "font-mono text-xs text-dim shrink-0" }, toolName), summary !== "" && /* @__PURE__ */ Vue.h("span", { class: "text-xs text-paper/70 truncate", title: summary }, summary));
 };
-var DelegationCallCard = ({ toolName, args }) => {
+var DelegationCallCard = ({
+  toolName,
+  args
+}) => {
   const summary = toolSummary(toolName, args);
-  return /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ Vue.h(
     CardShell,
     {
-      header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, toolName), summary !== "" && /* @__PURE__ */ React.createElement("span", { className: "text-paper/80 truncate", title: summary }, summary))
+      header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, toolName), summary !== "" && /* @__PURE__ */ Vue.h("span", { class: "text-paper/80 truncate", title: summary }, summary))
     },
-    null
+    () => null
   );
 };
-var PathOperationCallCard = ({ toolName, primary, secondary, badge }) => /* @__PURE__ */ React.createElement(
+var PathOperationCallCard = ({
+  toolName,
+  primary,
+  secondary,
+  badge
+}) => /* @__PURE__ */ Vue.h(
   CardShell,
   {
-    header: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "text-accent shrink-0" }, toolName), badge !== void 0 && /* @__PURE__ */ React.createElement(Chip, null, badge))
+    header: /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("span", { class: "text-accent shrink-0" }, toolName), badge !== void 0 && /* @__PURE__ */ Vue.h(Chip, null, () => badge))
   },
-  /* @__PURE__ */ React.createElement("div", { className: "code-surface bg-codebg px-3 py-2 font-mono text-xs text-paper" }, /* @__PURE__ */ React.createElement("div", { className: "break-all" }, primary), secondary !== void 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-1 flex gap-2 break-all text-dim" }, /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true" }, "\u2192"), /* @__PURE__ */ React.createElement("span", null, secondary)))
+  () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { class: "code-surface bg-codebg px-3 py-2 font-mono text-xs text-paper" }, /* @__PURE__ */ Vue.h("div", { class: "break-all" }, primary), secondary !== void 0 && /* @__PURE__ */ Vue.h("div", { class: "mt-1 flex gap-2 break-all text-dim" }, /* @__PURE__ */ Vue.h("span", { "aria-hidden": "true" }, "\u2192"), /* @__PURE__ */ Vue.h("span", null, secondary))))
 );
 var JsonResultView = ({ text }) => {
   try {
     const value = JSON.parse(text);
-    return /* @__PURE__ */ React.createElement("div", { className: "mt-1 overflow-hidden rounded-lg border border-rule code-surface bg-codebg" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: JSON.stringify(value, null, 2) }, (code) => /* @__PURE__ */ React.createElement(CodeHighlight, { code, language: "json", showLineNumbers: false })));
+    return /* @__PURE__ */ Vue.h("div", { class: "mt-1 overflow-hidden rounded-lg border border-rule code-surface bg-codebg" }, /* @__PURE__ */ Vue.h(
+      ExpandableText,
+      {
+        text: JSON.stringify(value, null, 2),
+        render: (code) => /* @__PURE__ */ Vue.h(CodeHighlight, { code, language: "json", showLineNumbers: false })
+      }
+    ));
   } catch {
-    return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
+    return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
   }
 };
-var GenericToolCallCard = ({ toolName, args }) => /* @__PURE__ */ React.createElement(CardShell, { header: /* @__PURE__ */ React.createElement("span", { className: "text-accent" }, toolName) }, args !== void 0 && Object.keys(args).length > 0 && /* @__PURE__ */ React.createElement(ExpandableText, { text: JSON.stringify(args, null, 2) }, (code) => /* @__PURE__ */ React.createElement(CodeHighlight, { code, language: "json", showLineNumbers: false })));
+var GenericToolCallCard = ({
+  toolName,
+  args
+}) => /* @__PURE__ */ Vue.h(CardShell, { header: /* @__PURE__ */ Vue.h("span", { class: "text-accent" }, toolName) }, () => args !== void 0 && Object.keys(args).length > 0 && /* @__PURE__ */ Vue.h(
+  ExpandableText,
+  {
+    text: JSON.stringify(args, null, 2),
+    render: (code) => /* @__PURE__ */ Vue.h(CodeHighlight, { code, language: "json", showLineNumbers: false })
+  }
+));
 var ToolCallPreview = ({ toolName, args }) => {
-  if (["web_search", "web_fetch", "web_read", "inspect_group", "create_group", "create_mate", "create_task", "create_monitor", "inspect_monitor", "pause_monitor", "resume_monitor", "cancel_monitor", "create_node", "post_message", "input_task"].includes(toolName)) return /* @__PURE__ */ React.createElement(DetailCallCard, { toolName, args });
+  if ([
+    "web_search",
+    "web_fetch",
+    "web_read",
+    "inspect_group",
+    "create_group",
+    "create_mate",
+    "create_task",
+    "create_monitor",
+    "inspect_monitor",
+    "pause_monitor",
+    "resume_monitor",
+    "cancel_monitor",
+    "post_message",
+    "input_task"
+  ].includes(toolName))
+    return /* @__PURE__ */ Vue.h(DetailCallCard, { toolName, args });
   if (toolName === "run_command") {
     const command = parseRunCommandArgs(args);
-    if (command !== null) return /* @__PURE__ */ React.createElement(RunCommandCallCard, { command });
+    if (command !== null) return /* @__PURE__ */ Vue.h(RunCommandCallCard, { command });
   } else if (toolName === "run_task") {
     const command = parseRunCommandArgs(args);
-    if (command !== null) return /* @__PURE__ */ React.createElement(RunTaskCallCard, { command });
+    if (command !== null) return /* @__PURE__ */ Vue.h(RunTaskCallCard, { command });
   } else if (toolName === "view_task") {
-    return /* @__PURE__ */ React.createElement(TaskRefCallCard, { toolName, taskId: parseTaskStatusArgs(args).taskId });
+    return /* @__PURE__ */ Vue.h(TaskRefCallCard, { toolName, taskId: parseTaskStatusArgs(args).taskId });
   } else if (toolName === "stop_task") {
-    return /* @__PURE__ */ React.createElement(TaskRefCallCard, { toolName, taskId: parseTaskStopArgs(args) });
+    return /* @__PURE__ */ Vue.h(TaskRefCallCard, { toolName, taskId: parseTaskStopArgs(args) });
   } else if (toolName === "write_to_file") {
     const write = parseWriteFileArgs(args);
-    if (write !== null) return /* @__PURE__ */ React.createElement(WriteFileCallCard, { args: write });
+    if (write !== null) return /* @__PURE__ */ Vue.h(WriteFileCallCard, { args: write });
   } else if (toolName === "replace_file_content") {
     const replace = parseReplaceFileArgs(args);
-    if (replace !== null) return /* @__PURE__ */ React.createElement(ReplaceFileCallCard, { args: replace });
+    if (replace !== null) return /* @__PURE__ */ Vue.h(ReplaceFileCallCard, { args: replace });
   } else if (toolName === "view_file") {
     const view = parseViewFileArgs(args);
-    if (view !== null) return /* @__PURE__ */ React.createElement(ViewFileCallCard, { args: view });
+    if (view !== null) return /* @__PURE__ */ Vue.h(ViewFileCallCard, { args: view });
   } else if (toolName === "list_dir") {
     const dir = parseListDirArgs(args);
-    if (dir !== null) return /* @__PURE__ */ React.createElement(ListDirCallCard, { path: dir });
+    if (dir !== null) return /* @__PURE__ */ Vue.h(ListDirCallCard, { path: dir });
   } else if (toolName === "grep_search") {
     const grep = parseGrepSearchArgs(args);
-    if (grep !== null) return /* @__PURE__ */ React.createElement(GrepSearchCallCard, { args: grep });
+    if (grep !== null) return /* @__PURE__ */ Vue.h(GrepSearchCallCard, { args: grep });
   } else if (toolName === "load_skill") {
     const skill = parseLoadSkillArgs(args);
-    if (skill !== null) return /* @__PURE__ */ React.createElement(LoadSkillCallCard, { skillName: skill });
+    if (skill !== null) return /* @__PURE__ */ Vue.h(LoadSkillCallCard, { skillName: skill });
   } else if (toolName === "think") {
-    return /* @__PURE__ */ React.createElement(ThinkRow, null);
+    return /* @__PURE__ */ Vue.h(ThinkRow, null);
   } else if (toolName === "find_files" && args !== void 0 && typeof args.absolutePath === "string" && typeof args.pattern === "string") {
-    return /* @__PURE__ */ React.createElement(
-      PathOperationCallCard,
-      {
-        toolName,
-        primary: args.absolutePath,
-        badge: args.pattern
-      }
-    );
+    return /* @__PURE__ */ Vue.h(PathOperationCallCard, { toolName, primary: args.absolutePath, badge: args.pattern });
   } else if (toolName === "move_path" && args !== void 0 && typeof args.sourceAbsolutePath === "string" && typeof args.destinationAbsolutePath === "string") {
-    return /* @__PURE__ */ React.createElement(
+    return /* @__PURE__ */ Vue.h(
       PathOperationCallCard,
       {
         toolName,
@@ -993,7 +1131,7 @@ var ToolCallPreview = ({ toolName, args }) => {
       }
     );
   } else if (toolName === "delete_path" && args !== void 0 && typeof args.absolutePath === "string") {
-    return /* @__PURE__ */ React.createElement(
+    return /* @__PURE__ */ Vue.h(
       PathOperationCallCard,
       {
         toolName,
@@ -1002,49 +1140,52 @@ var ToolCallPreview = ({ toolName, args }) => {
       }
     );
   } else if (MEMORY_TOOLS.includes(toolName)) {
-    return /* @__PURE__ */ React.createElement(MemoryToolRow, { toolName, args });
+    return /* @__PURE__ */ Vue.h(MemoryToolRow, { toolName, args });
   } else if (GROUP_TOOLS.includes(toolName)) {
-    return /* @__PURE__ */ React.createElement(DelegationCallCard, { toolName, args });
+    return /* @__PURE__ */ Vue.h(DelegationCallCard, { toolName, args });
   }
-  return /* @__PURE__ */ React.createElement(GenericToolCallCard, { toolName, args });
+  return /* @__PURE__ */ Vue.h(GenericToolCallCard, { toolName, args });
 };
 var ToolCallCard = ToolCallPreview;
-var PlainResultBody = ({ text }) => /* @__PURE__ */ React.createElement(ExpandableText, { text });
+var PlainResultBody = ({ text }) => /* @__PURE__ */ Vue.h(ExpandableText, { text });
 var ToolResultBody = ({
   toolName,
   text,
   success
 }) => {
   const { t } = useI18n();
-  if (success === false && toolName !== "run_command") return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
-  if (toolName === "web_search") return /* @__PURE__ */ React.createElement(WebSearchResult, { text });
-  if (toolName === "web_fetch" || toolName === "web_read") return /* @__PURE__ */ React.createElement(WebFetchResult, { text });
-  if (toolName === "write_to_file" || toolName === "replace_file_content") return /* @__PURE__ */ React.createElement(FileToolStatusChip, { text });
-  if (text === "" && ["think", "create_group", "disband_group"].includes(toolName ?? "")) return /* @__PURE__ */ React.createElement("p", { className: "text-xs text-dim" }, t("tool.completed"));
-  if (toolName === "run_command") return /* @__PURE__ */ React.createElement(RunCommandResultView, { text });
-  if (toolName === "run_task") return /* @__PURE__ */ React.createElement(TaskStartedView, { text });
-  if (toolName === "view_task") return /* @__PURE__ */ React.createElement(TaskStatusResultView, { text });
-  if (toolName === "stop_task") return /* @__PURE__ */ React.createElement(TaskStatusResultView, { text });
-  if (toolName === "view_file") return /* @__PURE__ */ React.createElement(ViewFileResultView, { text });
-  if (toolName === "list_dir") return /* @__PURE__ */ React.createElement(ListDirResultView, { text });
-  if (toolName === "grep_search") return /* @__PURE__ */ React.createElement(GrepResultView, { text });
-  if (toolName === "load_skill") return /* @__PURE__ */ React.createElement(LoadSkillResultView, { text });
+  if (success === false && toolName !== "run_command") return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
+  if (toolName === "web_search") return /* @__PURE__ */ Vue.h(WebSearchResult, { text });
+  if (toolName === "web_fetch" || toolName === "web_read") return /* @__PURE__ */ Vue.h(WebFetchResult, { text });
+  if (toolName === "write_to_file" || toolName === "replace_file_content")
+    return /* @__PURE__ */ Vue.h(FileToolStatusChip, { text });
+  if (text === "" && ["think", "create_group", "disband_group"].includes(toolName ?? ""))
+    return /* @__PURE__ */ Vue.h("p", { class: "text-xs text-dim" }, t("tool.completed"));
+  if (toolName === "run_command") return /* @__PURE__ */ Vue.h(RunCommandResultView, { text });
+  if (toolName === "run_task") return /* @__PURE__ */ Vue.h(TaskStartedView, { text });
+  if (toolName === "view_task") return /* @__PURE__ */ Vue.h(TaskStatusResultView, { text });
+  if (toolName === "stop_task") return /* @__PURE__ */ Vue.h(TaskStatusResultView, { text });
+  if (toolName === "view_file") return /* @__PURE__ */ Vue.h(ViewFileResultView, { text });
+  if (toolName === "list_dir") return /* @__PURE__ */ Vue.h(ListDirResultView, { text });
+  if (toolName === "grep_search") return /* @__PURE__ */ Vue.h(GrepResultView, { text });
+  if (toolName === "load_skill") return /* @__PURE__ */ Vue.h(LoadSkillResultView, { text });
   if (toolName === "find_files" || toolName === "move_path" || toolName === "delete_path" || toolName === "input_task") {
-    return /* @__PURE__ */ React.createElement(StructuredToolResult, { toolName, text });
+    return /* @__PURE__ */ Vue.h(StructuredToolResult, { toolName, text });
   }
-  if (MEMORY_TOOLS.includes(toolName ?? "") || GROUP_TOOLS.includes(toolName ?? "")) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
-  return /* @__PURE__ */ React.createElement(JsonResultView, { text });
+  if (MEMORY_TOOLS.includes(toolName ?? "") || GROUP_TOOLS.includes(toolName ?? ""))
+    return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
+  return /* @__PURE__ */ Vue.h(JsonResultView, { text });
 };
 var FileToolStatusChip = ({ text }) => {
-  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
+  if (text.length > TEXT_PREVIEW_CHARACTERS) return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
   const status = parseFileToolStatus(text);
   if (status === null) {
-    return /* @__PURE__ */ React.createElement(PlainResultBody, { text });
+    return /* @__PURE__ */ Vue.h(PlainResultBody, { text });
   }
   if (status.ok) {
-    return /* @__PURE__ */ React.createElement("span", { className: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-pass/10 border border-pass/30 text-xs min-w-0 max-w-full" }, /* @__PURE__ */ React.createElement("svg", { className: "w-3.5 h-3.5 text-pass shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: 2, d: "M5 13l4 4L19 7" })), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-paper break-all" }, status.file));
+    return /* @__PURE__ */ Vue.h("span", { class: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-pass/10 border border-pass/30 text-xs min-w-0 max-w-full" }, /* @__PURE__ */ Vue.h("svg", { class: "w-3.5 h-3.5 text-pass shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ Vue.h("path", { "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-width": 2, d: "M5 13l4 4L19 7" })), /* @__PURE__ */ Vue.h("span", { class: "font-mono text-paper break-all" }, status.file));
   }
-  return /* @__PURE__ */ React.createElement("span", { className: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-verdict/10 border border-verdict/30 text-xs text-verdict min-w-0 max-w-full break-words" }, /* @__PURE__ */ React.createElement("svg", { className: "w-3.5 h-3.5 shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: 2, d: "M6 18L18 6M6 6l12 12" })), /* @__PURE__ */ React.createElement("span", { className: "break-words" }, status.error));
+  return /* @__PURE__ */ Vue.h("span", { class: "inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-verdict/10 border border-verdict/30 text-xs text-verdict min-w-0 max-w-full break-words" }, /* @__PURE__ */ Vue.h("svg", { class: "w-3.5 h-3.5 shrink-0", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24" }, /* @__PURE__ */ Vue.h("path", { "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-width": 2, d: "M6 18L18 6M6 6l12 12" })), /* @__PURE__ */ Vue.h("span", { class: "break-words" }, status.error));
 };
 
 // ToolConversationDetails.tsx
@@ -1080,7 +1221,8 @@ var conversationToolFields = {
   create_mate: ["name", "responsibility"],
   create_task: ["taskId", "description", "mateId", "dependsOn"],
   create_monitor: ["purpose", "afterSeconds", "at"],
-  create_node: ["nodeId", "description", "skillset", "dependsOn"],
+  cancel_group_task: ["taskId"],
+  remove_mate: ["mateId"],
   remove_node: ["nodeId"],
   post_message: ["type", "receiver", "payload"]
 };
@@ -1103,7 +1245,8 @@ var headerFields = {
   load_skill: ["skillName"],
   create_task: ["taskId"],
   create_mate: ["name"],
-  create_node: ["nodeId"],
+  cancel_group_task: ["taskId"],
+  remove_mate: ["mateId"],
   remove_node: ["nodeId"],
   forget_memory: ["memoryId"],
   post_message: ["receiver"]
@@ -1120,44 +1263,123 @@ var clip = (value) => {
 };
 var object2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 var meaningful = (value) => value !== void 0 && value !== null && value !== "" && (!Array.isArray(value) || value.length > 0);
-function ToolConversationDetails({ toolName, args = {}, headerField, result }) {
+function ToolConversationDetails({
+  toolName,
+  args = {},
+  headerField,
+  result
+}) {
   const { t } = useI18n();
   const label = (key) => toolFieldLabel(t, key);
   const valueText = (value) => typeof value === "boolean" ? t(value ? "tool.value.yes" : "tool.value.no") : Array.isArray(value) ? value.filter((v) => ["string", "number"].includes(typeof v)).slice(0, 20).join(", ") : ["string", "number"].includes(typeof value) ? String(value) : "";
   const known = Object.prototype.hasOwnProperty.call(conversationToolFields, toolName);
-  const fields = (known ? conversationToolFields[toolName] : Object.keys(args).slice(0, 6)).filter((key) => key !== headerField && meaningful(args[key]) && valueText(args[key]) !== "");
+  const fields = (known ? conversationToolFields[toolName] : Object.keys(args).slice(0, 6)).filter(
+    (key) => key !== headerField && meaningful(args[key]) && valueText(args[key]) !== ""
+  );
   const prose = fields.filter((key) => narrativeFields.has(key));
-  const metadata = fields.filter((key) => !narrativeFields.has(key) && !(toolName === "move_path" && ["sourceAbsolutePath", "destinationAbsolutePath"].includes(key)));
+  const metadata = fields.filter(
+    (key) => !narrativeFields.has(key) && !(toolName === "move_path" && ["sourceAbsolutePath", "destinationAbsolutePath"].includes(key))
+  );
   const commandTool = toolName === "run_command" || toolName === "run_task";
   const commands = commandTool && Array.isArray(args.commands) ? args.commands.filter(object2).slice(0, 8) : [];
   const emptyLabel = toolName === "think" ? "tool.thinking" : toolName === "fetch_page" ? "tool.summary.fetchPage" : toolName === "disband_group" ? "tool.summary.disband" : toolName === "view_task" && !args.taskId ? "tool.summary.allTasks" : toolName === "inspect_group" && fields.length === 0 ? "tool.summary.group" : commandTool && commands.length === 0 ? "tool.summary.missingCommand" : null;
-  if (!known && Object.values(args).some((value) => typeof value === "object" && value !== null)) return /* @__PURE__ */ React.createElement("div", { className: "p-3 text-xs" }, /* @__PURE__ */ React.createElement(ExpandableText, { text: JSON.stringify(args, null, 2), className: "whitespace-pre-wrap break-words" }), result?.success === true && /* @__PURE__ */ React.createElement(ExpandableText, { text: result.text, className: "mt-2 whitespace-pre-wrap break-words" }));
+  if (!known && Object.values(args).some((value) => typeof value === "object" && value !== null))
+    return /* @__PURE__ */ Vue.h("div", { class: "p-3 text-xs" }, /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: JSON.stringify(args, null, 2), className: "whitespace-pre-wrap break-words" }), result?.success === true && /* @__PURE__ */ Vue.h(ExpandableText, { embedded: true, text: result.text, className: "mt-2 whitespace-pre-wrap break-words" }));
   if (fields.length === 0 && commands.length === 0 && emptyLabel === null) return null;
-  return /* @__PURE__ */ React.createElement("div", { className: "space-y-3 border-t border-rule/60 px-3 py-3 text-xs" }, commands.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "space-y-1 rounded-md border border-rule/60 bg-ink px-3 py-2 font-mono text-paper" }, commands.map((command, index) => /* @__PURE__ */ React.createElement("div", { key: index, className: "flex gap-2" }, /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true", className: "select-none text-dim" }, "$"), /* @__PURE__ */ React.createElement("pre", { className: "min-w-0 whitespace-pre-wrap break-words font-mono text-xs" }, clip([command.executable, ...Array.isArray(command.args) ? command.args : []].filter((v) => typeof v === "string").map((v) => /\s/.test(v) ? JSON.stringify(v) : v).join(" "))))), Array.isArray(args.commands) && args.commands.length > 8 && /* @__PURE__ */ React.createElement("span", { className: "text-dim" }, "\u2026")), toolName === "move_path" && /* @__PURE__ */ React.createElement("div", { className: "space-y-1 rounded-md border border-rule/60 bg-ink/50 px-3 py-2" }, ["sourceAbsolutePath", "destinationAbsolutePath"].filter((key) => meaningful(args[key])).map((key, index) => /* @__PURE__ */ React.createElement("div", { key, className: "flex items-start gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "shrink-0 text-dim" }, index === 1 ? "\u2192 " : "", label(key)), /* @__PURE__ */ React.createElement("span", { className: "min-w-0 break-all font-mono" }, valueText(args[key]))))), prose.map((key) => /* @__PURE__ */ React.createElement("section", { key, className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("h4", { className: "text-[10px] text-dim" }, label(key)), key === "content" && toolName === "input_task" ? /* @__PURE__ */ React.createElement("pre", { className: "rounded-md bg-ink px-3 py-2 whitespace-pre-wrap break-words font-mono" }, clip(valueText(args[key]))) : /* @__PURE__ */ React.createElement("p", { className: "whitespace-pre-wrap break-words leading-relaxed text-paper" }, clip(valueText(args[key]))))), metadata.length > 0 && /* @__PURE__ */ React.createElement("dl", { className: "flex flex-wrap gap-2" }, metadata.map((key) => /* @__PURE__ */ React.createElement("div", { key, className: "flex min-w-0 max-w-full flex-wrap items-baseline gap-x-2 rounded-md border border-rule/60 bg-raised/30 px-2 py-1" }, /* @__PURE__ */ React.createElement("dt", { className: "text-dim" }, known ? label(key) : label(key) === key ? key.replace(/([A-Z])/g, " $1").replace(/_/g, " ") : label(key)), /* @__PURE__ */ React.createElement("dd", { className: "min-w-0 whitespace-pre-wrap break-words" }, clip(toolValueLabel(t, key, valueText(args[key]))))))), emptyLabel && /* @__PURE__ */ React.createElement("p", { className: "text-dim" }, t(emptyLabel)));
+  return /* @__PURE__ */ Vue.h("div", { class: "space-y-3 border-t border-rule/60 px-3 py-3 text-xs" }, commands.length > 0 && /* @__PURE__ */ Vue.h("div", { class: "space-y-1 rounded-md border border-rule/60 bg-ink px-3 py-2 font-mono text-paper" }, commands.map((command, index) => /* @__PURE__ */ Vue.h("div", { key: index, class: "flex gap-2" }, /* @__PURE__ */ Vue.h("span", { "aria-hidden": "true", class: "select-none text-dim" }, "$"), /* @__PURE__ */ Vue.h("pre", { class: "min-w-0 whitespace-pre-wrap break-words font-mono text-xs" }, clip(
+    [command.executable, ...Array.isArray(command.args) ? command.args : []].filter((v) => typeof v === "string").map((v) => /\s/.test(v) ? JSON.stringify(v) : v).join(" ")
+  )))), Array.isArray(args.commands) && args.commands.length > 8 && /* @__PURE__ */ Vue.h("span", { class: "text-dim" }, "\u2026")), toolName === "move_path" && /* @__PURE__ */ Vue.h("div", { class: "space-y-1 rounded-md border border-rule/60 bg-ink/50 px-3 py-2" }, ["sourceAbsolutePath", "destinationAbsolutePath"].filter((key) => meaningful(args[key])).map((key, index) => /* @__PURE__ */ Vue.h("div", { key, class: "flex items-start gap-2" }, /* @__PURE__ */ Vue.h("span", { class: "shrink-0 text-dim" }, index === 1 ? "\u2192 " : "", label(key)), /* @__PURE__ */ Vue.h("span", { class: "min-w-0 break-all font-mono" }, valueText(args[key]))))), prose.map((key) => /* @__PURE__ */ Vue.h("section", { key, class: "space-y-1.5" }, /* @__PURE__ */ Vue.h("h4", { class: "text-[10px] text-dim" }, label(key)), key === "content" && toolName === "input_task" ? /* @__PURE__ */ Vue.h("pre", { class: "rounded-md bg-ink px-3 py-2 whitespace-pre-wrap break-words font-mono" }, clip(valueText(args[key]))) : /* @__PURE__ */ Vue.h("p", { class: "whitespace-pre-wrap break-words leading-relaxed text-paper" }, clip(valueText(args[key]))))), metadata.length > 0 && /* @__PURE__ */ Vue.h("dl", { class: "flex flex-wrap gap-2" }, metadata.map((key) => /* @__PURE__ */ Vue.h(
+    "div",
+    {
+      key,
+      class: "flex min-w-0 max-w-full flex-wrap items-baseline gap-x-2 rounded-md border border-rule/60 bg-raised/30 px-2 py-1"
+    },
+    /* @__PURE__ */ Vue.h("dt", { class: "text-dim" }, known ? label(key) : label(key) === key ? key.replace(/([A-Z])/g, " $1").replace(/_/g, " ") : label(key)),
+    /* @__PURE__ */ Vue.h("dd", { class: "min-w-0 whitespace-pre-wrap break-words" }, clip(toolValueLabel(t, key, valueText(args[key]))))
+  ))), emptyLabel && /* @__PURE__ */ Vue.h("p", { class: "text-dim" }, t(emptyLabel)));
 }
 
 // style.css
 var style_default = '.veto-tools .visible {\n    visibility: visible\n}\n.veto-tools .fixed {\n    position: fixed\n}\n.veto-tools .mb-1 {\n    margin-bottom: 0.25rem\n}\n.veto-tools .mt-1 {\n    margin-top: 0.25rem\n}\n.veto-tools .mt-2 {\n    margin-top: 0.5rem\n}\n.veto-tools .block {\n    display: block\n}\n.veto-tools .inline-block {\n    display: inline-block\n}\n.veto-tools .flex {\n    display: flex\n}\n.veto-tools .inline-flex {\n    display: inline-flex\n}\n.veto-tools .h-1\\.5 {\n    height: 0.375rem\n}\n.veto-tools .h-3 {\n    height: 0.75rem\n}\n.veto-tools .h-3\\.5 {\n    height: 0.875rem\n}\n.veto-tools .max-h-48 {\n    max-height: 12rem\n}\n.veto-tools .max-h-64 {\n    max-height: 16rem\n}\n.veto-tools .max-h-80 {\n    max-height: 20rem\n}\n.veto-tools .max-h-96 {\n    max-height: 24rem\n}\n.veto-tools .w-1\\.5 {\n    width: 0.375rem\n}\n.veto-tools .w-3 {\n    width: 0.75rem\n}\n.veto-tools .w-3\\.5 {\n    width: 0.875rem\n}\n.veto-tools .w-full {\n    width: 100%\n}\n.veto-tools .min-w-0 {\n    min-width: 0px\n}\n.veto-tools .max-w-full {\n    max-width: 100%\n}\n.veto-tools .flex-1 {\n    flex: 1 1 0%\n}\n.veto-tools .shrink-0 {\n    flex-shrink: 0\n}\n@keyframes pulse {\n    50% {\n        opacity: .5\n    }\n}\n.veto-tools .animate-pulse {\n    animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite\n}\n.veto-tools .cursor-pointer {\n    cursor: pointer\n}\n.veto-tools .select-none {\n    user-select: none\n}\n.veto-tools .list-disc {\n    list-style-type: disc\n}\n.veto-tools .flex-wrap {\n    flex-wrap: wrap\n}\n.veto-tools .items-start {\n    align-items: flex-start\n}\n.veto-tools .items-center {\n    align-items: center\n}\n.veto-tools .items-baseline {\n    align-items: baseline\n}\n.veto-tools .gap-1\\.5 {\n    gap: 0.375rem\n}\n.veto-tools .gap-2 {\n    gap: 0.5rem\n}\n.veto-tools .gap-3 {\n    gap: 0.75rem\n}\n.veto-tools .gap-x-2 {\n    column-gap: 0.5rem\n}\n.veto-tools :is(.space-y-1 > :not([hidden]) ~ :not([hidden])) {\n    --tw-space-y-reverse: 0;\n    margin-top: calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));\n    margin-bottom: calc(0.25rem * var(--tw-space-y-reverse))\n}\n.veto-tools :is(.space-y-1\\.5 > :not([hidden]) ~ :not([hidden])) {\n    --tw-space-y-reverse: 0;\n    margin-top: calc(0.375rem * calc(1 - var(--tw-space-y-reverse)));\n    margin-bottom: calc(0.375rem * var(--tw-space-y-reverse))\n}\n.veto-tools :is(.space-y-2 > :not([hidden]) ~ :not([hidden])) {\n    --tw-space-y-reverse: 0;\n    margin-top: calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));\n    margin-bottom: calc(0.5rem * var(--tw-space-y-reverse))\n}\n.veto-tools :is(.space-y-3 > :not([hidden]) ~ :not([hidden])) {\n    --tw-space-y-reverse: 0;\n    margin-top: calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));\n    margin-bottom: calc(0.75rem * var(--tw-space-y-reverse))\n}\n.veto-tools .overflow-auto {\n    overflow: auto\n}\n.veto-tools .overflow-hidden {\n    overflow: hidden\n}\n.veto-tools .overflow-y-auto {\n    overflow-y: auto\n}\n.veto-tools .truncate {\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap\n}\n.veto-tools .whitespace-pre-wrap {\n    white-space: pre-wrap\n}\n.veto-tools .break-words {\n    overflow-wrap: break-word\n}\n.veto-tools .break-all {\n    word-break: break-all\n}\n.veto-tools .rounded {\n    border-radius: 0.25rem\n}\n.veto-tools .rounded-full {\n    border-radius: 9999px\n}\n.veto-tools .rounded-lg {\n    border-radius: 0.5rem\n}\n.veto-tools .rounded-md {\n    border-radius: 0.375rem\n}\n.veto-tools .rounded-r {\n    border-top-right-radius: 0.25rem;\n    border-bottom-right-radius: 0.25rem\n}\n.veto-tools .border {\n    border-width: 1px\n}\n.veto-tools .border-b {\n    border-bottom-width: 1px\n}\n.veto-tools .border-l-2 {\n    border-left-width: 2px\n}\n.veto-tools .border-t {\n    border-top-width: 1px\n}\n.veto-tools .border-accent\\/40 {\n    border-color: rgb(var(--accent) / 0.4)\n}\n.veto-tools .border-pass {\n    --tw-border-opacity: 1;\n    border-color: rgb(var(--pass) / var(--tw-border-opacity, 1))\n}\n.veto-tools .border-pass\\/30 {\n    border-color: rgb(var(--pass) / 0.3)\n}\n.veto-tools .border-pass\\/40 {\n    border-color: rgb(var(--pass) / 0.4)\n}\n.veto-tools .border-pass\\/50 {\n    border-color: rgb(var(--pass) / 0.5)\n}\n.veto-tools .border-rule {\n    --tw-border-opacity: 1;\n    border-color: rgb(var(--rule) / var(--tw-border-opacity, 1))\n}\n.veto-tools .border-rule\\/60 {\n    border-color: rgb(var(--rule) / 0.6)\n}\n.veto-tools .border-verdict {\n    --tw-border-opacity: 1;\n    border-color: rgb(var(--verdict) / var(--tw-border-opacity, 1))\n}\n.veto-tools .border-verdict\\/30 {\n    border-color: rgb(var(--verdict) / 0.3)\n}\n.veto-tools .bg-codebg {\n    --tw-bg-opacity: 1;\n    background-color: rgb(20 24 31 / var(--tw-bg-opacity, 1))\n}\n.veto-tools .bg-dim\\/50 {\n    background-color: rgb(var(--dim) / 0.5)\n}\n.veto-tools .bg-ink {\n    --tw-bg-opacity: 1;\n    background-color: rgb(var(--ink) / var(--tw-bg-opacity, 1))\n}\n.veto-tools .bg-ink\\/50 {\n    background-color: rgb(var(--ink) / 0.5)\n}\n.veto-tools .bg-ink\\/60 {\n    background-color: rgb(var(--ink) / 0.6)\n}\n.veto-tools .bg-panel {\n    --tw-bg-opacity: 1;\n    background-color: rgb(var(--panel) / var(--tw-bg-opacity, 1))\n}\n.veto-tools .bg-pass {\n    --tw-bg-opacity: 1;\n    background-color: rgb(var(--pass) / var(--tw-bg-opacity, 1))\n}\n.veto-tools .bg-pass\\/10 {\n    background-color: rgb(var(--pass) / 0.1)\n}\n.veto-tools .bg-pass\\/15 {\n    background-color: rgb(var(--pass) / 0.15)\n}\n.veto-tools .bg-raised\\/30 {\n    background-color: rgb(var(--raised) / 0.3)\n}\n.veto-tools .bg-verdict\\/10 {\n    background-color: rgb(var(--verdict) / 0.1)\n}\n.veto-tools .bg-verdict\\/15 {\n    background-color: rgb(var(--verdict) / 0.15)\n}\n.veto-tools .p-2 {\n    padding: 0.5rem\n}\n.veto-tools .p-3 {\n    padding: 0.75rem\n}\n.veto-tools .px-1\\.5 {\n    padding-left: 0.375rem;\n    padding-right: 0.375rem\n}\n.veto-tools .px-2 {\n    padding-left: 0.5rem;\n    padding-right: 0.5rem\n}\n.veto-tools .px-3 {\n    padding-left: 0.75rem;\n    padding-right: 0.75rem\n}\n.veto-tools .py-0\\.5 {\n    padding-top: 0.125rem;\n    padding-bottom: 0.125rem\n}\n.veto-tools .py-1 {\n    padding-top: 0.25rem;\n    padding-bottom: 0.25rem\n}\n.veto-tools .py-1\\.5 {\n    padding-top: 0.375rem;\n    padding-bottom: 0.375rem\n}\n.veto-tools .py-2 {\n    padding-top: 0.5rem;\n    padding-bottom: 0.5rem\n}\n.veto-tools .py-3 {\n    padding-top: 0.75rem;\n    padding-bottom: 0.75rem\n}\n.veto-tools .pl-3 {\n    padding-left: 0.75rem\n}\n.veto-tools .pl-4 {\n    padding-left: 1rem\n}\n.veto-tools .pr-3 {\n    padding-right: 0.75rem\n}\n.veto-tools .text-right {\n    text-align: right\n}\n.veto-tools .font-mono {\n    font-family: "IBM Plex Mono", ui-monospace, monospace\n}\n.veto-tools .text-\\[10px\\] {\n    font-size: 10px\n}\n.veto-tools .text-\\[11px\\] {\n    font-size: 11px\n}\n.veto-tools .text-xs {\n    font-size: 0.75rem;\n    line-height: 1rem\n}\n.veto-tools .uppercase {\n    text-transform: uppercase\n}\n.veto-tools .normal-case {\n    text-transform: none\n}\n.veto-tools .italic {\n    font-style: italic\n}\n.veto-tools .leading-relaxed {\n    line-height: 1.625\n}\n.veto-tools .tracking-wider {\n    letter-spacing: 0.05em\n}\n.veto-tools .text-\\[\\#7A8694\\] {\n    --tw-text-opacity: 1;\n    color: rgb(122 134 148 / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-\\[\\#DDE3EA\\] {\n    --tw-text-opacity: 1;\n    color: rgb(221 227 234 / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-accent {\n    --tw-text-opacity: 1;\n    color: rgb(var(--accent) / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-accent\\/70 {\n    color: rgb(var(--accent) / 0.7)\n}\n.veto-tools .text-dim {\n    --tw-text-opacity: 1;\n    color: rgb(var(--dim) / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-dim\\/60 {\n    color: rgb(var(--dim) / 0.6)\n}\n.veto-tools .text-dim\\/70 {\n    color: rgb(var(--dim) / 0.7)\n}\n.veto-tools .text-paper {\n    --tw-text-opacity: 1;\n    color: rgb(var(--paper) / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-paper\\/70 {\n    color: rgb(var(--paper) / 0.7)\n}\n.veto-tools .text-paper\\/80 {\n    color: rgb(var(--paper) / 0.8)\n}\n.veto-tools .text-pass {\n    --tw-text-opacity: 1;\n    color: rgb(var(--pass) / var(--tw-text-opacity, 1))\n}\n.veto-tools .text-verdict {\n    --tw-text-opacity: 1;\n    color: rgb(var(--verdict) / var(--tw-text-opacity, 1))\n}\n.veto-tools .filter {\n    filter: var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)\n}\n.veto-tools .hover\\:text-paper:hover {\n    --tw-text-opacity: 1;\n    color: rgb(var(--paper) / var(--tw-text-opacity, 1))\n}\n.veto-tools .hover\\:underline:hover {\n    text-decoration-line: underline\n}\n.veto-tools .focus-visible\\:outline:focus-visible {\n    outline-style: solid\n}\n.veto-tools .focus-visible\\:outline-2:focus-visible {\n    outline-width: 2px\n}\n.veto-tools .focus-visible\\:outline-accent:focus-visible {\n    outline-color: rgb(var(--accent) / 1)\n}';
 
 // index.tsx
-var tools = ["answer_with_citations", "ask_user", "cancel_group_task", "cancel_monitor", "create_group", "create_mate", "create_monitor", "create_task", "delete_path", "disband_group", "find_files", "forget_memory", "grep_search", "input_task", "inspect_group", "inspect_monitor", "list_dir", "load_skill", "move_path", "pause_monitor", "post_message", "read_github_repository", "recall_memory", "remove_mate", "remove_node", "replace_file_content", "resume_monitor", "run_command", "run_task", "stop_task", "submit_plan", "view_file", "view_task", "web_fetch", "web_search", "write_memory", "write_to_file"];
+var tools = [
+  "answer_with_citations",
+  "ask_user",
+  "cancel_group_task",
+  "cancel_monitor",
+  "create_group",
+  "create_mate",
+  "create_monitor",
+  "create_task",
+  "delete_path",
+  "disband_group",
+  "find_files",
+  "forget_memory",
+  "grep_search",
+  "input_task",
+  "inspect_group",
+  "inspect_monitor",
+  "list_dir",
+  "load_skill",
+  "move_path",
+  "pause_monitor",
+  "post_message",
+  "read_github_repository",
+  "recall_memory",
+  "remove_mate",
+  "remove_node",
+  "replace_file_content",
+  "resume_monitor",
+  "run_command",
+  "run_task",
+  "stop_task",
+  "submit_plan",
+  "view_file",
+  "view_task",
+  "web_fetch",
+  "web_search",
+  "write_memory",
+  "write_to_file"
+];
 function activate(host2) {
   configure(host2);
   for (const toolName of tools) {
-    const wrap = (View) => (props) => /* @__PURE__ */ React.createElement(LocaleScope, { locale: props.context.locale }, /* @__PURE__ */ React.createElement("div", { className: "veto-tools" }, /* @__PURE__ */ React.createElement("style", null, style_default), /* @__PURE__ */ React.createElement(View, { ...props, text: props.text ?? "", toolName })));
-    host2.registerToolRenderer(toolName, { call: wrap(ToolCallCard), result: wrap(ToolResultBody), conversation: wrap(Conversation), headerTarget: (args) => {
-      const key = toolHeaderField(toolName, args);
-      return key && typeof args[key] === "string" ? String(args[key]) : void 0;
-    } });
+    const wrap = (View) => (props) => /* @__PURE__ */ Vue.h(LocaleScope, { locale: props.context.locale }, () => /* @__PURE__ */ Vue.h(Vue.Fragment, null, /* @__PURE__ */ Vue.h("div", { class: "veto-tools" }, /* @__PURE__ */ Vue.h("style", null, style_default), /* @__PURE__ */ Vue.h(View, { ...props, text: props.text ?? "", toolName }))));
+    host2.registerToolRenderer(toolName, {
+      call: wrap(ToolCallCard),
+      result: wrap(ToolResultBody),
+      conversation: wrap(Conversation),
+      headerTarget: (args) => {
+        const key = toolHeaderField(toolName, args);
+        return key && typeof args[key] === "string" ? String(args[key]) : void 0;
+      }
+    });
   }
 }
 function Conversation({ toolName = "", args = {}, result }) {
-  return /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement(ToolConversationDetails, { toolName, args, headerField: toolHeaderField(toolName, args), result }), ["web_fetch", "web_read"].includes(toolName) && typeof args.objective === "string" && /* @__PURE__ */ React.createElement(ExpandableText, { text: args.objective }, (text) => /* @__PURE__ */ React.createElement("p", { className: "p-3 whitespace-pre-wrap break-words" }, text)), ["codeContent", "targetContent", "replacementContent"].filter((key) => typeof args[key] === "string").map((key) => /* @__PURE__ */ React.createElement(ContentPreview, { key, field: key, content: String(args[key]) })));
+  return /* @__PURE__ */ Vue.h("div", { class: "min-w-0" }, /* @__PURE__ */ Vue.h(
+    ToolConversationDetails,
+    {
+      toolName,
+      args,
+      headerField: toolHeaderField(toolName, args),
+      result
+    }
+  ), ["web_fetch", "web_read"].includes(toolName) && typeof args.objective === "string" && /* @__PURE__ */ Vue.h(
+    ExpandableText,
+    {
+      text: args.objective,
+      render: (text) => /* @__PURE__ */ Vue.h("p", { class: "p-3 whitespace-pre-wrap break-words" }, text)
+    }
+  ), ["codeContent", "targetContent", "replacementContent"].filter((key) => typeof args[key] === "string").map((key) => /* @__PURE__ */ Vue.h(ContentPreview, { key, field: key, content: String(args[key]) })));
 }
 function ContentPreview({ field, content }) {
   const { t } = useI18n();
   const excerpt2 = content.split("\n").slice(0, 8).join("\n").slice(0, 1e3);
-  return /* @__PURE__ */ React.createElement("div", { className: "min-w-0 p-3" }, /* @__PURE__ */ React.createElement("p", { className: "mb-1 text-[10px] text-dim" }, t(field === "targetContent" ? "tool.replaceBefore" : field === "replacementContent" ? "tool.replaceAfter" : "tool.contentPreview")), /* @__PURE__ */ React.createElement("pre", { className: "whitespace-pre-wrap break-words rounded-md border-l-2 border-pass/50 bg-ink/60 px-3 py-2 font-mono text-xs text-paper" }, excerpt2, excerpt2.length < content.length ? "\n\u2026" : ""));
+  return /* @__PURE__ */ Vue.h("div", { class: "min-w-0 p-3" }, /* @__PURE__ */ Vue.h("p", { class: "mb-1 text-[10px] text-dim" }, t(
+    field === "targetContent" ? "tool.replaceBefore" : field === "replacementContent" ? "tool.replaceAfter" : "tool.contentPreview"
+  )), /* @__PURE__ */ Vue.h("pre", { class: "whitespace-pre-wrap break-words rounded-md border-l-2 border-pass/50 bg-ink/60 px-3 py-2 font-mono text-xs text-paper" }, excerpt2, excerpt2.length < content.length ? "\n\u2026" : ""));
 }
 export {
   Fields,

@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -259,7 +260,7 @@ class NewRequirementsTest {
     }
 
     @Test
-    void fullAccessPermitsSensitivePathsAsDangerous() throws Exception {
+    void fullAccessClassifiesSensitiveAndUnresolvableDevicePaths() throws Exception {
         DangerComputation dc = new DangerComputation();
         Workspace ws = Workspace.single(root, PathMode.REAL);
 
@@ -270,15 +271,15 @@ class NewRequirementsTest {
                         readDef(), callSsh, ws, DeployerPolicy.FULL_ACCESS, ProtectedSet.empty());
         assertEquals(Danger.DANGEROUS, dangerSsh);
 
-        String devPath =
-                System.getProperty("os.name").toLowerCase().contains("win")
-                        ? "\\\\.\\PhysicalDrive0"
-                        : "/dev/sda";
+        boolean windows =
+                System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+        String devPath = windows ? "\\\\.\\PhysicalDrive0" : "/dev/null";
         ToolCall callDev = new ToolCall("view_file", Map.of("path", devPath));
         Danger dangerDev =
                 dc.compute(
                         readDef(), callDev, ws, DeployerPolicy.FULL_ACCESS, ProtectedSet.empty());
-        assertEquals(Danger.DANGEROUS, dangerDev);
+        // A Windows device namespace path has no canonical workspace target.
+        assertEquals(windows ? Danger.CRITICAL : Danger.DANGEROUS, dangerDev);
     }
 
     @Test

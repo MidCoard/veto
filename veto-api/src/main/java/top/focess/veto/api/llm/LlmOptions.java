@@ -1,6 +1,7 @@
 package top.focess.veto.api.llm;
 
 import java.time.Duration;
+import java.util.Objects;
 import org.jspecify.annotations.NonNull;
 
 /**
@@ -13,6 +14,7 @@ import org.jspecify.annotations.NonNull;
  * @param topP the nucleus sampling top-P value
  * @param maxTokens the maximum number of tokens to generate
  * @param timeout the timeout duration for the call
+ * @param invocation message assembly contract selected by the model owner
  * @param contextWindowTokens model context-window size, or null for the portable default
  */
 public record LlmOptions(
@@ -20,7 +22,33 @@ public record LlmOptions(
         Double topP,
         Integer maxTokens,
         Duration timeout,
-        Integer contextWindowTokens) {
+        Integer contextWindowTokens,
+        @NonNull Invocation invocation) {
+    /** A local tool model can own its entire prompt and consume only native receipts. */
+    public enum Invocation {
+        STANDARD,
+        LOCAL_NATIVE
+    }
+
+    /** Ordinary agent with host guidance and approval observations. */
+    public LlmOptions(
+            Double temperature,
+            Double topP,
+            Integer maxTokens,
+            Duration timeout,
+            Integer contextWindowTokens) {
+        this(temperature, topP, maxTokens, timeout, contextWindowTokens, Invocation.STANDARD);
+    }
+
+    public LlmOptions {
+        Objects.requireNonNull(invocation);
+    }
+
+    /** Whether the binding supplies the complete local tool conversation. */
+    public boolean localNative() {
+        return invocation == Invocation.LOCAL_NATIVE;
+    }
+
     /**
      * Resolves the configured context-window size.
      *

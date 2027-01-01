@@ -72,7 +72,17 @@ class GroupHistoryStoreTest {
             assertEquals("dispatch", task.dispatchId());
             assertEquals(2, task.retries());
             assertTrue(task.report().contains("not replayed"));
+            assertTrue(task.report().contains("Previous state: " + task.id()));
+            assertTrue(task.report().endsWith("saved report"));
         }
+        var restored =
+                group.withDag(
+                        new ExecutionDag(
+                                group.groupId(),
+                                afterRestart.nodes().stream()
+                                        .map(GroupRuntime::restoreNode)
+                                        .toList()));
+        assertEquals(afterRestart.nodes(), GroupHistoryView.nodes(restored));
         assertEquals("COMPLETED", afterRestart.nodes().get(3).state());
         assertEquals("saved report", afterRestart.nodes().get(3).report());
         assertEquals("RUNNING", afterRestart.changes().getFirst().nodes().get(1).state());
@@ -80,6 +90,11 @@ class GroupHistoryStoreTest {
                 1,
                 store.load(session.toString(), new GroupRegistry()).getFirst().changes().size(),
                 "A history read must not persist a synthetic runtime transition");
+        registry.put(restored);
+        var secondRestart = store.latestSnapshots(session.toString()).getFirst();
+        assertEquals(afterRestart.nodes(), secondRestart.nodes());
+        assertEquals(2, secondRestart.changes().size());
+        assertEquals("saved report", secondRestart.changes().getFirst().nodes().get(1).report());
     }
 
     @Test

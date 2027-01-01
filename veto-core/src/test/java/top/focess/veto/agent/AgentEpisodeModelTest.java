@@ -797,6 +797,8 @@ class AgentEpisodeModelTest {
     void restartedNotificationRestoresOriginalTaskAndRemainingBudget(long maxCalls)
             throws Exception {
         var repository = Mockito.mock(RequestContinuationRepository.class);
+        Mockito.when(repository.lockSession(Mockito.anyString()))
+                .thenAnswer(invocation -> Optional.ofNullable(invocation.getArgument(0)));
         Map<String, RequestContinuationEntity> durable = new ConcurrentHashMap<>();
         Mockito.when(repository.saveAndFlush(Mockito.any()))
                 .thenAnswer(

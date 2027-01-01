@@ -1,6 +1,7 @@
 package top.focess.veto.builtin.planning;
 
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import org.jspecify.annotations.NonNull;
 
 /**
@@ -9,6 +10,8 @@ import org.jspecify.annotations.NonNull;
  * handles it).
  */
 public final class CheckEvaluator {
+    private static final int MAX_REGEX_LENGTH = 1024;
+    private static final int MAX_REGEX_CHARACTER_READS = 1_000_000;
 
     private CheckEvaluator() {}
 
@@ -22,8 +25,7 @@ public final class CheckEvaluator {
             case Check.Equals e -> stringOf(scope.get(e.var())).equals(e.value());
             case Check.NotEquals e -> !stringOf(scope.get(e.var())).equals(e.value());
             case Check.Contains c -> stringOf(scope.get(c.var())).contains(c.substring());
-            case Check.Matches m ->
-                    Pattern.compile(m.regex()).matcher(stringOf(scope.get(m.var()))).find();
+            case Check.Matches m -> matches(m.regex(), stringOf(scope.get(m.var())));
             case Check.Empty e -> {
                 Object v = scope.get(e.var());
                 yield v == PlanVariables.UNDEFINED || stringOf(v).isEmpty();
@@ -38,6 +40,56 @@ public final class CheckEvaluator {
                     throw new UnsupportedOperationException(
                             "llm check is loop-owned (one model call); not evaluated by CheckEvaluator");
         };
+    }
+
+    static @NonNull Pattern compileRegex(@NonNull String regex) {
+        if (regex.length() > MAX_REGEX_LENGTH)
+            throw new PatternSyntaxException("Regex exceeds 1024 characters", regex, -1);
+        return Pattern.compile(regex);
+    }
+
+    private static boolean matches(@NonNull String regex, @NonNull String text) {
+        try {
+            return compileRegex(regex)
+                    .matcher(new RegexInput(text, 0, text.length(), new RegexBudget()))
+                    .find();
+        } catch (RegexBudgetExceeded | StackOverflowError failure) {
+            return false;
+        }
+    }
+
+    private static final class RegexBudget {
+        private int remaining = MAX_REGEX_CHARACTER_READS;
+    }
+
+    private static final class RegexBudgetExceeded extends RuntimeException {
+        RegexBudgetExceeded() {
+            super(null, null, false, false);
+        }
+    }
+
+    private record RegexInput(@NonNull String text, int start, int end, @NonNull RegexBudget budget)
+            implements CharSequence {
+        @Override
+        public int length() {
+            return end - start;
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (--budget.remaining < 0) throw new RegexBudgetExceeded();
+            return text.charAt(start + index);
+        }
+
+        @Override
+        public @NonNull CharSequence subSequence(int from, int to) {
+            return new RegexInput(text, start + from, start + to, budget);
+        }
+
+        @Override
+        public @NonNull String toString() {
+            return text.substring(start, end);
+        }
     }
 
     private static boolean exitOk(@NonNull PlanVariables scope, @NonNull String stepId) {

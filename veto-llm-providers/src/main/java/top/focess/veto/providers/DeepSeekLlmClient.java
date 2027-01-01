@@ -128,18 +128,24 @@ final class DeepSeekLlmClient implements LlmClient {
 
             if (httpResponse.statusCode() != 200) {
                 throw new ModelCapabilityException(
-                        providerName
-                                + " Responses API returned HTTP "
-                                + httpResponse.statusCode()
-                                + ": "
-                                + httpResponse.body());
+                        providerName + " Responses API returned HTTP " + httpResponse.statusCode());
             }
 
             JsonNode response = objectMapper.readTree(httpResponse.body());
             if (response == null || !response.isObject())
                 throw new ModelSchemaException("Invalid Responses API envelope");
+            JsonNode usage = response.path("usage");
+            if (usage.path("input_tokens").isNumber() && usage.path("output_tokens").isNumber()) {
+                JsonNode cached = usage.path("input_tokens_details").path("cached_tokens");
+                LlmSystemUsage.set(
+                        usage.path("input_tokens").longValue(),
+                        usage.path("output_tokens").longValue(),
+                        cached.isNumber() ? cached.longValue() : null,
+                        null);
+            }
+
             String status = response.path("status").asText();
-            if ("incomplete".equals(status) || "failed".equals(status))
+            if (!"completed".equals(status))
                 throw new ModelSchemaException(
                         "DeepSeek returned an incomplete response; no calls were executed");
             String content = extractResponsesContent(response);
@@ -163,16 +169,6 @@ final class DeepSeekLlmClient implements LlmClient {
             }
             content = NativeToolResponses.normalize(request, content, nativeCalls);
 
-            JsonNode usage = response.path("usage");
-            if (usage.path("input_tokens").isNumber() && usage.path("output_tokens").isNumber()) {
-                JsonNode cached = usage.path("input_tokens_details").path("cached_tokens");
-                LlmSystemUsage.set(
-                        usage.path("input_tokens").longValue(),
-                        usage.path("output_tokens").longValue(),
-                        cached.isNumber() ? cached.longValue() : null,
-                        null);
-            }
-
             LoggerFactory.getLogger("top.focess.veto.providers.DeepSeekLlmClient")
                     .debug(
                             "DeepSeek Responses API response: contentLen={} contentBlank={}",
@@ -195,32 +191,21 @@ final class DeepSeekLlmClient implements LlmClient {
                     .withReasoning(extractReasoning(output));
         } catch (IOException e) {
             throw new ModelCapabilityException(
-                    providerName
-                            + " REST call failed: "
-                            + (e.getMessage() != null
-                                    ? e.getMessage()
-                                    : e.getClass().getSimpleName()),
-                    e);
+                    providerName + " REST call failed (" + e.getClass().getSimpleName() + ")");
         }
     }
 
     private @NonNull List<NativeToolState> nativeStates(Object output, @NonNull String model)
             throws JsonProcessingException {
-        var segments = new ArrayList<List<Object>>();
-        var pending = new ArrayList<Object>();
+        var segments = new NativeToolResponses.Segments<Object>();
         if (output instanceof List<?> items)
             for (Object item : items) {
-                if (!(item instanceof Map<?, ?> map)) continue;
-                pending.add(item);
-                if ("function_call".equals(map.get("type"))) {
-                    segments.add(new ArrayList<>(pending));
-                    pending.clear();
-                }
+                if (item instanceof Map<?, ?> map)
+                    segments.add(item, "function_call".equals(map.get("type")));
             }
-        if (!segments.isEmpty()) segments.getLast().addAll(pending);
         String batch = UUID.randomUUID().toString();
         var states = new ArrayList<NativeToolState>();
-        for (var segment : segments)
+        for (var segment : segments.finish())
             states.add(
                     new NativeToolState(
                             "DEEPSEEK",

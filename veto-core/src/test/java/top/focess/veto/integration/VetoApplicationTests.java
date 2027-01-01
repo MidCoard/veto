@@ -371,13 +371,17 @@ class VetoApplicationTests {
                 assertNull(ReflectionTestUtils.invokeMethod(session, "checkExpiration"));
                 assertTrue(session.isOpen());
 
-                // Age the real container timestamp instead of adding test-only timeout
-                // configuration.
+                // Route all writes through the application writer. Receiving the previous
+                // frame does not mean Tomcat has finished the corresponding send.
+                ReflectionTestUtils.setField(session, "lastActiveRead", oldRead);
+                assertTrue(connection.send(new Frame.HeartbeatAck(Instant.now())));
+                assertInstanceOf(Frame.HeartbeatAck.class, nextWebSocketFrame(messages));
+                assertEquals(oldRead, ReflectionTestUtils.getField(session, "lastActiveRead"));
+
+                // Age the read only after observing the write so the background expiry check
+                // cannot close the socket before delivery.
                 ReflectionTestUtils.setField(
                         session, "lastActiveRead", System.currentTimeMillis() - 91_000);
-                session.getBasicRemote()
-                        .sendText(FrameCodec.encodeString(new Frame.HeartbeatAck(Instant.now())));
-                assertInstanceOf(Frame.HeartbeatAck.class, nextWebSocketFrame(messages));
                 assertNull(ReflectionTestUtils.invokeMethod(session, "checkExpiration"));
                 assertEquals(1001, closed.get(5, TimeUnit.SECONDS));
                 assertFalse(session.isOpen());

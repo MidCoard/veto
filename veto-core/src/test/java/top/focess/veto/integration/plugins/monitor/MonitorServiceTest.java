@@ -16,8 +16,10 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import top.focess.veto.api.event.AgentTerminatedEvent;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.api.plugin.PluginHost;
+import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.builtin.group.Blackboard;
 import top.focess.veto.builtin.group.DagNode;
 import top.focess.veto.builtin.group.ExecutionDag;
@@ -784,7 +786,12 @@ class MonitorServiceTest {
                 "b",
                 "Review B",
                 due);
-        service.cancelForAgent("a");
+        service.onAgentTerminated(
+                new AgentTerminatedEvent(
+                        new Scope.AgentScope(
+                                UUID.fromString("36fc510c-70b8-5be2-b3cc-c9d1bc0c6376"),
+                                session,
+                                "a")));
         service.tickAt(due.plusSeconds(1));
         assertTrue(service.pending("a", session).isEmpty());
         assertEquals(1, service.pending("b", session).size());

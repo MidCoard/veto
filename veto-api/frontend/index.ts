@@ -1,5 +1,6 @@
-import type * as React from 'react';
+import type * as Vue from 'vue';
 
+export type PluginComponent<P extends object> = Vue.FunctionalComponent<P> | Vue.DefineSetupFnComponent<P>;
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface FrontendModule { id: string; pluginId: string; apiVersion: number; source: string; tools?: Record<string, string> }
 export interface PluginContext {
@@ -27,23 +28,32 @@ export interface ToolPresentationProps extends ToolIdentity {
   result?: { text: string; success?: boolean };
 }
 export interface ToolRenderer {
-  call?: React.ComponentType<ToolPresentationProps>;
-  result?: React.ComponentType<ToolPresentationProps>;
-  conversation?: React.ComponentType<ToolPresentationProps>;
+  call?: PluginComponent<ToolPresentationProps>;
+  result?: PluginComponent<ToolPresentationProps>;
+  conversation?: PluginComponent<ToolPresentationProps>;
   headerTarget?: (args: Record<string, unknown>) => string | undefined;
 }
 export interface FrontendHost {
-  apiVersion: 1;
-  React: typeof React;
+  apiVersion: 2;
+  /** Bind one subscription to mounted DOM, replacing it when its inputs change. */
+  useSubscription(): (start: () => void | (() => void), inputs: readonly unknown[]) => void;
+  Vue: typeof Vue;
   signal: AbortSignal;
   components: {
-    CodeBlock: React.ComponentType<{ code: string; language?: string; className?: string; showLineNumbers?: boolean }>;
-    Markdown: React.ComponentType<{ content: string; className?: string; isStreaming?: boolean }>;
+    Input: Vue.Component<{ modelValue: string; 'onUpdate:modelValue'?: (value: string) => void }>;
+    Disclosure: Vue.Component<{ summary?: string; summaryAttrs?: Vue.HTMLAttributes }>;
+    Button: Vue.Component<Vue.ButtonHTMLAttributes & {
+      variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+      size?: 'sm' | 'md' | 'lg';
+      loading?: boolean;
+    }>;
+    CodeBlock: PluginComponent<{ code: string; language?: string; className?: string; showLineNumbers?: boolean }>;
+    Markdown: PluginComponent<{ content: string; className?: string; isStreaming?: boolean }>;
   };
   registerToolRenderer(localToolId: string, renderer: ToolRenderer): void;
-  registerInspector(id: string, labels: Record<string, string>, component: React.ComponentType<PanelProps>): void;
-  registerReferenceRenderer(tokenType: string, component: React.ComponentType<ReferenceProps>): void;
-  registerPanel(id: string, slot: 'conversation.footer', component: React.ComponentType<PanelProps>): void;
+  registerInspector(id: string, labels: Record<string, string>, component: PluginComponent<PanelProps>): void;
+  registerReferenceRenderer(tokenType: string, component: PluginComponent<ReferenceProps>): void;
+  registerPanel(id: string, slot: 'conversation.footer', component: PluginComponent<PanelProps>): void;
 }
-/** Plugins compile TS/JSX to self-contained ESM, obtaining the host's React instance here. */
+/** Plugins compile TS/JSX to self-contained ESM, obtaining the host's Vue instance here. */
 export interface FrontendPlugin { activate(host: FrontendHost): void | (() => void) }

@@ -55,6 +55,14 @@ public class HostResourceConfiguration {
                     return new Scope.AgentScope(userId, session.toString(), invocation.agentId());
                 }
 
+                @Override
+                public VaultAccess.@NonNull ImportDecision importDecision() {
+                    check();
+                    var preparation = invocation.executionPermit().preparation();
+                    if (preparation == null) throw denied();
+                    return preparation.importDecision();
+                }
+
                 public boolean isUnlocked() {
                     check();
                     return vault.isUnlocked(userId);
@@ -65,6 +73,7 @@ public class HostResourceConfiguration {
                         @NonNull Map<@NonNull String, @NonNull String> attributes,
                         @NonNull String body) {
                     check();
+                    if (importDecision() != VaultAccess.ImportDecision.PERMANENT) throw denied();
                     return vault.createSecureNoteIfAbsent(userId, title, attributes, body);
                 }
             };

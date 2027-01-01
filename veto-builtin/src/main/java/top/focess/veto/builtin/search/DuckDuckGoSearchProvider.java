@@ -1,12 +1,10 @@
 package top.focess.veto.builtin.search;
 
-import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -40,24 +38,12 @@ public class DuckDuckGoSearchProvider implements SearchProvider, AutoCloseable {
 
     /** Creates the provider with the default HTTP client and endpoint. */
     public DuckDuckGoSearchProvider() {
-        this(createHttpClient(), ENDPOINT);
+        this(SearchHttp.client(HttpClient.Redirect.NORMAL), ENDPOINT);
     }
 
     DuckDuckGoSearchProvider(@NonNull HttpClient httpClient, @NonNull String endpoint) {
         this.httpClient = httpClient;
         this.endpoint = endpoint;
-    }
-
-    private static @NonNull HttpClient createHttpClient() {
-        HttpClient.@NonNull Builder builder =
-                HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofSeconds(15))
-                        .followRedirects(HttpClient.Redirect.NORMAL);
-        ProxySelector proxySelector = WebProxySelector.fromEnvironment();
-        if (proxySelector != null) {
-            builder.proxy(proxySelector);
-        }
-        return builder.build();
     }
 
     @Override
@@ -77,8 +63,7 @@ public class DuckDuckGoSearchProvider implements SearchProvider, AutoCloseable {
                         .build();
         var response =
                 Objects.requireNonNull(
-                        httpClient.<@NonNull String>send(
-                                request, HttpResponse.BodyHandlers.ofString()),
+                        httpClient.<@NonNull String>send(request, SearchHttp.body()),
                         "HttpClient.send returned null");
         if (response.statusCode() != 200) {
             log.warn("DuckDuckGo search returned HTTP {}", response.statusCode());

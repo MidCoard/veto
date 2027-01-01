@@ -22,19 +22,16 @@ import top.focess.veto.agent.screening.Screening;
 import top.focess.veto.agent.screening.ScreeningMode;
 import top.focess.veto.agent.screening.ScreeningOutcome;
 import top.focess.veto.agent.tool.AgentToolDefinition;
-import top.focess.veto.agent.tool.NativeToolDefinition;
 import top.focess.veto.agent.tool.ToolDefinition;
-import top.focess.veto.agent.workspace.Resolution;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.screening.Relevance;
-import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
+import top.focess.veto.api.agent.tool.ToolPreparation;
 import top.focess.veto.api.event.BeforeToolEvent;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.bus.SessionActions;
 import top.focess.veto.i18n.Msg;
-import top.focess.veto.util.Nullness;
 
 /**
  * The single human-in-the-loop registry. It owns four responsibilities:
@@ -81,7 +78,7 @@ public class HitlRegistry {
      * ScreeningMode#STRICT}; {@link AgentService} sets it from {@code
      * veto.security.screening-mode}.
      */
-    private @NonNull ScreeningMode screeningMode = ScreeningMode.STRICT;
+    private volatile @NonNull ScreeningMode screeningMode = ScreeningMode.STRICT;
 
     /**
      * Per-agent workspaces (needed to canonicalize path args for grant matching). Registered by
@@ -101,8 +98,8 @@ public class HitlRegistry {
 
     private final @NonNull AtomicLong sequences = new AtomicLong();
 
-    /** Pending veto futures keyed by {@code agentId + "|" + callId}. */
-    private final @NonNull ConcurrentHashMap<@NonNull String, @NonNull PendingToolApproval>
+    /** Pending approvals are scoped to the requesting agent. */
+    private final @NonNull ConcurrentHashMap<@NonNull ApprovalKey, @NonNull PendingToolApproval>
             pending = new ConcurrentHashMap<>();
 
     private final @NonNull ConcurrentHashMap<@NonNull String, @NonNull UUID> sessions =
@@ -214,18 +211,33 @@ public class HitlRegistry {
             BeforeToolEvent.@NonNull Decision requirement) {
         if (requirement == BeforeToolEvent.Decision.REJECT)
             return new ApprovalDecision.Refused("Blocked by workflow hook");
-        boolean approval = requirement == BeforeToolEvent.Decision.REQUIRE_APPROVAL;
+        boolean approval =
+                requirement == BeforeToolEvent.Decision.REQUIRE_APPROVAL
+                        || result.executionPermit().credential() != null;
         if (result instanceof GatewayResult.NotScreened) {
             if (approval) return hookApproval(null, null);
             record(agentId, call.callId(), "AUTO", "APPROVE", "NOT_SCREENED", null);
             return ApprovalDecision.AUTO_APPROVE;
         }
-        if (result instanceof GatewayResult.DriftResult d) {
-            return new ApprovalDecision.Prompt(VetoScenario.WRITE_DRIFT, W_OPTIONS, null, null);
+        if (result instanceof GatewayResult.DriftResult) {
+            return new ApprovalDecision.Prompt(VetoScenario.WRITE_DRIFT, DRIFT_OPTIONS, null, null);
         }
         GatewayResult.Screened s = (GatewayResult.Screened) result;
         Screening screening = s.screening();
         ScreeningOutcome outcome = screeningMode.cell(screening.relevance(), screening.danger());
+        var prepared = result.executionPermit().preparation();
+        if (prepared != null
+                && prepared.intent() instanceof ToolPreparation.CredentialIntent effect) {
+            if (outcome == ScreeningOutcome.REFUSED || screening.danger() == Danger.CRITICAL)
+                return new ApprovalDecision.Refused("Credential operation blocked by policy");
+            if (effect instanceof ToolPreparation.CredentialRead)
+                return hookApproval(screening.danger(), screening.relevance());
+            return new ApprovalDecision.Prompt(
+                    VetoScenario.CREDENTIAL_IMPORT,
+                    IMPORT_OPTIONS,
+                    screening.danger(),
+                    screening.relevance());
+        }
         return switch (outcome) {
             case APPROVE -> {
                 if (approval) yield hookApproval(screening.danger(), screening.relevance());
@@ -241,7 +253,7 @@ public class HitlRegistry {
                                     !call.args().isEmpty() ? " " + call.args() : ""));
             case ASK -> {
                 if (approval) yield hookApproval(screening.danger(), screening.relevance());
-                VetoScenario scenario = scenarioFor(call, def, screening);
+                VetoScenario scenario = scenarioFor(def, screening.danger());
                 if (grantCovers(agentId, call, def, screening)) {
                     yield ApprovalDecision.AUTO_APPROVE;
                 }
@@ -311,12 +323,11 @@ public class HitlRegistry {
     // ── Tool-declared scenarios and option sets ─────────────────────────────
 
     /**
-     * Maps a call + tool + screening → {@link VetoScenario}. Read tools → READ; write tools → WRITE
-     * (or WRITE_DRIFT handled earlier); shell-exec/network → EXEC_DETERMINISTIC / EXEC_SEMANTIC /
-     * EXEC_FIRST_TIME based on danger; external MCP tools → GENERIC.
+     * Maps a tool and its effective danger → {@link VetoScenario}. Read tools → READ; write tools →
+     * WRITE (or WRITE_DRIFT handled earlier); shell-exec/network → EXEC_DETERMINISTIC /
+     * EXEC_SEMANTIC / EXEC_FIRST_TIME based on danger.
      */
-    public @NonNull VetoScenario scenarioFor(
-            @NonNull ToolCall call, ToolDefinition def, @NonNull Screening screening) {
+    static @NonNull VetoScenario scenarioFor(ToolDefinition def, @NonNull Danger danger) {
         if (def == null) {
             return VetoScenario.GENERIC;
         }
@@ -333,10 +344,10 @@ public class HitlRegistry {
         if (capability == ToolCapability.PROCESS_EXECUTION
                 || capability == ToolCapability.NETWORK_EGRESS
                 || capability == ToolCapability.REMOTE_UNKNOWN) {
-            if (screening.danger() == Danger.CRITICAL) {
+            if (danger == Danger.CRITICAL) {
                 return VetoScenario.EXEC_DETERMINISTIC;
             }
-            if (screening.danger() == Danger.DANGEROUS) {
+            if (danger == Danger.DANGEROUS) {
                 return VetoScenario.EXEC_SEMANTIC;
             }
             return VetoScenario.EXEC_FIRST_TIME;
@@ -353,9 +364,16 @@ public class HitlRegistry {
             case EXEC_DETERMINISTIC -> E1_OPTIONS;
             case EXEC_SEMANTIC -> E2_OPTIONS;
             case EXEC_FIRST_TIME -> E3_OPTIONS;
+            case CREDENTIAL_IMPORT -> IMPORT_OPTIONS;
             case GENERIC -> GENERIC_OPTIONS;
         };
     }
+
+    private static final @NonNull List<@NonNull VetoOption> IMPORT_OPTIONS =
+            List.of(
+                    VetoOption.SAVE_TEMPORARY,
+                    VetoOption.SAVE_PERMANENT,
+                    VetoOption.DECLINE_IMPORT);
 
     // Per-scenario option sets. Constants avoid per-call allocation.
     static final @NonNull List<@NonNull VetoOption> R_OPTIONS =
@@ -410,18 +428,18 @@ public class HitlRegistry {
             return false; // CRITICAL is grant-immune
         }
         Set<@NonNull PermissionGrant> agentGrants = grants.get(agentId);
-        if (agentGrants == null || agentGrants.isEmpty()) {
+        if (agentGrants == null) return false;
+        synchronized (agentGrants) {
+            if (agentGrants.isEmpty()) return false;
+            var spec = MatchKeyExtractor.extract(call, def, workspace(agentId));
+            for (PermissionGrant grant : agentGrants) {
+                if (grant.matches(spec)) {
+                    record(agentId, call.callId(), "AUTO", "APPROVE", "MATCHING_GRANT", grant);
+                    return true;
+                }
+            }
             return false;
         }
-        PermissionGrant.ToolCallSpec spec =
-                MatchKeyExtractor.extract(call, def, workspace(agentId));
-        for (PermissionGrant g : agentGrants) {
-            if (g.matches(spec)) {
-                record(agentId, call.callId(), "AUTO", "APPROVE", "MATCHING_GRANT", g);
-                return true;
-            }
-        }
-        return false;
     }
 
     // ── Park / resolve ──────────────────────────────────────────────────────
@@ -466,27 +484,61 @@ public class HitlRegistry {
             List<@NonNull VetoOption> options,
             Danger danger,
             Relevance relevance) {
+        return register(
+                agentId,
+                callId,
+                call,
+                def,
+                options,
+                danger,
+                relevance,
+                IMPORT_OPTIONS.equals(options) ? VetoScenario.CREDENTIAL_IMPORT : null);
+    }
+
+    /** Keep the same scenario on live and reconnected prompts. */
+    public @NonNull CompletableFuture<@NonNull InterceptResolution> register(
+            @NonNull String agentId,
+            @NonNull String callId,
+            ToolCall call,
+            ToolDefinition def,
+            List<@NonNull VetoOption> options,
+            Danger danger,
+            Relevance relevance,
+            VetoScenario scenario) {
         CompletableFuture<@NonNull InterceptResolution> future = new CompletableFuture<>();
-        record(agentId, callId, "OPENED", "", "SCREENING", null);
-        pending.put(
-                key(agentId, callId),
-                new PendingToolApproval(
-                        sequences.incrementAndGet(),
-                        future,
-                        call,
-                        def,
-                        options,
-                        danger,
-                        relevance));
-        invalidations.agentChanged(agentId, "interactions");
-        future.whenComplete(
-                (ignored, error) -> invalidations.agentChanged(agentId, "interactions"));
+        var key = new ApprovalKey(agentId, callId);
+        var approval =
+                pending.compute(
+                        key,
+                        (ignored, existing) -> {
+                            if (existing != null)
+                                throw new IllegalStateException(
+                                        "Approval is already registered: " + callId);
+                            record(agentId, callId, "OPENED", "", "SCREENING", null);
+                            return new PendingToolApproval(
+                                    sequences.incrementAndGet(),
+                                    future,
+                                    call,
+                                    def,
+                                    scenario,
+                                    offeredOptions(options, danger),
+                                    danger,
+                                    relevance);
+                        });
+        try {
+            invalidations.agentChanged(agentId, "interactions");
+            future.whenComplete(
+                    (ignored, error) -> invalidations.agentChanged(agentId, "interactions"));
+        } catch (Throwable failure) {
+            if (approval != null && pending.remove(key, approval)) future.cancel(false);
+            throw failure;
+        }
         return future;
     }
 
     /** Stable request identity, also included in pending snapshots for reconnecting clients. */
     public long sequence(@NonNull String agentId, @NonNull String callId) {
-        var value = pending.get(key(agentId, callId));
+        var value = pending.get(new ApprovalKey(agentId, callId));
         if (value == null) throw new IllegalStateException("Approval is not registered");
         return value.seq();
     }
@@ -494,7 +546,7 @@ public class HitlRegistry {
     /** Rejects replies to a different registration of the same tool call. */
     public boolean resolveReply(
             @NonNull String agentId, @NonNull String callId, @NonNull String optionName, long seq) {
-        var value = pending.get(key(agentId, callId));
+        var value = pending.get(new ApprovalKey(agentId, callId));
         return value != null
                 && value.seq() == seq
                 && resolveOption(agentId, callId, optionName, value);
@@ -502,7 +554,7 @@ public class HitlRegistry {
 
     /** Parks the calling (virtual) thread until the user resolves the veto. */
     public @NonNull InterceptResolution await(@NonNull String agentId, @NonNull String callId) {
-        PendingToolApproval p = pending.get(key(agentId, callId));
+        PendingToolApproval p = pending.get(new ApprovalKey(agentId, callId));
         if (p == null) {
             throw new IllegalStateException("no pending veto for " + agentId + "/" + callId);
         }
@@ -516,9 +568,11 @@ public class HitlRegistry {
         } catch (ExecutionException failure) {
             throw new CompletionException(failure.getCause());
         } finally {
-            if (pending.remove(key(agentId, callId), p)) {
-                p.future().cancel(false);
-                invalidations.agentChanged(agentId, "interactions");
+            synchronized (p) {
+                if (pending.remove(new ApprovalKey(agentId, callId), p)) {
+                    p.future().cancel(false);
+                    invalidations.agentChanged(agentId, "interactions");
+                }
             }
         }
     }
@@ -533,7 +587,7 @@ public class HitlRegistry {
             @NonNull String agentId,
             @NonNull String callId,
             @NonNull InterceptResolution resolution) {
-        PendingToolApproval p = pending.get(key(agentId, callId));
+        PendingToolApproval p = pending.get(new ApprovalKey(agentId, callId));
         if (p == null) {
             return false;
         }
@@ -546,35 +600,47 @@ public class HitlRegistry {
             @NonNull InterceptResolution resolution,
             @NonNull PendingToolApproval p) {
         synchronized (p) {
-            if (pending.get(key(agentId, callId)) != p || p.future().isDone()) return false;
+            if (pending.get(new ApprovalKey(agentId, callId)) != p || p.future().isDone())
+                return false;
+            if (p.scenario() == VetoScenario.CREDENTIAL_IMPORT
+                    && !resolution.isRefusal()
+                    && !p.options().contains(resolution.option())) return false;
             PermissionGrant approvedGrant =
                     resolution.createsGrant() && p.call() != null && p.def() != null
                             ? buildGrant(agentId, p.call(), p.def(), resolution)
                             : null;
-            record(
-                    agentId,
-                    callId,
-                    "RESOLVED",
-                    resolution.option().name(),
-                    resolution.source().name(),
-                    approvedGrant);
-            if (resolution.createsGrant() && p.call() != null && p.def() != null) {
-                if (approvedGrant != null) {
-                    grants.computeIfAbsent(agentId, k -> ConcurrentHashMap.newKeySet())
-                            .add(approvedGrant);
+            if (approvedGrant == null) {
+                record(
+                        agentId,
+                        callId,
+                        "RESOLVED",
+                        resolution.option().name(),
+                        resolution.source().name(),
+                        null);
+            } else {
+                Set<@NonNull PermissionGrant> agentGrants =
+                        grants.computeIfAbsent(agentId, k -> ConcurrentHashMap.newKeySet());
+                synchronized (agentGrants) {
+                    record(
+                            agentId,
+                            callId,
+                            "RESOLVED",
+                            resolution.option().name(),
+                            resolution.source().name(),
+                            approvedGrant);
+                    agentGrants.add(approvedGrant);
                     grantLog.computeIfAbsent(agentId, k -> new CopyOnWriteArrayList<>())
                             .add(approvedGrant);
                 }
             }
-            p.future().complete(resolution);
-            return true;
+            return p.future().complete(resolution);
         }
     }
 
     /**
-     * Resolves a pending veto from a user-chosen option name (the {@code Input} reply). Validates
-     * {@code optionName} against the offered options stashed at {@link #register}; on a valid
-     * choice, builds the {@link InterceptResolution} (masking per {@link
+     * Resolves a pending veto from a user-chosen option name (the {@code VetoResult} reply).
+     * Validates {@code optionName} against the offered options stashed at {@link #register}; on a
+     * valid choice, builds the {@link InterceptResolution} (masking per {@link
      * VetoOption#impliesMasking()}) and resolves. On an invalid choice (defense-in-depth - the
      * terminal validates client-side), resolves with the scenario's refusal so the agent unstucks
      * fail-safe rather than executing a mis-approved call. Returns {@code false} only if no pending
@@ -582,7 +648,7 @@ public class HitlRegistry {
      */
     public boolean resolveOption(
             @NonNull String agentId, @NonNull String callId, @NonNull String optionName) {
-        PendingToolApproval p = pending.get(key(agentId, callId));
+        PendingToolApproval p = pending.get(new ApprovalKey(agentId, callId));
         if (p == null) {
             return false;
         }
@@ -594,10 +660,7 @@ public class HitlRegistry {
             @NonNull String callId,
             @NonNull String optionName,
             @NonNull PendingToolApproval p) {
-        VetoOption chosen =
-                VetoOption.DECLINE_AND_CONTINUE.name().equalsIgnoreCase(optionName)
-                        ? VetoOption.DECLINE_AND_CONTINUE
-                        : parseOption(optionName, p.options());
+        VetoOption chosen = parseOption(optionName, p.options());
         InterceptResolution resolution =
                 chosen != null
                         ? new InterceptResolution(chosen, null, chosen.impliesMasking())
@@ -614,7 +677,7 @@ public class HitlRegistry {
      * the agent refuses this call and continues. Returns {@code false} if no pending veto exists.
      */
     public boolean declineOption(@NonNull String agentId, @NonNull String callId) {
-        PendingToolApproval p = pending.get(key(agentId, callId));
+        PendingToolApproval p = pending.get(new ApprovalKey(agentId, callId));
         if (p == null) {
             return false;
         }
@@ -625,15 +688,13 @@ public class HitlRegistry {
                         firstRefusal(p.options()),
                         null,
                         true,
-                        InterceptResolution.Source.LIFECYCLE_CANCEL));
+                        InterceptResolution.Source.LIFECYCLE_CANCEL),
+                p);
     }
 
     /** Parses the option name against the offered set (case-insensitive); null if not offered. */
     private static VetoOption parseOption(
-            @NonNull String optionName, List<@NonNull VetoOption> offered) {
-        if (offered == null || offered.isEmpty()) {
-            return null;
-        }
+            @NonNull String optionName, @NonNull List<@NonNull VetoOption> offered) {
         for (VetoOption o : offered) {
             if (o.name().equalsIgnoreCase(optionName)) {
                 return o;
@@ -645,13 +706,9 @@ public class HitlRegistry {
     /**
      * The first refusal option in the offered set, falling back to {@link VetoOption#EXEC_DECLINE}.
      */
-    private static @NonNull VetoOption firstRefusal(List<@NonNull VetoOption> offered) {
-        if (offered != null) {
-            for (VetoOption o : offered) {
-                if (o.isRefusal()) {
-                    return o;
-                }
-            }
+    private static @NonNull VetoOption firstRefusal(@NonNull List<@NonNull VetoOption> offered) {
+        for (VetoOption option : offered) {
+            if (option.isRefusal()) return option;
         }
         return VetoOption.EXEC_DECLINE;
     }
@@ -675,7 +732,7 @@ public class HitlRegistry {
         if (opt.isGenericGrant()) {
             // Synthesize a generic command-equivalent grant from the call's args if run_command.
             if ("run_command".equals(call.toolName())) {
-                return buildCommandGrant(agentId, call);
+                return buildCommandGrant(agentId, call, def);
             }
             var editedArgs = resolution.editedArgs();
             var args = editedArgs != null ? editedArgs : call.args();
@@ -691,7 +748,7 @@ public class HitlRegistry {
         if (def.capability() == ToolCapability.PROCESS_EXECUTION
                 || def.capability() == ToolCapability.NETWORK_EGRESS
                 || def.capability() == ToolCapability.REMOTE_UNKNOWN) {
-            if ("run_command".equals(call.toolName())) return buildCommandGrant(agentId, call);
+            if ("run_command".equals(call.toolName())) return buildCommandGrant(agentId, call, def);
             var editedArgs = resolution.editedArgs();
             return new PermissionGrant.ExactToolGrant(
                     call.toolName(), editedArgs != null ? editedArgs : call.args());
@@ -701,38 +758,38 @@ public class HitlRegistry {
 
     private PermissionGrant.@NonNull ReadGrant buildReadGrant(
             @NonNull String agentId, @NonNull ToolCall call, @NonNull ToolDefinition def) {
-        Path dir = directoryOfFirstPathArg(agentId, call, def);
-        List<@NonNull String> flagShape =
-                MatchKeyExtractor.extract(call, def, workspace(agentId)).flagShape();
-        // Scope by the exact tool (like-this = same tool + directory subtree): a list_dir grant
-        // must not auto-approve view_file / grep_search calls under the same prefix.
-        return new PermissionGrant.ReadGrant(
-                def.name(), dir == null ? Path.of(".") : dir, flagShape);
+        var match = MatchKeyExtractor.extract(call, def, workspace(agentId));
+        return new PermissionGrant.ReadGrant(def.name(), grantDirectory(match), match.flagShape());
     }
 
     private PermissionGrant.@NonNull WriteGrant buildWriteGrant(
             @NonNull String agentId, @NonNull ToolCall call, @NonNull ToolDefinition def) {
-        Path dir = directoryOfFirstPathArg(agentId, call, def);
-        List<@NonNull String> flagShape =
-                MatchKeyExtractor.extract(call, def, workspace(agentId)).flagShape();
+        var match = MatchKeyExtractor.extract(call, def, workspace(agentId));
         return new PermissionGrant.WriteGrant(
-                call.toolName(), dir == null ? Path.of(".") : dir, flagShape);
+                call.toolName(), grantDirectory(match), match.flagShape());
     }
 
-    private PermissionGrant.@NonNull CommandGrant buildCommandGrant(
-            @NonNull String agentId, @NonNull ToolCall call) {
+    private static @NonNull Path grantDirectory(PermissionGrant.@NonNull ToolCallSpec match) {
+        Path host = match.canonicalPathArg();
+        if (host == null) return Path.of(".");
+        Path parent = host.getParent();
+        return parent == null ? host : parent;
+    }
+
+    private PermissionGrant.CommandGrant buildCommandGrant(
+            @NonNull String agentId, @NonNull ToolCall call, @NonNull ToolDefinition def) {
         Map<String, Object> args = call.args();
         Object commandsObj = args.get("commands");
         if (!(commandsObj instanceof List<?> commands) || commands.isEmpty()) {
-            return new PermissionGrant.CommandGrant("", List.of(), List.of());
+            return null;
         }
         Object first = commands.get(0);
         if (!(first instanceof Map<?, ?> cmd)) {
-            return new PermissionGrant.CommandGrant("", List.of(), List.of());
+            return null;
         }
         Object execObj = cmd.get("executable");
         Object cmdArgsObj = cmd.get("args");
-        String executable = execObj == null ? "" : execObj.toString();
+        if (!(execObj instanceof String executable) || executable.isBlank()) return null;
         List<@NonNull String> subcommands = new ArrayList<>();
         if (cmdArgsObj instanceof List<?> cmdArgs) {
             for (Object a : cmdArgs) {
@@ -744,60 +801,8 @@ public class HitlRegistry {
             }
         }
         List<@NonNull String> flagShape =
-                MatchKeyExtractor.extract(call, null, workspace(agentId)).flagShape();
+                MatchKeyExtractor.extract(call, def, workspace(agentId)).flagShape();
         return new PermissionGrant.CommandGrant(executable, subcommands, flagShape);
-    }
-
-    private Path directoryOfFirstPathArg(
-            @NonNull String agentId, @NonNull ToolCall call, ToolDefinition def) {
-        Workspace ws = workspace(agentId);
-        if (def == null) {
-            return null;
-        }
-        Map<@NonNull String, @NonNull ParamCategory> hints = paramHints(def);
-        if (hints.isEmpty()) {
-            return null;
-        }
-        Map<String, Object> args = call.args();
-        for (var entry : hints.entrySet()) {
-            if (entry.getValue() != ParamCategory.FILESYSTEM_PATH) {
-                continue;
-            }
-            Object v = args.get(entry.getKey());
-            if (!(v instanceof String s) || s.isBlank()) {
-                continue;
-            }
-            try {
-                Resolution res = ws.pathResolver().resolveToHost(s);
-                Path host =
-                        res.inScope()
-                                ? Nullness.requireNonNull(
-                                        res.hostPath(), "in-scope resolution has no host path")
-                                : normalizedAbsolute(s);
-                Path parent = host.getParent();
-                return parent == null ? host : parent;
-            } catch (RuntimeException e) {
-                Path host = normalizedAbsolute(s);
-                Path parent = host.getParent();
-                return parent == null ? host : parent;
-            }
-        }
-        return null;
-    }
-
-    private static @NonNull Path normalizedAbsolute(@NonNull String path) {
-        return Path.of(path).toAbsolutePath().normalize();
-    }
-
-    private static @NonNull Map<@NonNull String, @NonNull ParamCategory> paramHints(
-            ToolDefinition def) {
-        if (def instanceof NativeToolDefinition n) {
-            return n.paramHints();
-        }
-        if (def instanceof AgentToolDefinition a) {
-            return a.paramHints();
-        }
-        return Map.of();
     }
 
     /**
@@ -811,12 +816,14 @@ public class HitlRegistry {
             @NonNull String agentId,
             @NonNull String callId,
             @NonNull String toolName,
+            VetoScenario scenario,
             @NonNull Map<@NonNull String, Object> args,
             @NonNull List<@NonNull String> options,
             Danger danger,
             Relevance relevance) {
         /** Defensively copies the offered option list. */
         public PendingVeto {
+            if (scenario == VetoScenario.CREDENTIAL_IMPORT) args = VetoPrompt.coordinates(args);
             options = List.copyOf(options);
         }
     }
@@ -824,69 +831,75 @@ public class HitlRegistry {
     /** Transport-facing snapshot of the agent's unresolved pending vetoes. */
     public @NonNull List<PendingVeto> pendingFor(@NonNull String agentId) {
         List<PendingVeto> out = new ArrayList<>();
-        String prefix = agentId + "|";
         pending.forEach(
                 (key, pendingCall) -> {
                     ToolCall call = pendingCall.call();
-                    if (!key.startsWith(prefix) || call == null || pendingCall.future().isDone())
-                        return;
+                    if (!key.agentId().equals(agentId)
+                            || call == null
+                            || pendingCall.future().isDone()) return;
                     out.add(
                             new PendingVeto(
                                     pendingCall.seq(),
                                     agentId,
-                                    call.callId(),
+                                    key.callId(),
                                     call.toolName(),
+                                    pendingCall.scenario(),
                                     call.args(),
-                                    pendingCall.danger() == Danger.CRITICAL
-                                            ? List.of(VetoOption.EXEC_DECLINE.name())
-                                            : transportOptions(pendingCall.options()),
+                                    pendingCall.options().stream().map(Enum::name).toList(),
                                     pendingCall.danger(),
                                     pendingCall.relevance()));
                 });
         return List.copyOf(out);
     }
 
-    private static @NonNull List<@NonNull String> transportOptions(
-            List<@NonNull VetoOption> offered) {
-        List<@NonNull String> options = new ArrayList<>();
-        if (offered != null) {
-            options.addAll(offered.stream().map(VetoOption::name).toList());
-        }
-        if (!options.contains(VetoOption.DECLINE_AND_CONTINUE.name())) {
-            options.add(VetoOption.DECLINE_AND_CONTINUE.name());
-        }
+    /** The same choices govern live prompts, recovered snapshots and reply validation. */
+    static @NonNull List<@NonNull VetoOption> offeredOptions(
+            List<@NonNull VetoOption> offered, Danger danger) {
+        if (danger == Danger.CRITICAL) return List.of(VetoOption.EXEC_DECLINE);
+        if (offered == null || offered.isEmpty()) return List.of(VetoOption.EXEC_DECLINE);
+        if (IMPORT_OPTIONS.equals(offered)) return IMPORT_OPTIONS;
+        if (offered.contains(VetoOption.DECLINE_AND_CONTINUE)) return List.copyOf(offered);
+        List<@NonNull VetoOption> options = new ArrayList<>(offered);
+        options.add(VetoOption.DECLINE_AND_CONTINUE);
         return List.copyOf(options);
     }
 
-    /**
-     * Decline every pending veto for the agent (on session stop / new-prompt-while-held = decline /
-     * a transport's cancel). The agent loop will synthesize the {@code ToolResponse(REFUSED)}
-     * observations. Returns the number of vetoes declined.
-     */
+    /** Lifecycle cleanup must release waiters even when durable storage is unavailable. */
     public int declineAll(@NonNull String agentId) {
-        int[] declined = {0};
-        pending.forEach(
-                (k, p) -> {
-                    if (k.startsWith(agentId + "|")
-                            && p.future()
-                                    .complete(
-                                            new InterceptResolution(
-                                                    VetoOption.EXEC_DECLINE,
-                                                    null,
-                                                    true,
-                                                    InterceptResolution.Source.LIFECYCLE_CANCEL))) {
-                        declined[0]++;
-                    }
-                });
-        return declined[0];
+        int declined = 0;
+        for (var entry : pending.entrySet()) {
+            if (!entry.getKey().agentId().equals(agentId)) continue;
+            var approval = entry.getValue();
+            synchronized (approval) {
+                var cancellation =
+                        new InterceptResolution(
+                                firstRefusal(approval.options()),
+                                null,
+                                true,
+                                InterceptResolution.Source.LIFECYCLE_CANCEL);
+                if (approval.future().complete(cancellation)) declined++;
+            }
+        }
+        return declined;
     }
 
-    /** Declines every currently registered agent's approvals in an already-authorized session. */
+    /** Records each explicit client refusal before releasing its matching session waiter. */
     public int declineSession(@NonNull UUID sessionId) {
         int declined = 0;
-        for (var entry : sessions.entrySet()) {
-            if (sessionId.equals(entry.getValue())) declined += declineAll(entry.getKey());
+        RuntimeException firstFailure = null;
+        for (var entry : pending.entrySet()) {
+            var key = entry.getKey();
+            if (!belongsToSession(key.agentId(), sessionId)) continue;
+            var approval = entry.getValue();
+            var refusal = new InterceptResolution(firstRefusal(approval.options()), null, true);
+            try {
+                if (resolve(key.agentId(), key.callId(), refusal, approval)) declined++;
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) firstFailure = failure;
+                else if (firstFailure != failure) firstFailure.addSuppressed(failure);
+            }
         }
+        if (firstFailure != null) throw firstFailure;
         return declined;
     }
 
@@ -894,7 +907,7 @@ public class HitlRegistry {
     public void clear(@NonNull String agentId) {
         declineAll(agentId);
         sessions.remove(agentId);
-        pending.keySet().removeIf(k -> k.startsWith(agentId + "|"));
+        pending.keySet().removeIf(key -> key.agentId().equals(agentId));
         grants.remove(agentId);
         grantLog.remove(agentId);
         workspaces.remove(agentId);
@@ -920,9 +933,7 @@ public class HitlRegistry {
         return log == null ? List.of() : List.copyOf(log);
     }
 
-    private static @NonNull String key(@NonNull String agentId, @NonNull String callId) {
-        return agentId + "|" + callId;
-    }
+    private record ApprovalKey(@NonNull String agentId, @NonNull String callId) {}
 
     /** Host-captured tool approval and its completion future, owned by the HITL registry. */
     private record PendingToolApproval(
@@ -930,7 +941,8 @@ public class HitlRegistry {
             @NonNull CompletableFuture<@NonNull InterceptResolution> future,
             ToolCall call,
             ToolDefinition def,
-            List<@NonNull VetoOption> options,
+            VetoScenario scenario,
+            @NonNull List<@NonNull VetoOption> options,
             Danger danger,
             Relevance relevance) {}
 }

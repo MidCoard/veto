@@ -33,7 +33,7 @@ public class DangerComputation {
     private static final @NonNull List<String> WINDOWS_EXEC_EXTENSIONS =
             List.of(".exe", ".cmd", ".bat", ".com");
 
-    // curl is deliberately NOT blacklisted: it stays DANGEROUS via the network-scan rule below, so
+    // curl is deliberately absent: it is classified DANGEROUS as a non-allowlisted command, so
     // it is approval-gated (the user can grant a localhost API test) rather than auto-blocked.
     private static final @NonNull Set<String> EXEC_BLACKLIST =
             Set.of("nc", "ncat", "nmap", "wget", "ssh", "scp", "bash", "sh", "zsh", "fish");
@@ -85,8 +85,8 @@ public class DangerComputation {
                 executionRootDanger(def, permit, workspace, policy, protectedSet);
         var prepared = permit.preparation();
         if (prepared != null
-                && prepared.intent() instanceof ToolPreparation.DisclosureIntent disclosure
-                && disclosure.modelReadable()) base = max(base, Danger.DANGEROUS);
+                && prepared.intent() instanceof ToolPreparation.CredentialImport selection
+                && selection.requestedPublic()) base = max(base, Danger.DANGEROUS);
         if (prepared != null && prepared.intent() instanceof ToolPreparation.ProcessIntent intent) {
             call =
                     new ToolCall(
@@ -167,7 +167,7 @@ public class DangerComputation {
         if (host == null) {
             return Danger.CRITICAL;
         }
-        String str = host.toString();
+        String str = host.toString().toLowerCase(Locale.ROOT);
 
         // 1. Check policies that make certain paths CRITICAL
         if ((policy != DeployerPolicy.FULL_ACCESS && protectedSet.covers(host))
@@ -230,11 +230,10 @@ public class DangerComputation {
     }
 
     private boolean isDeviceOrKernelPath(@NonNull String path) {
-        String p = path.toLowerCase();
-        return p.startsWith("/dev/")
-                || p.startsWith("/proc/")
-                || p.startsWith("/sys/")
-                || p.startsWith("\\\\.\\");
+        return path.startsWith("/dev/")
+                || path.startsWith("/proc/")
+                || path.startsWith("/sys/")
+                || path.startsWith("\\\\.\\");
     }
 
     private @NonNull Danger processDanger(@NonNull ToolDefinition def, @NonNull ToolCall call) {
@@ -261,8 +260,6 @@ public class DangerComputation {
             Danger d;
             if (EXEC_BLACKLIST.contains(exec)) {
                 d = Danger.CRITICAL;
-            } else if (isNetworkScan(exec)) {
-                d = Danger.DANGEROUS;
             } else if (PROCESS_KILLERS.contains(exec)) {
                 d = Danger.DANGEROUS; // process termination is always a user decision
             } else if (!EXEC_ALLOWLIST.contains(exec)) {
@@ -276,10 +273,6 @@ public class DangerComputation {
             worst = max(worst, Danger.DANGEROUS);
         }
         return worst;
-    }
-
-    private boolean isNetworkScan(@NonNull String exec) {
-        return Set.of("curl", "wget", "nc", "ncat", "nmap", "ftp", "telnet").contains(exec);
     }
 
     /**

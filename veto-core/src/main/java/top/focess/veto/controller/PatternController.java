@@ -40,11 +40,11 @@ public class PatternController {
         this.tierRegistry = tierRegistry;
     }
 
-    /** Lists the current user's patterns; empty when not logged in. */
+    /** Lists the current user's patterns. */
     @GetMapping
     public @NonNull List<AgentPatternEntity> list() {
-        UUID userId = vault.currentUser();
-        return userId != null ? repo.findByUserId(userId) : List.of();
+        UUID userId = RequestAuthorization.requireUserId(vault);
+        return repo.findByUserId(userId);
     }
 
     /**
@@ -54,8 +54,7 @@ public class PatternController {
      */
     @PostMapping
     public @NonNull AgentPatternEntity create(@RequestBody @NonNull CreatePatternRequest body) {
-        UUID userId = vault.currentUser();
-        if (userId == null) throw new IllegalStateException(Msg.get("error.auth.notLoggedIn"));
+        UUID userId = RequestAuthorization.requireUserId(vault);
         String name = body.name();
         String tierValue = body.tier();
         if (name == null || name.isBlank() || tierValue == null || tierValue.isBlank()) {
@@ -91,13 +90,7 @@ public class PatternController {
     /** Deletes the current user's pattern with the given name; a missing name is a no-op. */
     @DeleteMapping("/{name}")
     public @NonNull ResponseEntity<?> delete(@PathVariable @NonNull String name) {
-        UUID userId = vault.currentUser();
-        if (userId == null) {
-            return ResponseEntity.status(401)
-                    .body(
-                            new StatusMessageResponse(
-                                    "error", Msg.get("error.auth.notAuthenticated")));
-        }
+        UUID userId = RequestAuthorization.requireUserId(vault);
         repo.deleteByNameAndUserId(name, userId);
         return ResponseEntity.noContent().build();
     }

@@ -6,8 +6,10 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -19,17 +21,16 @@ import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.process.ProcessHost;
 import top.focess.veto.api.util.ByteBoundedQueue;
 import top.focess.veto.api.util.RecentHistory;
+import top.focess.veto.api.util.Resources;
 
 /**
  * Volatile builtin task state. The host alone starts and authorizes process effects.
  *
- * <p>Tool and lifecycle callers overlap virtual output/input workers. The registry monitor
- * serializes start against close; concurrent task lookup remains available during draining.
- * Per-task line and input monitors protect their bounded buffers, and the task monitor makes exit
- * notification occur once. Process state is published through volatile fields. BackgroundTask
- * observer callbacks can run under the registry or exit monitor and must not wait for a drainer or
- * acquire those monitors from another thread. Lifecycle admission supplies revocation for
- * userId/session cleanup.
+ * <p>Tool and lifecycle callers overlap virtual output/input workers. The registry monitor protects
+ * startup admission and lifecycle snapshots while host startups and exit waits run outside it.
+ * Per-task line and input monitors protect bounded buffers. The task monitor orders observer
+ * notifications for that task. Callbacks must not wait for the task's own drainer. Lifecycle
+ * admission supplies revocation for user and session cleanup.
  */
 public final class BackgroundTasks implements AutoCloseable {
     private static final int MAX_LINES = 5000;
@@ -61,6 +62,9 @@ public final class BackgroundTasks implements AutoCloseable {
                 @NonNull TaskInfo info,
                 @NonNull ExitCause cause,
                 @NonNull Change change);
+
+        /** Informs the observer that the task can no longer emit lifecycle events. */
+        default void retired(Scope.@NonNull AgentScope scope, @NonNull UUID id) {}
     }
 
     /** A resolved task with its running process and stdin availability. */
@@ -79,6 +83,7 @@ public final class BackgroundTasks implements AutoCloseable {
     private final @NonNull AtomicLong ids = new AtomicLong();
     private volatile TaskObserver observer;
     private boolean closed;
+    private final @NonNull Set<PendingStart> starts = new HashSet<>();
 
     /** Creates the registry, pulling approved processes from the given host supplier. */
     public BackgroundTasks(@NonNull Supplier<@NonNull ProcessHost> host) {
@@ -90,16 +95,44 @@ public final class BackgroundTasks implements AutoCloseable {
         this.observer = observer;
     }
 
-    /** Starts an approved host process as a new background task. */
-    public synchronized @NonNull TaskInfo start() {
-        if (closed) throw new IllegalStateException("Process tasks are closed");
-        var process = host.get().startApproved();
-        var scope = process.invocation().scope();
-        var task = new BackgroundTask("bg-" + ids.incrementAndGet(), scope, process);
-        tasks.put(task.id, task);
-        changed(task, Change.STARTED);
-        Thread.startVirtualThread(() -> drain(task));
-        return task.info();
+    /** Starts an approved process without holding the task registry during host startup. */
+    public @NonNull TaskInfo start(Scope.@NonNull AgentScope scope) {
+        var start = new PendingStart(scope);
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Process tasks are closed");
+            starts.add(start);
+        }
+        try {
+            var process = host.get().startApproved();
+            try {
+                if (!scope.equals(process.invocation().scope()))
+                    throw new SecurityException("Process start scope changed");
+                var task = new BackgroundTask("bg-" + ids.incrementAndGet(), scope, process);
+                synchronized (task) {
+                    synchronized (this) {
+                        if (closed || start.revoked)
+                            throw new IllegalStateException("Process start was revoked");
+                        tasks.put(task.id, task);
+                        starts.remove(start);
+                    }
+                    try {
+                        changed(task, Change.STARTED);
+                        Thread.startVirtualThread(() -> drain(task));
+                    } catch (Throwable failure) {
+                        tasks.remove(task.id, task);
+                        throw failure;
+                    }
+                }
+                return task.info();
+            } catch (Throwable failure) {
+                Resources.closeOnFailure(process::close, failure);
+                throw failure;
+            }
+        } finally {
+            synchronized (this) {
+                starts.remove(start);
+            }
+        }
     }
 
     /** Returns the scoped tasks, alive first. */
@@ -231,22 +264,28 @@ public final class BackgroundTasks implements AutoCloseable {
             Scope.@NonNull AgentScope scope, @NonNull String id, @NonNull ExitCause cause) {
         BackgroundTask task = owned(scope, id);
         if (task == null) return Optional.empty();
-        stop(task, cause);
+        requestStop(task, cause);
         return Optional.of(task.info());
     }
 
     /** Stops a running task or removes an exited one; fails on a stale instance. */
+    // Removal must wait for the exact instance's exit notification to complete.
+    @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
     public @NonNull Action stopOrRemove(
             Scope.@NonNull AgentScope scope, @NonNull String id, @NonNull UUID instance) {
         BackgroundTask task = require(scope, id, instance);
         if (task.alive) {
-            stop(task, ExitCause.USER_STOP);
-            return new Action("stopped", task.info());
+            requestStop(task, ExitCause.USER_STOP);
+            TaskInfo info = task.info();
+            return new Action(info.alive() ? "stop_requested" : "stopped", info);
         }
-        if (!tasks.remove(id, task))
-            throw new IllegalArgumentException("Task is no longer available");
-        changed(task, Change.REMOVED);
-        return new Action("removed", task.info());
+        synchronized (task) {
+            if (!tasks.remove(id, task))
+                throw new IllegalArgumentException("Task is no longer available");
+            changed(task, Change.REMOVED);
+            retired(task);
+            return new Action("removed", task.info());
+        }
     }
 
     /** Returns info for the exact task instance; fails when no longer available. */
@@ -326,7 +365,7 @@ public final class BackgroundTasks implements AutoCloseable {
                     synchronized (task.inputLock) {
                         task.stdinClosed = true;
                     }
-            } catch (IOException | RuntimeException error) {
+            } catch (Throwable error) {
                 synchronized (task.inputLock) {
                     task.stdinClosed = true;
                     task.input.clear();
@@ -353,15 +392,13 @@ public final class BackgroundTasks implements AutoCloseable {
         }
     }
 
-    private void stop(@NonNull BackgroundTask task, @NonNull ExitCause cause) {
-        if (!task.alive) return;
+    private boolean requestStop(@NonNull BackgroundTask task, @NonNull ExitCause cause) {
+        if (!task.alive) return true;
         task.cause = cause;
         task.process.close();
         try {
-            if (!task.process.awaitExit(Duration.ofSeconds(2)))
-                throw new IllegalStateException("Process termination still pending");
-            finish(task);
-            if (task.alive) throw new IllegalStateException("Process termination still pending");
+            if (task.process.awaitExit(Duration.ofSeconds(2))) finish(task);
+            return !task.alive;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(
@@ -380,13 +417,30 @@ public final class BackgroundTasks implements AutoCloseable {
         }
     }
 
-    private void stopMatching(@NonNull Predicate<BackgroundTask> matching) {
+    private void retired(@NonNull BackgroundTask task) {
+        var target = observer;
+        if (target != null) target.retired(task.scope, task.process.id());
+    }
+
+    // A completed task can still be publishing its final notification.
+    @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
+    private void stopMatching(@NonNull Predicate<Scope.@NonNull AgentScope> matching) {
+        List<BackgroundTask> snapshot;
+        synchronized (this) {
+            for (PendingStart start : starts) {
+                if (matching.test(start.scope)) start.revoked = true;
+            }
+            snapshot = List.copyOf(tasks.values());
+        }
         RuntimeException failure = null;
-        for (BackgroundTask task : List.copyOf(tasks.values()))
-            if (matching.test(task)) {
+        for (BackgroundTask task : snapshot)
+            if (matching.test(task.scope)) {
                 try {
-                    stop(task, ExitCause.SHUTDOWN);
-                    tasks.remove(task.id, task);
+                    if (!requestStop(task, ExitCause.SHUTDOWN))
+                        throw new IllegalStateException("Process termination still pending");
+                    synchronized (task) {
+                        if (tasks.remove(task.id, task)) retired(task);
+                    }
                 } catch (RuntimeException error) {
                     if (failure == null) failure = error;
                     else failure.addSuppressed(error);
@@ -397,23 +451,35 @@ public final class BackgroundTasks implements AutoCloseable {
 
     /** Stops every task owned by the terminated agent. */
     public void onAgentTerminated(Scope.@NonNull AgentScope scope) {
-        stopMatching(task -> task.scope.equals(scope));
+        stopMatching(scope::equals);
     }
 
     /** Stops every task running in the deleted session. */
     public void onSessionDeleted(Scope.@NonNull SessionScope scope) {
-        stopMatching(task -> task.scope.sessionScope().equals(scope));
+        stopMatching(agent -> agent.sessionScope().equals(scope));
     }
 
     /** Stops every task owned by the closed userId. */
     public void onUserLogout(Scope.@NonNull UserScope scope) {
-        stopMatching(task -> task.scope.userScope().equals(scope));
+        stopMatching(agent -> agent.userScope().equals(scope));
     }
 
     @Override
-    public synchronized void close() {
-        closed = true;
-        stopMatching(task -> true);
+    public void close() {
+        synchronized (this) {
+            closed = true;
+        }
+        stopMatching(scope -> true);
+    }
+
+    /** A scoped launch that can be revoked before host process registration finishes. */
+    private static final class PendingStart {
+        final Scope.@NonNull AgentScope scope;
+        boolean revoked;
+
+        PendingStart(Scope.@NonNull AgentScope scope) {
+            this.scope = scope;
+        }
     }
 
     /**

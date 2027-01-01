@@ -8,10 +8,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import top.focess.veto.api.agent.AgentResult;
+import top.focess.veto.api.event.UserLogoutEvent;
+import top.focess.veto.api.plugin.agent.AgentHost;
 
 /** The same recovery invariants now execute through the plugin activation contract. */
 class GroupRecoveryServiceTest {
@@ -87,6 +92,63 @@ class GroupRecoveryServiceTest {
             assertEquals(1, groups.snapshot().size());
             fixture.runtime.configure(fixture.configuration);
             verify(fixture.agents, times(2)).open(eq("mate"), eq("leader"), any());
+        }
+    }
+
+    @Test
+    void logoutAndReactivationSkipOldDispatchAndRunOnlyFreshWork() throws Exception {
+        try (var fixture = new GroupTestHost()) {
+            var group = fixture.create();
+            var oldChild = GroupTestHost.child("original");
+            var restoredChild = GroupTestHost.child("restored");
+            var oldRequest = mock(AgentHost.Request.class);
+            var newRequest = mock(AgentHost.Request.class);
+            when(oldRequest.result()).thenReturn(new CompletableFuture<>());
+            when(newRequest.result())
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    AgentResult.success("fresh report", Map.of())));
+            when(oldChild.submit(anyString())).thenReturn(oldRequest);
+            when(restoredChild.submit(anyString())).thenReturn(newRequest);
+            when(fixture.agents.open(anyString(), eq("leader"), any()))
+                    .thenReturn(oldChild, restoredChild);
+            var runtime = fixture.runtime;
+            var operations = runtime.operations();
+            String mate = operations.createMate("Reviewer", "review");
+            assertInstanceOf(
+                    NodeEdit.Applied.class,
+                    operations.createTask("old", "old work", mate, "review", Set.of()));
+            runtime.start();
+            verify(oldChild, timeout(5000)).submit("old work");
+            var logout = new UserLogoutEvent(fixture.grant.scope().userScope());
+            runtime.onUserLogout(logout);
+            assertNull(runtime.registry().get(group.groupId()));
+            verify(oldChild).close();
+
+            runtime.configure(fixture.configuration);
+            verify(fixture.agents, times(2)).open(eq(mate), eq("leader"), any());
+            var recovered = GroupTestHost.required(runtime.registry().get(group.groupId()));
+            var interrupted = recovered.dag().nodes().getFirst();
+            assertEquals(DagNode.NodeState.INTERRUPTED, interrupted.state());
+            assertEquals(mate, interrupted.assignedMateId());
+            assertEquals("request-one", interrupted.requestId());
+            assertEquals(
+                    group.blackboard().readFor(group.groupId(), mate).getFirst().dispatchId(),
+                    interrupted.dispatchId());
+            assertInstanceOf(NodeEdit.Rejected.class, operations.cancelTask("old"));
+            assertInstanceOf(
+                    NodeEdit.Applied.class,
+                    operations.createTask("fresh", "fresh work", mate, "review", Set.of()));
+            verify(restoredChild, timeout(5000)).submit("fresh work");
+            verify(restoredChild, times(1)).submit(anyString());
+            var board = group.blackboard();
+            board.awaitChange(
+                    () -> !board.readFor(group.groupId(), "LEADER").isEmpty(),
+                    TimeUnit.SECONDS.toNanos(3));
+            var tasks = GroupTestHost.required(operations.inspect(0)).group().nodes();
+            assertEquals(interrupted, tasks.getFirst());
+            assertEquals(DagNode.NodeState.VERIFIED, tasks.getLast().state());
+            assertEquals(new DagNode.ResultSuccess("fresh report"), tasks.getLast().result());
         }
     }
 

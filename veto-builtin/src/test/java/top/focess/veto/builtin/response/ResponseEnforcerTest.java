@@ -9,12 +9,21 @@ import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import top.focess.veto.api.agent.control.ControlHost;
+import top.focess.veto.api.agent.control.SourceEvidence;
 import top.focess.veto.api.agent.tool.ToolExecutionException;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.llm.VetoResponse;
 import top.focess.veto.api.llm.exceptions.ModelSchemaException;
 
 class ResponseEnforcerTest {
+    @Test
+    void citationPolicyPreservesHostValidatedStopsButStandaloneAnswersRequireText() {
+        var stop = new VetoResponse(null, null, "");
+        var exchange = new CitationResponsePolicy().open();
+        assertSame(stop, exchange.check(stop, mock(SourceEvidence.class)).response());
+        assertThrows(ModelSchemaException.class, () -> ResponseEnforcer.enforce(stop));
+    }
+
     @Test
     void handwrittenCitationLinksRequireToolMetadataButCodeExamplesRemainText() {
         assertThrows(

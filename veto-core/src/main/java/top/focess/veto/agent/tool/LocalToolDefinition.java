@@ -22,6 +22,7 @@ public sealed interface LocalToolDefinition extends ToolDefinition
 
     @NonNull Class<?> toolClass();
 
+    @Override
     @NonNull Map<@NonNull String, @NonNull ParamCategory> paramHints();
 
     @Override

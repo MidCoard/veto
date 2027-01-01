@@ -13,8 +13,31 @@ import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.plugin.contract.JsonValue;
 import top.focess.veto.api.plugin.service.PluginServices;
 import top.focess.veto.api.plugin.service.ServiceCallContext;
+import top.focess.veto.api.plugin.service.ServiceException;
 
 class SearchHubTest {
+    @Test
+    void interruptedSearchPreservesTheCancellationSignal() throws Exception {
+        var provider = mock(SearchProvider.class);
+        when(provider.name()).thenReturn("example");
+        when(provider.search(anyString(), any())).thenThrow(new InterruptedException());
+        var hub = new SearchHub(mock(PluginServices.class), List.of(provider));
+        var caller =
+                new ServiceCallContext(
+                        "example.provider", PluginScope.APPLICATION, new Scope.GlobalScope(), null);
+        try {
+            assertThrows(
+                    ServiceException.class,
+                    () ->
+                            hub.invoke(
+                                    caller,
+                                    SearchProtocol.searchRequest(
+                                            "example", "query", SearchOptions.of(3))));
+        } finally {
+            assertTrue(Thread.interrupted());
+        }
+    }
+
     @Test
     void externalProviderUsesOpaqueCallbackAndDisappearsOnRevocation() throws Exception {
         var services = mock(PluginServices.class);

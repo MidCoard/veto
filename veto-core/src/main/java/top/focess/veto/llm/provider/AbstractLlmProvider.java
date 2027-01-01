@@ -87,8 +87,7 @@ public abstract class AbstractLlmProvider implements LLMProviderStrategy {
         // provider picks. Per turn only the tool list is surfaced at this layer (each tool's name +
         // input schema) - that is the actionable surface for debugging tool/path resolution. The
         // System prompt, role-mapped message flow, and userPrompt are NOT logged.
-        // here; the full exchange remains in the audit trail via auditLogger.logLLMExchange below.
-        // No secrets live on VetoRequest - apiKey is on ResolvedRequest and is never logged.
+        // Provider traffic precedes plugin review and may contain unapproved tool arguments.
         var vetoRequest = request.request();
         List<ToolDefinition> tools = vetoRequest.tools();
         log.debug("LLM raw request requestId={} tools ({}):", requestId, tools.size());
@@ -98,22 +97,28 @@ public abstract class AbstractLlmProvider implements LLMProviderStrategy {
         }
         try {
             LlmClient.RawCompletion raw = invoke(request);
-            log.debug(
-                    "LLM raw response requestId={} ({} chars):\n{}",
-                    requestId,
-                    raw.rawResponse().length(),
-                    raw.rawResponse());
             auditLogger.logLLMExchange(
                     requestId,
                     request.modelName(),
-                    raw.requestSummary(),
                     objectMapper.writeValueAsString(
-                            Map.of("text", raw.rawResponse(), "nativeCalls", raw.nativeCalls())));
+                            Map.of(
+                                    "tools",
+                                    tools.size(),
+                                    "messages",
+                                    vetoRequest.messages().size())),
+                    objectMapper.writeValueAsString(
+                            Map.of(
+                                    "textLength",
+                                    raw.rawResponse().length(),
+                                    "nativeCallCount",
+                                    raw.nativeCalls().size())));
+            boolean explicitStop =
+                    raw.nativeCalls().isEmpty() && request.request().allowsEmptyStop();
             VetoResponse response =
                     new VetoResponse(
                             raw.reasoning(),
                             raw.nativeCalls().isEmpty() ? null : raw.nativeCalls(),
-                            raw.rawResponse().isBlank() ? null : raw.rawResponse(),
+                            raw.rawResponse().isBlank() && !explicitStop ? null : raw.rawResponse(),
                             null);
             response = restoreNativeState(response, raw);
             var calls = response.calls();

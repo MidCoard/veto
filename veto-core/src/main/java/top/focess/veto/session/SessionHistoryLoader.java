@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.NonNull;
@@ -62,15 +61,13 @@ public class SessionHistoryLoader {
                 Map<String, Object> payload = mapper.readValue(row.getPayload(), PAYLOAD_TYPE);
                 if (payload == null)
                     throw new IllegalArgumentException("Expected an object payload");
-                TurnType type = canonicalType(row.getType());
-                if ("SYSTEM_PROMPT".equals(row.getType())) {
-                    payload = canonicalAgentInitPayload(payload);
-                }
+                var turn = StoredTurn.normalize(row.getType(), payload);
+                TurnType type = Nullness.requireNonNull(TurnType.valueOf(turn.type()));
                 out.add(
                         new TurnRecord(
                                 row.getTurnNumber(),
                                 type,
-                                payload,
+                                turn.payload(),
                                 row.getTimestamp(),
                                 row.getLlmUsage() == null
                                         ? RecordUsage.decode(payload.get("llmUsage"))
@@ -82,23 +79,5 @@ public class SessionHistoryLoader {
             }
         }
         return out;
-    }
-
-    private static @NonNull TurnType canonicalType(@NonNull String storedType) {
-        return switch (storedType) {
-            case "SYSTEM_PROMPT" -> TurnType.AGENT_INIT;
-            case "RECALL" -> TurnType.REWIND;
-            default -> Nullness.requireNonNull(TurnType.valueOf(storedType));
-        };
-    }
-
-    private static @NonNull Map<String, Object> canonicalAgentInitPayload(
-            @NonNull Map<String, Object> legacy) {
-        Map<String, Object> canonical = new LinkedHashMap<>(legacy);
-        Object content = canonical.remove("content");
-        if (content != null) {
-            canonical.putIfAbsent("system_prompt", content);
-        }
-        return canonical;
     }
 }

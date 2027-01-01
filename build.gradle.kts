@@ -216,9 +216,7 @@ val localRelease by tasks.registering {
 
 // Plugin artifacts remain separate from the core JAR. The release includes secret protection;
 // operators can install additional packages under the backend's plugins/ directory.
-val localPluginPackages by tasks.registering {
-    group = "release"
-    description = "Builds optional installable plugin directories under release/plugin-packages/."
+fun registerPluginPackages(taskName: String, directory: File) = tasks.register(taskName) {
     dependsOn(":veto-builtin:jar", ":veto-llm-providers:jar", ":veto-secret-protection:jar")
     val packages =
             listOf(
@@ -234,7 +232,7 @@ val localPluginPackages by tasks.registering {
             )
     val versionStr = project.version.toString()
     val workspace = rootProject.projectDir.canonicalFile
-    val root = layout.projectDirectory.dir("release/plugin-packages/$versionStr").asFile.canonicalFile
+    val root = directory.canonicalFile
     val packageInputs =
             packages.associate { (module, _, _) ->
                 val pluginProject = project(":$module")
@@ -280,4 +278,21 @@ val localPluginPackages by tasks.registering {
         }
         println("Optional plugin packages assembled: ${root.absolutePath}")
     }
+}
+
+registerPluginPackages(
+    "localPluginPackages",
+    layout.projectDirectory.dir("release/plugin-packages/$version").asFile,
+).configure {
+    group = "release"
+    description = "Builds optional installable plugin directories under release/plugin-packages/."
+}
+
+// A running backend may keep its release JARs open for the entire test run.
+registerPluginPackages(
+    "testPluginPackages",
+    layout.buildDirectory.dir("test-plugin-packages/$version").get().asFile,
+).configure {
+    group = "verification"
+    description = "Assembles installable plugins for the core integration tests."
 }

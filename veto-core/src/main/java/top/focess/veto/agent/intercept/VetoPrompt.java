@@ -1,5 +1,6 @@
 package top.focess.veto.agent.intercept;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.NonNull;
@@ -36,7 +37,17 @@ public record VetoPrompt(
         long seq) {
     /** Compact constructor: defensive copies + null-safe args. */
     public VetoPrompt {
-        options = List.copyOf(options);
-        args = Map.copyOf(args);
+        options = HitlRegistry.offeredOptions(options, danger);
+        args = scenario == VetoScenario.CREDENTIAL_IMPORT ? coordinates(args) : Map.copyOf(args);
+    }
+
+    /** The only data that an import prompt may carry over either transport. */
+    static @NonNull Map<@NonNull String, Object> coordinates(@NonNull Map<String, Object> input) {
+        Map<@NonNull String, Object> safe = new LinkedHashMap<>();
+        for (var field : List.of("startLine", "endLine", "startColumn", "endColumn")) {
+            if (input.get(field) instanceof Integer position && position > 0)
+                safe.put(field, position);
+        }
+        return Map.copyOf(safe);
     }
 }

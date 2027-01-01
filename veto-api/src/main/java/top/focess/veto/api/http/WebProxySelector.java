@@ -1,4 +1,4 @@
-package top.focess.veto.agent.web;
+package top.focess.veto.api.http;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -32,11 +32,8 @@ public final class WebProxySelector extends ProxySelector {
     }
 
     /** Returns the environment selector, or null when no proxy variable is configured. */
-    public static ProxySelector fromEnvironment() {
-        return fromEnvironment(System.getenv());
-    }
-
-    static ProxySelector fromEnvironment(@NonNull Map<String, String> environment) {
+    public static ProxySelector fromEnvironment(
+            @NonNull Map<@NonNull String, @NonNull String> environment) {
         Proxy http = parseProxy(value(environment, "HTTP_PROXY"));
         Proxy https = parseProxy(value(environment, "HTTPS_PROXY"));
         Proxy all = parseProxy(value(environment, "ALL_PROXY"));
@@ -98,7 +95,8 @@ public final class WebProxySelector extends ProxySelector {
         return false;
     }
 
-    private static String value(@NonNull Map<String, String> environment, @NonNull String name) {
+    private static String value(
+            @NonNull Map<@NonNull String, @NonNull String> environment, @NonNull String name) {
         String value = environment.get(name);
         return value != null ? value : environment.get(name.toLowerCase(Locale.ROOT));
     }
@@ -128,7 +126,7 @@ public final class WebProxySelector extends ProxySelector {
         if (value == null || value.isBlank()) {
             return List.of();
         }
-        List<String> entries = new ArrayList<>();
+        List<@NonNull String> entries = new ArrayList<>();
         for (String entry : value.split(",")) {
             String normalized = entry.strip().toLowerCase(Locale.ROOT);
             if (!normalized.isEmpty()) {

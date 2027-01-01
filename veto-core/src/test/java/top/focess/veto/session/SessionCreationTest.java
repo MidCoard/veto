@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -22,7 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import top.focess.command.CommandManager;
@@ -36,6 +39,7 @@ import top.focess.veto.agent.screening.DeployerPolicy;
 import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSet;
 import top.focess.veto.agent.screening.ProtectedSetResolver;
+import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.agent.workspace.WorkspaceAdmissionPolicy;
 import top.focess.veto.api.llm.ProviderType;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
@@ -53,6 +57,7 @@ import top.focess.veto.model.SessionEntity;
 import top.focess.veto.model.SessionRepository;
 import top.focess.veto.model.tier.ModelBinding;
 import top.focess.veto.model.tier.ModelTierRegistry;
+import top.focess.veto.security.HostPathInput;
 import top.focess.veto.vault.TestUsers;
 import top.focess.veto.vault.UserRegistry;
 
@@ -66,12 +71,13 @@ class SessionCreationTest {
     private final @NonNull DeployerPolicyConfiguration configuration =
             new DeployerPolicyConfiguration();
     private final @NonNull ProtectedSetResolver protectedSets = mock();
+    private final @NonNull AgentService agentService = mock();
     private final @NonNull SessionService service =
             new SessionService(
                     sessions,
                     agents,
                     patterns,
-                    mock(AgentService.class),
+                    agentService,
                     mock(SessionAgentRegistry.class),
                     mock(SessionHistoryLoader.class),
                     tiers,
@@ -82,7 +88,7 @@ class SessionCreationTest {
                     mock(EventManager.class),
                     mock(PluginDataCleanup.class),
                     mock(RequestContinuationStore.class),
-                    TestAgentSessions.create(sessions, mock(AgentService.class)));
+                    TestAgentSessions.create(sessions, agentService));
 
     @Test
     void tenantFilesystemFailureDoesNotRevealHostMapping(@TempDir @NonNull Path base)
@@ -107,7 +113,7 @@ class SessionCreationTest {
 
     @BeforeEach
     void persistence() {
-        when(sessions.claimedRootsExcept(any(UUID.class))).thenCallRealMethod();
+        when(agentService.workspace()).thenReturn(Workspace.fromConfig("", "", "REAL"));
         when(patterns.findByNameAndUserId(eq("coder"), any(UUID.class)))
                 .thenAnswer(
                         call ->
@@ -130,11 +136,10 @@ class SessionCreationTest {
     void directoryCreationRejectsOtherUserIdsClaimAndUnsafeNames(@TempDir @NonNull Path tempDir)
             throws IOException {
         var occupied = tempDir.resolve("occupied");
-        when(sessions.findByUserIdNot(TestUsers.ALICE))
-                .thenReturn(
-                        List.of(new SessionEntity(TestUsers.BOB, "existing", occupied.toString())));
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE))
+                .thenReturn(List.of(occupied.toString()));
         assertThrows(
-                IllegalArgumentException.class,
+                SecurityException.class,
                 () -> service.createWorkspaceDirectory(TestUsers.ALICE, tempDir, "occupied"));
         assertThrows(
                 IllegalArgumentException.class,
@@ -149,11 +154,8 @@ class SessionCreationTest {
     @Test
     void anotherUserIdCannotClaimEqualParentOrChildRoots(@TempDir @NonNull Path tempDir) {
         var existingRoot = tempDir.resolve("occupied");
-        when(sessions.findByUserIdNot(TestUsers.ALICE))
-                .thenReturn(
-                        List.of(
-                                new SessionEntity(
-                                        TestUsers.BOB, "existing", existingRoot.toString())));
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE))
+                .thenReturn(List.of(existingRoot.toString()));
         for (var root : List.of(existingRoot, tempDir, existingRoot.resolve("child"))) {
             assertThrows(
                     IllegalArgumentException.class,
@@ -176,7 +178,7 @@ class SessionCreationTest {
         assertTrue(Files.isDirectory(root));
         assertEquals(List.of(), second.getPluginBindings());
         verify(plugins, times(2)).selection(List.of());
-        verify(sessions, times(2)).findByUserIdNot(TestUsers.ALICE);
+        verify(sessions, times(2)).findMountedWorkspaceBindingsExcept(TestUsers.ALICE);
     }
 
     @Test
@@ -195,8 +197,35 @@ class SessionCreationTest {
     }
 
     @Test
-    void symlinkAliasCannotBypassAnotherUserIdsClaim(@TempDir @NonNull Path tempDir)
-            throws Exception {
+    void failedAgentSaveRemovesOnlyNewEmptyDirectories(@TempDir @NonNull Path base) {
+        var root = base.resolve("new-parent").resolve("project");
+        when(agents.save(any(AgentEntity.class))).thenThrow(new IllegalStateException("failed"));
+
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        service.createSession(
+                                TestUsers.ALICE, "coder", null, List.of(root.toString())));
+
+        assertTrue(Files.isDirectory(base));
+        assertFalse(Files.exists(base.resolve("new-parent")));
+    }
+
+    @Test
+    void malformedPersistedRootDoesNotHideValidClaim(@TempDir @NonNull Path base) {
+        var claimed = base.resolve("claimed");
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE))
+                .thenReturn(List.of("relative/path," + claimed));
+
+        assertEquals(
+                List.of(HostPathInput.canonicalForCreation(claimed, "workspace")),
+                service.claimedWorkspaceRootsExcept(TestUsers.ALICE));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void symlinkAliasCannotBypassAnotherUserIdsClaim(
+            boolean defaultBinding, @TempDir @NonNull Path tempDir) throws Exception {
         var existingRoot = Files.createDirectory(tempDir.resolve("occupied"));
         var alias = tempDir.resolve("alias");
         try {
@@ -205,31 +234,59 @@ class SessionCreationTest {
             Assumptions.assumeTrue(
                     false, "host does not permit directory symlinks: " + e.getMessage());
         }
-        when(sessions.findByUserIdNot(TestUsers.ALICE))
-                .thenReturn(
-                        List.of(
-                                new SessionEntity(
-                                        TestUsers.BOB, "existing", existingRoot.toString())));
+        String roots = existingRoot.toString();
+        Path target = alias;
+        if (defaultBinding) {
+            when(agentService.workspace())
+                    .thenReturn(Workspace.fromConfig(alias.toString(), "", "REAL"));
+            roots = null;
+            target = existingRoot;
+        }
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE))
+                .thenReturn(Collections.singletonList(roots));
+        String child = target.resolve("child").toString();
         assertThrows(
                 IllegalArgumentException.class,
-                () ->
-                        service.createSession(
-                                TestUsers.ALICE,
-                                "coder",
-                                null,
-                                List.of(alias.resolve("child").toString())));
+                () -> service.createSession(TestUsers.ALICE, "coder", null, List.of(child)));
         assertFalse(Files.exists(existingRoot.resolve("child")));
         verify(sessions, never()).save(any(SessionEntity.class));
     }
 
-    @Test
-    void unspecifiedPersistedRootReservesBackendWorkingDirectory() {
-        when(sessions.findByUserIdNot(TestUsers.ALICE))
-                .thenReturn(List.of(new SessionEntity(TestUsers.BOB, "existing")));
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {" \t "})
+    void legacyBindingReservesTheConfiguredDefaultRoots(
+            String storedRoots, @TempDir @NonNull Path tempDir) throws IOException {
+        var first = Files.createDirectory(tempDir.resolve("first")).toRealPath();
+        var second = Files.createDirectory(tempDir.resolve("second")).toRealPath();
+        when(agentService.workspace())
+                .thenReturn(Workspace.fromConfig("", first + "," + second, "REAL"));
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE))
+                .thenReturn(Collections.singletonList(storedRoots));
+
+        assertEquals(List.of(first, second), service.claimedWorkspaceRootsExcept(TestUsers.ALICE));
+        var child = second.resolve("child");
         assertThrows(
                 IllegalArgumentException.class,
-                () -> service.createSession(TestUsers.ALICE, "coder"));
+                () ->
+                        service.createSession(
+                                TestUsers.ALICE, "coder", null, List.of(child.toString())));
+        assertThrows(
+                SecurityException.class,
+                () -> service.createWorkspaceDirectory(TestUsers.ALICE, second, "child"));
+        assertFalse(Files.exists(child));
         verify(sessions, never()).save(any(SessionEntity.class));
+    }
+
+    @Test
+    void emptyBindingDoesNotClaimTheConfiguredDefault(@TempDir @NonNull Path tempDir) {
+        when(agentService.workspace())
+                .thenReturn(Workspace.fromConfig(tempDir.toString(), "", "REAL"));
+        when(sessions.findMountedWorkspaceBindingsExcept(TestUsers.ALICE)).thenReturn(List.of(""));
+
+        var child = tempDir.resolve("child");
+        service.createSession(TestUsers.ALICE, "coder", null, List.of(child.toString()));
+        assertTrue(Files.isDirectory(child));
     }
 
     @Test
@@ -266,7 +323,7 @@ class SessionCreationTest {
         var terminalService = spy(service);
         doReturn(Optional.of(new LlmConfig(ProviderType.DEEPSEEK, "model", "profile")))
                 .when(terminalService)
-                .activate("term-1", "terminal", TestUsers.ALICE, cwd);
+                .activate(eq("term-1"), any(UUID.class), eq(TestUsers.ALICE), eq(cwd));
         VetoCommandSender sender = mock(VetoCommandSender.class);
         when(sender.hasPermission(any(CommandPermission.class))).thenReturn(true);
         when(sender.isLoggedIn()).thenReturn(true);
@@ -291,14 +348,13 @@ class SessionCreationTest {
                         0,
                         ToolResultPresentationMode.BASIC,
                         List.of());
-        verify(sessions, times(2))
-                .save(
-                        argThat(
-                                created ->
-                                        created != null
-                                                && cwd.equals(created.getWorkspaceRoots())
-                                                && TestUsers.ALICE.equals(created.getUserId())));
-        verify(terminalService).activate("term-1", "terminal", TestUsers.ALICE, cwd);
+        var created = ArgumentCaptor.forClass(SessionEntity.class);
+        verify(sessions, times(2)).save(created.capture());
+        var saved = created.getValue();
+        assertEquals(cwd, saved.getWorkspaceRoots());
+        assertEquals(TestUsers.ALICE, saved.getUserId());
+        verify(terminalService)
+                .activate("term-1", UUID.fromString(saved.getId()), TestUsers.ALICE, cwd);
 
         when(sender.cwd())
                 .thenReturn(Files.createDirectories(base.resolve("bob/project")).toString());
@@ -315,13 +371,13 @@ class SessionCreationTest {
             throws Exception {
         var root = tempDir.resolve("project");
         var persisted = new AtomicReference<SessionEntity>();
-        when(sessions.findByUserIdNot(any(UUID.class)))
+        when(sessions.findMountedWorkspaceBindingsExcept(any(UUID.class)))
                 .thenAnswer(
                         call -> {
                             var claim = persisted.get();
                             return claim == null || claim.getUserId().equals(call.getArgument(0))
                                     ? List.of()
-                                    : List.of(claim);
+                                    : Collections.singletonList(claim.getWorkspaceRoots());
                         });
         var secondValidated = new CountDownLatch(1);
         when(tiers.resolve(eq(TestUsers.BOB), any()))

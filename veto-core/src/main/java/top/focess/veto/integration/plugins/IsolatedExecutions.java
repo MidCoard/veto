@@ -186,11 +186,13 @@ public final class IsolatedExecutions {
         scope.checkTools = tools::check;
         PRIVATE_CONTEXTS.put(scope.id(), scope);
         try {
-            var engine = ToolEngineImpl.isolated(mapper, tools.tools(), sessionPlugins, events);
-            if (engine.getActiveTools(null).stream()
-                    .anyMatch(tool -> tool.capability() != parent.executionPermit().capability()))
-                throw new SecurityException(
-                        "Private tool capability exceeds its parent invocation");
+            var engine =
+                    ToolEngineImpl.isolated(
+                            mapper,
+                            tools.tools(),
+                            sessionPlugins,
+                            events,
+                            parent.executionPermit().capability());
             scope.privateTools =
                     engine.getActiveTools(null).stream()
                             .map(tool -> tool.name())

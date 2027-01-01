@@ -1,18 +1,19 @@
 package top.focess.veto.builtin.process;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import org.jspecify.annotations.NonNull;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.Scope;
@@ -24,49 +25,84 @@ import top.focess.veto.builtin.process.BackgroundTasks.ExitCause;
 /**
  * Builtin owns process-to-monitor interpretation, retries and frontend task publications.
  *
- * <p>Process workers, lifecycle events and the retry scheduler share this object's monitor. It
- * serializes revocation markers, instance tracking and pending observation delivery, including
- * observer and host callbacks. PendingTaskObservation observations use an ordinary map guarded by
- * that monitor. Callbacks must not wait for task workers whose notifications need this monitor;
- * retry shutdown does not join a worker while holding it.
+ * <p>Per-user notification locks keep revocation, observation and publication ordered. Storage and
+ * host calls for one user cannot hold the scheduler lifecycle monitor or delay unrelated users,
+ * apart from users that share the same lock. Callbacks must not wait for task workers whose
+ * notifications need the same lock.
  */
 public final class TaskEvents implements BackgroundTasks.TaskObserver, AutoCloseable {
+    private static final @NonNull Logger log =
+            LoggerFactory.getLogger("top.focess.veto.builtin.process.TaskEvents");
 
     private final @NonNull PluginHost host;
     private final @NonNull ProcessObserver observer;
     private final @NonNull ObjectMapper mapper = new ObjectMapper();
-    private final @NonNull Map<UUID, PendingTaskObservation> pending = new HashMap<>();
+    private final @NonNull List<@NonNull Object> userLocks =
+            IntStream.range(0, 64).mapToObj(index -> new Object()).toList();
+    private final @NonNull Map<UUID, PendingTaskObservation> pending = new ConcurrentHashMap<>();
     private ScheduledExecutorService scheduler;
-    private boolean closed;
-    private final @NonNull Set<Scope.UserScope> loggedOutUsers = new HashSet<>();
-    private final @NonNull Set<Scope.SessionScope> deletedSessions = new HashSet<>();
-    private final @NonNull Map<UUID, TaskInstanceState> instances = new LinkedHashMap<>();
+    private volatile boolean closed;
+    private final @NonNull Set<Scope.UserScope> loggedOutUsers = ConcurrentHashMap.newKeySet();
+    private final @NonNull Set<Scope.SessionScope> deletedSessions = ConcurrentHashMap.newKeySet();
+    private final @NonNull Map<UUID, TaskInstanceState> instances = new ConcurrentHashMap<>();
+
+    private @NonNull Object userLock(@NonNull UUID userId) {
+        return userLocks.get(Math.floorMod(userId.hashCode(), userLocks.size()));
+    }
 
     /** Allows new task notifications after a successful signup or login. */
-    public synchronized void userAuthenticated(Scope.@NonNull UserScope scope) {
-        loggedOutUsers.remove(scope);
+    public void userAuthenticated(Scope.@NonNull UserScope scope) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            loggedOutUsers.remove(scope);
+        }
     }
 
     /** Drops pending notifications when a user logs out. */
-    public synchronized void userLogout(Scope.@NonNull UserScope scope) {
-        loggedOutUsers.add(scope);
-        pending.values().removeIf(value -> value.scope().userScope().equals(scope));
+    public void userLogout(Scope.@NonNull UserScope scope) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            loggedOutUsers.add(scope);
+            pending.values().removeIf(value -> value.scope().userScope().equals(scope));
+        }
     }
 
     /** Drops pending notifications for a deleted session. */
-    public synchronized void sessionDeleted(Scope.@NonNull SessionScope scope) {
-        deletedSessions.add(scope);
-        pending.values().removeIf(value -> value.scope().sessionScope().equals(scope));
+    public void sessionDeleted(Scope.@NonNull SessionScope scope) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            deletedSessions.add(scope);
+            pending.values().removeIf(value -> value.scope().sessionScope().equals(scope));
+        }
+    }
+
+    void sessionStopped(Scope.@NonNull SessionScope scope) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            deletedSessions.remove(scope);
+        }
     }
 
     /** Marks the agent's instances closed and drops their pending notifications. */
-    public synchronized void agentTerminated(Scope.@NonNull AgentScope scope) {
-        instances.replaceAll(
-                (id, instance) ->
-                        instance.scope().equals(scope)
-                                ? new TaskInstanceState(scope, Change.REMOVED)
-                                : instance);
-        pending.values().removeIf(value -> value.scope().equals(scope));
+    public void agentTerminated(Scope.@NonNull AgentScope scope) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            instances.forEach(
+                    (id, instance) -> {
+                        if (instance.scope().equals(scope))
+                            instances.replace(
+                                    id, instance, new TaskInstanceState(scope, Change.REMOVED));
+                    });
+            pending.values().removeIf(value -> value.scope().equals(scope));
+        }
+    }
+
+    @Override
+    public void retired(Scope.@NonNull AgentScope scope, @NonNull UUID id) {
+        synchronized (userLock(scope.userId())) {
+            if (closed) return;
+            instances.remove(id);
+        }
     }
 
     private boolean revoked(Scope.@NonNull AgentScope scope) {
@@ -91,7 +127,17 @@ public final class TaskEvents implements BackgroundTasks.TaskObserver, AutoClose
     }
 
     @Override
-    public synchronized void changed(
+    public void changed(
+            Scope.@NonNull AgentScope scope,
+            @NonNull TaskInfo info,
+            @NonNull ExitCause cause,
+            @NonNull Change change) {
+        synchronized (userLock(scope.userId())) {
+            changedForUser(scope, info, cause, change);
+        }
+    }
+
+    private void changedForUser(
             Scope.@NonNull AgentScope scope,
             @NonNull TaskInfo info,
             @NonNull ExitCause cause,
@@ -128,16 +174,17 @@ public final class TaskEvents implements BackgroundTasks.TaskObserver, AutoClose
                     "task_" + change.name().toLowerCase(Locale.ROOT),
                     new JsonValue.ObjectValue(facts));
         } catch (RuntimeException error) {
-            LoggerFactory.getLogger(TaskEvents.class)
-                    .debug(
-                            "Process event transport unavailable: {}",
-                            error.getClass().getSimpleName());
+            log.debug("Process event transport unavailable: {}", error.getClass().getSimpleName());
         }
     }
 
-    synchronized void retry() {
-        if (closed) return;
-        for (UUID id : List.copyOf(pending.keySet())) flush(id);
+    void retry() {
+        pending.forEach(
+                (id, observation) -> {
+                    synchronized (userLock(observation.scope().userId())) {
+                        if (!closed) flush(id);
+                    }
+                });
     }
 
     private void flush(@NonNull UUID id) {
@@ -147,22 +194,33 @@ public final class TaskEvents implements BackgroundTasks.TaskObserver, AutoClose
             observer.changed(value.scope().userId(), value.task(), value.cause().name());
             pending.remove(id, value);
         } catch (RuntimeException failure) {
-            LoggerFactory.getLogger(TaskEvents.class)
-                    .debug(
-                            "Process observation awaits persistence retry: {}",
-                            failure.getClass().getSimpleName());
+            log.debug(
+                    "Process observation awaits persistence retry: {}",
+                    failure.getClass().getSimpleName());
         }
     }
 
     @Override
-    public synchronized void close() {
-        closed = true;
-        var timer = scheduler;
-        if (timer != null) timer.shutdownNow();
+    @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter") // Shared user lock
+    public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            var timer = scheduler;
+            if (timer != null) timer.shutdownNow();
+        }
+        for (Object lock : userLocks) {
+            synchronized (lock) {
+                // Allow any delivery that was already admitted to finish before clearing state.
+            }
+        }
         pending.clear();
+        instances.clear();
+        deletedSessions.clear();
+        loggedOutUsers.clear();
     }
 
-    /** Completed process observation awaiting delivery under the TaskEvents monitor. */
+    /** Completed process observation awaiting delivery under the owning user's lock. */
     private record PendingTaskObservation(
             Scope.@NonNull AgentScope scope, @NonNull TaskInfo task, @NonNull ExitCause cause) {}
 

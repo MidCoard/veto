@@ -51,6 +51,6 @@ final class LocalLlmProvider implements LlmProvider {
         var context = request.options().contextWindowTokens();
         String endpoint = runtime.get().endpoint(path, context == null ? 4096 : context);
         var transport = new ResolvedRequest(request.request(), endpoint, "local");
-        return clients.openAi(endpoint, "local", true, "Local").complete(transport);
+        return clients.completeLocal(endpoint, transport);
     }
 }

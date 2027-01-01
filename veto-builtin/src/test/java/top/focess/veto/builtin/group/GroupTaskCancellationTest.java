@@ -7,6 +7,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 
@@ -83,6 +86,61 @@ class GroupTaskCancellationTest {
         orchestrator.tick(group.groupId());
         assertEquals(DagNode.NodeState.CANCEL_REQUESTED, node(group.groupId(), "first").state());
         assertTrue(GroupTestHost.required(registry.get(group.groupId())).isActive());
+    }
+
+    @Test
+    void slowCancellationDoesNotDelayOrOverwriteAnotherMatesCancellation() throws Exception {
+        var id = setup().groupId();
+        orchestrator.tick(id);
+        String first = GroupTestHost.required(node(id, "first").dispatchId());
+        String other = GroupTestHost.required(node(id, "sibling").dispatchId());
+        var waiting = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var timeout = Duration.ofSeconds(2);
+        when(spawner.cancelDispatch(id, "mate", first, timeout))
+                .thenAnswer(
+                        call -> {
+                            waiting.countDown();
+                            return release.await(5, TimeUnit.SECONDS);
+                        });
+        when(spawner.cancelDispatch(id, "other", other, timeout)).thenReturn(true);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var slow = executor.submit(() -> orchestrator.cancelTask(id, "first", spawner));
+            try {
+                assertTrue(waiting.await(2, TimeUnit.SECONDS));
+                assertEquals(DagNode.NodeState.CANCEL_REQUESTED, node(id, "first").state());
+                var sibling =
+                        executor.submit(() -> orchestrator.cancelTask(id, "sibling", spawner));
+                assertInstanceOf(NodeEdit.Applied.class, sibling.get(2, TimeUnit.SECONDS));
+                assertEquals(DagNode.NodeState.CANCELLED, node(id, "sibling").state());
+                assertFalse(slow.isDone());
+            } finally {
+                release.countDown();
+            }
+            assertInstanceOf(NodeEdit.Applied.class, slow.get(2, TimeUnit.SECONDS));
+        }
+        verify(spawner).cancelDispatch(id, "mate", first, timeout);
+        verify(spawner).cancelDispatch(id, "other", other, timeout);
+        verifyNoMoreInteractions(spawner);
+        assertEquals(DagNode.NodeState.CANCELLED, node(id, "first").state());
+        assertEquals(DagNode.NodeState.CANCELLED, node(id, "sibling").state());
+        assertEquals(DagNode.NodeState.PENDING, node(id, "dependent").state());
+    }
+
+    @Test
+    void lateExitCannotRestoreAReleasedGroup() {
+        var id = setup().groupId();
+        orchestrator.tick(id);
+        when(spawner.cancelDispatch(eq(id), eq("mate"), anyString(), any(Duration.class)))
+                .thenAnswer(
+                        call -> {
+                            orchestrator.closeGroup(
+                                    id, () -> assertTrue(registry.releaseRuntime(id)));
+                            return true;
+                        });
+        assertInstanceOf(NodeEdit.Rejected.class, orchestrator.cancelTask(id, "first", spawner));
+        assertNull(registry.get(id));
     }
 
     @Test

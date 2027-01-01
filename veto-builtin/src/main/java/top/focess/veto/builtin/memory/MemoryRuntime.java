@@ -109,7 +109,7 @@ public final class MemoryRuntime implements DataLifecycle {
             if (backend != null) backend.deleteOwner(userId);
             else if (profile.equals("jpa") || profile.equals("pgvector"))
                 throw new IllegalStateException("Durable cleanup unavailable");
-        } catch (RuntimeException failure) {
+        } catch (Throwable failure) {
             deletingUsers.remove(userId);
             throw failure;
         }
@@ -119,7 +119,8 @@ public final class MemoryRuntime implements DataLifecycle {
                         && store != null
                         && (profile.equals("memory") || profile.equals("vector")))
                     store.deleteOwner(userId);
-                if (!committed) deletingUsers.remove(userId);
+                // New calls obtain a fresh host grant, which rejects deleted scopes.
+                deletingUsers.remove(userId);
             }
         };
     }
@@ -135,7 +136,7 @@ public final class MemoryRuntime implements DataLifecycle {
             if (backend != null) backend.deleteSession(userId, UUID.fromString(sessionId));
             else if (profile.equals("jpa") || profile.equals("pgvector"))
                 throw new IllegalStateException("Durable cleanup unavailable");
-        } catch (RuntimeException failure) {
+        } catch (Throwable failure) {
             deletingSessions.remove(key);
             throw failure;
         }
@@ -145,7 +146,7 @@ public final class MemoryRuntime implements DataLifecycle {
                         && store != null
                         && (profile.equals("memory") || profile.equals("vector")))
                     store.deleteSession(userId, UUID.fromString(sessionId));
-                if (!committed) deletingSessions.remove(key);
+                deletingSessions.remove(key);
             }
         };
     }

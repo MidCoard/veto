@@ -5,6 +5,9 @@ import org.jspecify.annotations.NonNull;
 import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
 import top.focess.veto.agent.SessionAgentRegistry;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
+import top.focess.veto.api.agent.tool.DeploymentCapabilities;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.plugin.PluginHost;
 import top.focess.veto.api.plugin.storage.PluginStorage;
 import top.focess.veto.api.process.ProcessHost;
@@ -31,8 +34,13 @@ public final class PluginProcessHosts implements PluginProcessHostFactory {
 
     /** Exposes this factory as a host service so the manager can bind it per plugin. */
     @Bean
-    public @NonNull PluginHostServices processHostServices() {
-        return new PluginHostServices(Map.of(PluginProcessHostFactory.class, this));
+    public @NonNull PluginHostServices processHostServices(
+            @NonNull DeployerPolicyConfiguration configuration) {
+        var policy = configuration.capabilities();
+        if (!policy.allows(ToolCapability.PROCESS_EXECUTION))
+            return new PluginHostServices(Map.of(DeploymentCapabilities.class, policy));
+        return new PluginHostServices(
+                Map.of(DeploymentCapabilities.class, policy, PluginProcessHostFactory.class, this));
     }
 
     /** Returns the process host for one plugin activation and its scoped storage. */

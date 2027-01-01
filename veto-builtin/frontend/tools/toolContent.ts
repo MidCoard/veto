@@ -384,12 +384,17 @@ export function toolSummary(toolName: string, args: Record<string, unknown> | un
       return pickString(args, 'memoryId');
     case 'create_group':
       return excerpt(pickString(args, 'task'));
-    case 'create_node': {
-      const id = pickString(args, 'nodeId');
-      const description = excerpt(pickString(args, 'description'));
-      if (id !== '' && description !== '') return `${id} — ${description}`;
-      return id !== '' ? id : description;
+    case 'create_task':
+    case 'create_mate': {
+      const task = toolName === 'create_task';
+      const id = pickString(args, task ? 'taskId' : 'name');
+      const details = excerpt(pickString(args, task ? 'description' : 'responsibility'));
+      return [id, details].filter(Boolean).join(' — ');
     }
+    case 'cancel_group_task':
+      return pickString(args, 'taskId');
+    case 'remove_mate':
+      return pickString(args, 'mateId');
     case 'remove_node':
       return pickString(args, 'nodeId');
     case 'post_message': {
@@ -410,7 +415,10 @@ export const MEMORY_TOOLS = ['write_memory', 'recall_memory', 'forget_memory'];
 /** Group/DAG delegation tools render as delegation cards. */
 export const GROUP_TOOLS = [
   'create_group',
-  'create_node',
+  'create_mate',
+  'create_task',
+  'cancel_group_task',
+  'remove_mate',
   'remove_node',
   'post_message',
   'disband_group',

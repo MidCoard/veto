@@ -171,7 +171,7 @@ tasks.named<JavaCompile>("compileJava") {
 spotless {
     java {
         googleJavaFormat("1.28.0").aosp()
-        target("src/main/java/**/*.java", "src/test/java/**/*.java")
+        target("src/main/java/**/*.java", "src/test/java/**/*.java", "src/sft/java/**/*.java")
         removeUnusedImports()
         trimTrailingWhitespace()
         endWithNewline()
@@ -216,16 +216,12 @@ tasks.withType<Test> {
 }
 
 tasks.named<Test>("test") {
-    dependsOn(rootProject.tasks.named("localPluginPackages"))
-    val pluginPackages =
-        rootProject.layout.projectDirectory
-            .dir("release/plugin-packages/${project.version}")
-            .asFile
-            .absolutePath
-    systemProperty(
-        "veto.test.plugin-packages",
-        pluginPackages,
-    )
+    dependsOn(rootProject.tasks.named("testPluginPackages"))
+    val pluginDirectory =
+        rootProject.layout.buildDirectory.dir("test-plugin-packages/${project.version}")
+    inputs.dir(pluginDirectory)
+    val pluginPackages = pluginDirectory.get().asFile.absolutePath
+    systemProperty("veto.test.plugin-packages", pluginPackages)
     systemProperty("veto.plugins.directory", pluginPackages)
     exclude("**/ZeroPluginBootTest.class")
 }
@@ -244,6 +240,34 @@ val zeroPluginTest by tasks.registering(Test::class) {
 tasks.check { dependsOn(zeroPluginTest) }
 
 // Offline tooling only; never included in runtimeClasspath or a plugin package.
+val sft by sourceSets.creating {
+    compileClasspath += sourceSets.main.get().output + sourceSets.main.get().compileClasspath
+    runtimeClasspath += sourceSets.main.get().output
+}
+configurations[sft.implementationConfigurationName].extendsFrom(configurations.implementation.get())
+sourceSets.test {
+    compileClasspath += sft.output
+    runtimeClasspath += sft.output
+}
+tasks.register<JavaExec>("screeningSft") {
+    group = "model preparation"
+    description = "Export screening annotations through the production prompt compiler."
+    classpath = sft.runtimeClasspath
+    mainClass.set("top.focess.veto.agent.screening.ScreeningSftTool")
+    workingDir(rootProject.projectDir)
+    maxHeapSize = "512m"
+    inputs.file(providers.gradleProperty("screeningSftInput").map { rootProject.file(it) })
+    outputs.file(providers.gradleProperty("screeningSftOutput").map { rootProject.file(it) })
+    val scratch = rootProject.file("work/tmp/core-screening-sft")
+    systemProperty("java.io.tmpdir", scratch.absolutePath)
+    doFirst {
+        scratch.mkdirs()
+        args(providers.gradleProperty("screeningSftInput").get(),
+            providers.gradleProperty("screeningSftOutput").get())
+    }
+}
+tasks.check { dependsOn(sft.classesTaskName) }
+
 val modelTraining by configurations.creating
 dependencies { add(modelTraining.name, project(":veto-training")) }
 tasks.register<JavaExec>("trainModel") {

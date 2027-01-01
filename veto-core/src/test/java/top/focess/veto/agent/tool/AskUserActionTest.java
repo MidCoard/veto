@@ -27,6 +27,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolErrorCode;
 import top.focess.veto.api.agent.tool.ToolResult;
@@ -85,7 +86,8 @@ class AskUserActionTest {
                             List.of(),
                             spring,
                             fixture.selected,
-                            Mockito.mock(EventManager.class));
+                            Mockito.mock(EventManager.class),
+                            new DeployerPolicyConfiguration());
             engine.init();
             ToolDefinition definition =
                     Nullness.requireNonNull(engine.resolveDefinition("ask_user"));
@@ -151,7 +153,9 @@ class AskUserActionTest {
                         fixture.pendingCount(),
                         "Tool engine must publish a batch before HTTP submission");
                 mvc.perform(
-                                post("/api/sessions/session/plugin-frontend/actions")
+                                post(
+                                                "/api/sessions/{sessionId}/plugin-frontend/actions",
+                                                fixture.session.getId())
                                         .contentType(MediaType.APPLICATION_JSON)
                                         .content(
                                                 mapper.writeValueAsString(
@@ -174,7 +178,9 @@ class AskUserActionTest {
                     closed.get(3, TimeUnit.SECONDS);
                 } else if (cancel) {
                     mvc.perform(
-                                    post("/api/sessions/session/plugin-frontend/actions")
+                                    post(
+                                                    "/api/sessions/{sessionId}/plugin-frontend/actions",
+                                                    fixture.session.getId())
                                             .contentType(MediaType.APPLICATION_JSON)
                                             .content(
                                                     mapper.writeValueAsString(
@@ -189,7 +195,9 @@ class AskUserActionTest {
                         answers.put(
                                 "question_" + i, i == 9 ? "Custom answer" : "First (Recommended)");
                     mvc.perform(
-                                    post("/api/sessions/session/plugin-frontend/actions")
+                                    post(
+                                                    "/api/sessions/{sessionId}/plugin-frontend/actions",
+                                                    fixture.session.getId())
                                             .contentType(MediaType.APPLICATION_JSON)
                                             .content(
                                                     mapper.writeValueAsString(
@@ -221,7 +229,9 @@ class AskUserActionTest {
                 assertEquals(0, fixture.pendingCount());
                 if (!stop)
                     mvc.perform(
-                                    post("/api/sessions/session/plugin-frontend/actions")
+                                    post(
+                                                    "/api/sessions/{sessionId}/plugin-frontend/actions",
+                                                    fixture.session.getId())
                                             .contentType(MediaType.APPLICATION_JSON)
                                             .content(
                                                     mapper.writeValueAsString(

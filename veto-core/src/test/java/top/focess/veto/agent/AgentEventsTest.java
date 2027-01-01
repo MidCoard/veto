@@ -78,6 +78,7 @@ class AgentEventsTest {
         assertEquals(Danger.DANGEROUS, frame.danger());
         assertEquals(Relevance.LOW, frame.relevance());
         assertEquals(42, frame.seq());
+        assertEquals(List.of("EXEC_DECLINE", "DECLINE_AND_CONTINUE"), frame.options());
     }
 
     @Test

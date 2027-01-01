@@ -41,9 +41,6 @@ final class ModelResponseValidation {
                                     + call.toolName()
                                     + "' is not in this turn's tool catalog");
         }
-        var message = response.message();
-        if (calls == null && (message == null || message.isBlank()))
-            throw new ModelSchemaException("message required (no native tool calls to execute)");
     }
 
     void validateLocalCallArguments(@NonNull VetoResponse response) {
@@ -69,10 +66,13 @@ final class ModelResponseValidation {
 
     void validateResponseMode(@NonNull VetoResponse checked, @NonNull VetoRequest request) {
         var calls = checked.calls();
+        var message = checked.message();
+        if (calls == null && (message == null || message.isBlank() && !request.allowsEmptyStop()))
+            throw new ModelSchemaException("message required (no native tool calls to execute)");
         request.responseContract()
                 .validate(
                         request,
-                        checked.message(),
+                        message,
                         calls == null
                                 ? List.of()
                                 : calls.stream().map(ToolCall::toolName).toList());

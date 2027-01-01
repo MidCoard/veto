@@ -40,7 +40,6 @@ public class PgvectorMemoryStore implements MemoryStore {
 
     private final @NonNull EntityManager em;
     private final @NonNull Embedder embedder;
-    private volatile boolean provisioned = false;
 
     /** Creates a store persisting memories in the pgvector table via native SQL. */
     public PgvectorMemoryStore(@NonNull EntityManager em, @NonNull Embedder embedder) {
@@ -75,7 +74,6 @@ public class PgvectorMemoryStore implements MemoryStore {
                                     + TABLE
                                     + " USING hnsw (embedding vector_cosine_ops)")
                     .executeUpdate();
-            provisioned = true;
             log.info("PgvectorMemoryStore: provisioned table {}", TABLE);
         } catch (PersistenceException e) {
             // pgvector not installed / not Postgres — the store is opted-in via config, so the
@@ -92,7 +90,6 @@ public class PgvectorMemoryStore implements MemoryStore {
     @Override
     public @NonNull List<ScoredMemory> search(@NonNull MemoryQuery query) {
         String q = vecToString(embedder.embed(query.queryText()));
-        // Over-fetch to absorb the post-filters (session/project) before trimming to topK.
         int limit = query.topK();
         var nativeQuery =
                 em.createNativeQuery(

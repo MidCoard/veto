@@ -100,9 +100,7 @@ public final class ScriptPluginLoader implements PluginLoader<ScriptPlugin> {
                             digest,
                             descriptors,
                             snapshot,
-                            node,
                             executable,
-                            millis,
                             host == null ? new ScriptHost(node, millis) : host,
                             host == null);
             plugin.setDisplayName(name);

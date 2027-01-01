@@ -2,6 +2,8 @@ package top.focess.veto.agent.intercept;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -12,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import top.focess.veto.agent.tool.ToolDefinition;
+import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.bus.SessionActions;
 
@@ -36,7 +39,11 @@ class HitlRegistryTest {
         var call = new ToolCall("run_command", Map.of("command", "echo hi"), "call");
         var future = registry.register("agent", "call", call, null, E2_OPTIONS, null);
         long seq = registry.sequence("agent", "call");
-        assertEquals(seq, registry.pendingFor("agent").getFirst().seq());
+        var snapshot = registry.pendingFor("agent").getFirst();
+        assertEquals(seq, snapshot.seq());
+        assertEquals(
+                List.of("ACCEPT_COMMAND", "EXEC_DECLINE", "DECLINE_AND_CONTINUE"),
+                snapshot.options());
         assertFalse(registry.resolveReply("agent", "call", "ACCEPT_COMMAND", seq + 1));
         assertFalse(future.isDone());
         assertTrue(registry.resolveReply("agent", "call", "EXEC_DECLINE", seq));
@@ -50,6 +57,18 @@ class HitlRegistryTest {
     }
 
     @Test
+    void criticalHoldRejectsEvenTheOrdinaryContinueChoice() throws Exception {
+        var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
+        var future = registry.register("agent", "call", call(), null, E2_OPTIONS, Danger.CRITICAL);
+        var snapshot = registry.pendingFor("agent").getFirst();
+        assertEquals(List.of("EXEC_DECLINE"), snapshot.options());
+        assertTrue(registry.resolveReply("agent", "call", "DECLINE_AND_CONTINUE", snapshot.seq()));
+        var result = future.get(1, TimeUnit.SECONDS);
+        assertEquals(VetoOption.EXEC_DECLINE, result.option());
+        assertEquals(InterceptResolution.Source.INVALID_RESPONSE, result.source());
+    }
+
+    @Test
     void sessionDeclineIncludesAllBoundAgentsAndExcludesOtherSessions() throws Exception {
         var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         var session = UUID.randomUUID();
@@ -60,7 +79,9 @@ class HitlRegistryTest {
         var child = registry.register("child", "call", call(), null, E2_OPTIONS, null);
         var foreign = registry.register("foreign", "call", call(), null, E2_OPTIONS, null);
         assertEquals(2, registry.declineSession(session));
-        assertTrue(primary.get(1, TimeUnit.SECONDS).isRefusal());
+        var refusal = primary.get(1, TimeUnit.SECONDS);
+        assertTrue(refusal.isRefusal());
+        assertEquals(InterceptResolution.Source.CLIENT_RESPONSE, refusal.source());
         assertTrue(child.get(1, TimeUnit.SECONDS).isRefusal());
         assertFalse(foreign.isDone());
         assertEquals(0, registry.declineSession(session));
@@ -132,7 +153,41 @@ class HitlRegistryTest {
     }
 
     @Test
-    void declineAndContinueIsAvailableForEveryPendingCall() throws Exception {
+    void importChoicesAreSequenceBoundAndReconnectNeverShowsSource() {
+        var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
+        var selection =
+                new ToolCall(
+                        "renamed",
+                        Map.of(
+                                "startLine",
+                                1,
+                                "startText",
+                                "synthetic",
+                                "endText",
+                                "synthetic",
+                                "label",
+                                "synthetic"),
+                        "select");
+        var choices = registry.optionsFor(VetoScenario.CREDENTIAL_IMPORT);
+        var future = registry.register("owner", "select", selection, null, choices, null);
+        var snapshot = registry.pendingFor("owner").getFirst();
+        assertEquals(VetoScenario.CREDENTIAL_IMPORT, snapshot.scenario());
+        assertEquals(
+                List.of("SAVE_TEMPORARY", "SAVE_PERMANENT", "DECLINE_IMPORT"), snapshot.options());
+        assertEquals(Map.of("startLine", 1), snapshot.args());
+        assertFalse(registry.resolveReply("owner", "select", "SAVE_PERMANENT", snapshot.seq() + 1));
+        assertFalse(registry.resolveReply("other", "select", "SAVE_PERMANENT", snapshot.seq()));
+        assertFalse(future.isDone());
+        assertTrue(registry.resolveReply("owner", "select", "DECLINE_IMPORT", snapshot.seq()));
+        assertEquals(VetoOption.DECLINE_IMPORT, registry.await("owner", "select").option());
+        registry.register("owner", "select", selection, null, choices, null);
+        assertFalse(registry.resolveReply("owner", "select", "SAVE_PERMANENT", snapshot.seq()));
+        assertTrue(registry.resolveOption("owner", "select", "ACCEPT_GENERIC"));
+        assertTrue(registry.await("owner", "select").isRefusal());
+    }
+
+    @Test
+    void declineAndContinueIsAvailableForOrdinaryCalls() throws Exception {
         HitlRegistry registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
         CompletableFuture<InterceptResolution> future =
                 registry.register("agent-1", "call-continue", call(), null, E2_OPTIONS, null);
@@ -169,5 +224,34 @@ class HitlRegistryTest {
                         "call-7",
                         new InterceptResolution(VetoOption.EXEC_DECLINE, null)),
                 "resolve should return false when no veto is pending");
+    }
+
+    @Test
+    void duplicateRegistrationKeepsTheOriginalWaiter() {
+        var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
+        var original = registry.register("agent", "call");
+        long seq = registry.sequence("agent", "call");
+        assertThrows(IllegalStateException.class, () -> registry.register("agent", "call"));
+        assertEquals(seq, registry.sequence("agent", "call"));
+        assertTrue(registry.resolveReply("agent", "call", "EXEC_DECLINE", seq));
+        assertTrue(original.isDone());
+    }
+
+    @Test
+    void driftPromptOffersRereadInsteadOfAReusableWriteGrant() {
+        var registry = new HitlRegistry(null, Mockito.mock(SessionActions.class));
+        var decision =
+                registry.decide(
+                        "agent",
+                        new ToolCall("write_to_file", Map.of("absolutePath", "file")),
+                        null,
+                        new GatewayResult.DriftResult("file", "changed"));
+        var prompt = assertInstanceOf(ApprovalDecision.Prompt.class, decision);
+        assertEquals(VetoScenario.WRITE_DRIFT, prompt.scenario());
+        assertEquals(
+                List.of(VetoOption.ABORT_WRITE, VetoOption.REREAD, VetoOption.FORCE_OVERWRITE),
+                prompt.options());
+        assertTrue(VetoOption.REREAD.isRefusal());
+        assertFalse(VetoOption.FORCE_OVERWRITE.createsGrant());
     }
 }

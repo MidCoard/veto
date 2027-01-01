@@ -13,6 +13,7 @@ import org.jspecify.annotations.NonNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Service;
@@ -23,12 +24,14 @@ import top.focess.veto.agent.capability.RemoteCallCapability;
 import top.focess.veto.agent.capability.RemoteCallCapabilityImpl;
 import top.focess.veto.agent.mcp.transport.McpJsonRpcClient;
 import top.focess.veto.agent.mcp.transport.McpTransport;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.api.agent.capability.Capability;
 import top.focess.veto.api.agent.capability.WorkspaceReadCapability;
 import top.focess.veto.api.agent.capability.WorkspaceWriteCapability;
 import top.focess.veto.api.agent.tool.AgentTool;
 import top.focess.veto.api.agent.tool.CapabilityTool;
 import top.focess.veto.api.agent.tool.ControlTool;
+import top.focess.veto.api.agent.tool.DeploymentCapabilities;
 import top.focess.veto.api.agent.tool.HostCapabilityTool;
 import top.focess.veto.api.agent.tool.NativeTool;
 import top.focess.veto.api.agent.tool.PreparedTool;
@@ -93,36 +96,94 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
     private final @NonNull McpJsonRpcClient remoteClient;
     private final @NonNull List<NativeTool<?>> nativeToolBeans;
     private final ApplicationContext applicationContext;
+    private final @NonNull DeploymentCapabilities capabilities;
+    private final @NonNull SessionPlugins sessionPlugins;
+    private final @NonNull WorkspaceReadCapability workspaceRead;
 
     // One volatile publication binds every definition and implementation in a complete snapshot.
     private volatile @NonNull ToolCatalog catalog = ToolCatalog.empty();
     private boolean initialized;
-    private final @NonNull SessionPlugins sessionPlugins;
-    private final @NonNull EventManager eventManager;
 
-    /** Spring constructor wiring the LLM object mapper, native tool beans, and bean context. */
+    private @NonNull List<RegisteredTool> permitted(@NonNull List<RegisteredTool> candidates) {
+        return candidates.stream()
+                .filter(tool -> capabilities.allows(tool.definition().capability()))
+                .toList();
+    }
+
+    /** Constructs the managed engine with the configured deployment ceiling. */
+    @Autowired
     public ToolEngineImpl(
             @Qualifier(LlmJacksonConfig.LLM_OBJECT_MAPPER) @NonNull ObjectMapper mapper,
             @NonNull List<NativeTool<?>> nativeToolBeans,
+            @NonNull ApplicationContext applicationContext,
+            @NonNull SessionPlugins sessionPlugins,
+            @NonNull WorkspaceReadCapability workspaceRead,
+            @NonNull DeployerPolicyConfiguration policy) {
+        this(
+                mapper,
+                nativeToolBeans,
+                applicationContext,
+                sessionPlugins,
+                workspaceRead,
+                policy.capabilities());
+    }
+
+    /** Constructs an engine with explicitly supplied event delivery and deployment policy. */
+    public ToolEngineImpl(
+            @NonNull ObjectMapper mapper,
+            @NonNull List<NativeTool<?>> nativeToolBeans,
             ApplicationContext applicationContext,
             @NonNull SessionPlugins sessionPlugins,
-            @NonNull EventManager eventManager) {
+            @NonNull EventManager eventManager,
+            @NonNull DeployerPolicyConfiguration policy) {
+        this(
+                mapper,
+                nativeToolBeans,
+                applicationContext,
+                sessionPlugins,
+                new ProtectedWorkspaceReadCapabilityImpl(eventManager),
+                policy.capabilities());
+    }
+
+    private ToolEngineImpl(
+            @NonNull ObjectMapper mapper,
+            @NonNull List<NativeTool<?>> nativeToolBeans,
+            ApplicationContext applicationContext,
+            @NonNull SessionPlugins sessionPlugins,
+            @NonNull WorkspaceReadCapability workspaceRead,
+            @NonNull DeploymentCapabilities capabilities) {
         this.mapper = mapper;
         this.remoteClient = new McpJsonRpcClient(mapper);
         this.nativeToolBeans = nativeToolBeans;
         this.applicationContext = applicationContext;
         this.sessionPlugins = sessionPlugins;
-        this.eventManager = eventManager;
+        this.workspaceRead = workspaceRead;
+        this.capabilities = capabilities;
     }
 
-    /** Registers only the supplied handlers through the normal contract validation path. */
+    /** Registers private handlers only if every tool uses its parent invocation's capability. */
     public static @NonNull ToolEngineImpl isolated(
             @NonNull ObjectMapper mapper,
             @NonNull List<NativeTool<?>> tools,
             @NonNull SessionPlugins sessionPlugins,
-            @NonNull EventManager events) {
-        ToolEngineImpl engine = new ToolEngineImpl(mapper, tools, null, sessionPlugins, events);
-        engine.init();
+            @NonNull EventManager events,
+            @NonNull ToolCapability parentCapability) {
+        var ceiling = new DeploymentCapabilities(Set.of(parentCapability));
+        var engine =
+                new ToolEngineImpl(
+                        mapper,
+                        tools,
+                        null,
+                        sessionPlugins,
+                        new ProtectedWorkspaceReadCapabilityImpl(events),
+                        ceiling);
+        var staged = engine.nativeRegistrations();
+        for (var tool : staged) {
+            if (!ceiling.allows(tool.definition().capability()))
+                throw new SecurityException(
+                        "Private tool capability exceeds its parent invocation");
+        }
+        engine.publishInitialCatalog(staged);
         return engine;
     }
 
@@ -137,10 +198,7 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
      */
     synchronized void init() {
         if (initialized) throw new IllegalStateException("Tool engine already initialized");
-        List<RegisteredTool> staged = new ArrayList<>();
-        for (NativeTool<?> bean : nativeToolBeans) {
-            staged.add(ToolRegistration.local(bean, bean.getName(), null));
-        }
+        var staged = nativeRegistrations();
         ApplicationContext context = applicationContext;
         if (context != null) {
             for (AgentTool<?> bean : context.getBeansOfType(AgentTool.class).values()) {
@@ -152,16 +210,28 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
                 staged.addAll(pluginRegistrations(manager.registry()));
             }
         }
+        publishInitialCatalog(permitted(staged));
+    }
+
+    private @NonNull List<RegisteredTool> nativeRegistrations() {
+        List<RegisteredTool> staged = new ArrayList<>();
+        for (NativeTool<?> bean : nativeToolBeans) {
+            staged.add(ToolRegistration.local(bean, bean.getName(), null));
+        }
+        return staged;
+    }
+
+    private void publishInitialCatalog(@NonNull List<RegisteredTool> admitted) {
         // Validation and construction complete before readers can observe any new registration.
-        catalog = catalog.append(staged);
+        catalog = catalog.append(admitted);
         initialized = true;
-        log.info("ToolEngine: published {} tools.", staged.size());
+        log.info("ToolEngine: published {} tools.", admitted.size());
     }
 
     /** Atomically publishes the live plugin tool set after a lifecycle transition. */
     public synchronized void reloadPlugins(@NonNull PluginRegistry state) {
         if (!initialized) return;
-        catalog = catalog.replacePlugins(pluginRegistrations(state));
+        catalog = catalog.replacePlugins(permitted(pluginRegistrations(state)));
     }
 
     private static @NonNull List<RegisteredTool> pluginRegistrations(
@@ -191,6 +261,8 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
     /** Discover tools from a remote MCP server via JSON-RPC tools/list and register them. */
     public synchronized @NonNull List<RemoteToolDefinition> discoverAndRegister(
             @NonNull McpTransport transport) {
+        if (!capabilities.allows(ToolCapability.REMOTE_UNKNOWN))
+            throw new SecurityException("Remote tools are disabled by deployment policy");
         if (!(transport instanceof McpTransport.SseMcpTransport remote)) {
             throw new IllegalArgumentException(
                     "This MCP transport has no enforced execution boundary and cannot be"
@@ -205,7 +277,7 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
                                 definition,
                                 new RemoteCallCapabilityImpl(definition, remote, remoteClient)));
             }
-            catalog = catalog.append(staged);
+            catalog = catalog.append(permitted(staged));
             log.info("ToolEngine: discovered {} remote tool(s).", tools.size());
             return tools;
         } catch (IOException e) {
@@ -336,10 +408,13 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
                     ToolResultFormat.UNKNOWN,
                     "Tool execution failed: " + ToolErrors.normalize(e.getMessage()),
                     ToolErrorCode.GENERIC.TOOL_FAILURE);
+        } catch (Throwable failure) {
+            ExecutionReceipts.discard(ToolCallContextHolder.get());
+            throw failure;
         } finally {
             try {
                 IsolatedExecutions.finishInvocation(ToolCallContextHolder.get());
-            } catch (RuntimeException failure) {
+            } catch (Throwable failure) {
                 ExecutionReceipts.discard(ToolCallContextHolder.get());
                 throw failure;
             } finally {
@@ -439,28 +514,38 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
                     || !sessionPlugins.includes(session.toString(), runtime.identity().id()))
                 throw new SecurityException("Plugin is not selected for this session");
         }
+        var invocation = requirePermit(call, definition);
         JsonNode jsonArgs = mapper.valueToTree(call.args());
         NativeToolArgumentValidator.validate(definition.name(), jsonArgs, definition.argsClass());
-        var invocation = requirePermit(call, definition);
         ToolPresentations.requireAvailable(
                 definition, invocation.executionPermit().workspaceRoots());
-        if (runtime == null)
-            return successfulResult(
-                            call, definition, executeLocal(registration.handler(), jsonArgs, false))
-                    .withOptions(resultOptions(registration.handler(), jsonArgs));
+        return executeLocalCall(call, definition, registration.handler(), jsonArgs, runtime);
+    }
+
+    private <T> @NonNull ToolResult executeLocalCall(
+            @NonNull ToolCall call,
+            @NonNull LocalToolDefinition definition,
+            @NonNull CapabilityTool<T> tool,
+            @NonNull JsonNode jsonArgs,
+            ManagedPlugin runtime)
+            throws Exception {
+        if (runtime == null) {
+            T args = Nullness.requireNonNull(mapper.treeToValue(jsonArgs, tool.getArgsClass()));
+            return successfulResult(call, definition, executeLocal(tool, args, false))
+                    .withOptions(tool.resultOptions(args));
+        }
         LocalOutcome outcome =
                 runtime.execute(
                         () -> {
                             try {
-                                String content =
-                                        executeLocal(registration.handler(), jsonArgs, true);
+                                T args =
+                                        Nullness.requireNonNull(
+                                                mapper.treeToValue(jsonArgs, tool.getArgsClass()));
+                                String content = executeLocal(tool, args, true);
                                 ToolCallContextHolder.guardFlow(
                                         execution -> new ManagedPluginFlow(runtime, execution));
                                 ToolCallContextHolder.guardAwait(runtime::ownAwait);
-                                return new LocalOutcome(
-                                        content,
-                                        null,
-                                        resultOptions(registration.handler(), jsonArgs));
+                                return new LocalOutcome(content, null, tool.resultOptions(args));
                             } catch (Exception failure) {
                                 return new LocalOutcome(null, failure, ToolResultOptions.DEFAULT);
                             }
@@ -474,23 +559,16 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
     private record LocalOutcome(
             String content, Exception failure, @NonNull ToolResultOptions options) {}
 
-    private <T> @NonNull ToolResultOptions resultOptions(
-            @NonNull CapabilityTool<T> tool, @NonNull JsonNode jsonArgs) throws Exception {
-        return tool.resultOptions(
-                Nullness.requireNonNull(mapper.treeToValue(jsonArgs, tool.getArgsClass())));
-    }
-
     private <T> @NonNull String executeLocal(
-            @NonNull CapabilityTool<T> tool, @NonNull JsonNode jsonArgs, boolean injectHost)
-            throws Exception {
-        if (injectHost && tool instanceof HostCapabilityTool<?, ?> hosted)
-            return executeHosted(hosted, jsonArgs);
-        if (tool instanceof ControlTool<?> loop) return executeControl(loop, jsonArgs);
-        if (tool instanceof WorkspaceReadTool<?> read) return executeWorkspaceRead(read, jsonArgs);
-        if (tool instanceof WorkspaceWriteTool<?> write)
-            return executeWorkspaceWrite(write, jsonArgs);
-        T args = mapper.treeToValue(jsonArgs, tool.getArgsClass());
-        return tool.execute(Nullness.requireNonNull(args, "Tool arguments deserialized to null"));
+            @NonNull CapabilityTool<T> tool, @NonNull T args, boolean injectHost) throws Exception {
+        if (injectHost && tool instanceof HostCapabilityTool<T, ?> hosted)
+            return executeHosted(hosted, args);
+        if (tool instanceof ControlTool<T> loop)
+            return loop.execute(args, ToolCallContextHolder.control());
+        if (tool instanceof WorkspaceReadTool<T> read) return read.execute(args, workspaceRead);
+        if (tool instanceof WorkspaceWriteTool<T> write)
+            return write.execute(args, CapabilityResolver.require(WorkspaceWriteCapability.class));
+        return tool.execute(args);
     }
 
     private static void requirePluginProvenance(
@@ -504,34 +582,10 @@ public class ToolEngineImpl implements ToolEngine, SmartInitializingSingleton {
     }
 
     private <T, C extends @NonNull Capability> @NonNull String executeHosted(
-            @NonNull HostCapabilityTool<T, C> tool, @NonNull JsonNode args) throws Exception {
+            @NonNull HostCapabilityTool<T, C> tool, @NonNull T args) throws Exception {
         var context = applicationContext;
         if (context == null) throw new SecurityException("Host capability unavailable");
-        return tool.execute(
-                Nullness.requireNonNull(mapper.treeToValue(args, tool.getArgsClass())),
-                Nullness.requireNonNull(context.getBean(tool.capabilityType())));
-    }
-
-    private <T> @NonNull String executeControl(
-            @NonNull ControlTool<T> tool, @NonNull JsonNode jsonArgs) throws Exception {
-        return tool.execute(
-                Nullness.requireNonNull(mapper.treeToValue(jsonArgs, tool.getArgsClass())),
-                ToolCallContextHolder.control());
-    }
-
-    private <T> @NonNull String executeWorkspaceRead(
-            @NonNull WorkspaceReadTool<T> tool, @NonNull JsonNode jsonArgs) throws Exception {
-        WorkspaceReadCapability capability = new ProtectedWorkspaceReadCapabilityImpl(eventManager);
-        return tool.execute(
-                Nullness.requireNonNull(mapper.treeToValue(jsonArgs, tool.getArgsClass())),
-                capability);
-    }
-
-    private <T> @NonNull String executeWorkspaceWrite(
-            @NonNull WorkspaceWriteTool<T> tool, @NonNull JsonNode jsonArgs) throws Exception {
-        return tool.execute(
-                Nullness.requireNonNull(mapper.treeToValue(jsonArgs, tool.getArgsClass())),
-                CapabilityResolver.require(WorkspaceWriteCapability.class));
+        return tool.execute(args, Nullness.requireNonNull(context.getBean(tool.capabilityType())));
     }
 
     /** External tool execution over the transport recorded during MCP discovery. */

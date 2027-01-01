@@ -83,6 +83,56 @@ class ToolContractIntegrityTest {
     }
 
     @Test
+    void credentialImportValidatesSharedFieldsInEveryBoundaryShape() {
+        var tool =
+                tools.stream()
+                        .filter(candidate -> candidate.getName().equals("import_credential"))
+                        .findFirst()
+                        .orElseThrow();
+        var type = tool.getArgsClass();
+        var schema = ToolSchemaCompiler.compileFromRecord(type);
+        assertEquals("object", schema.path("type").asText());
+        assertTrue(schema.path("anyOf").isMissingNode());
+        assertEquals(2, schema.path("required").size());
+        for (int shape = 0; shape < 4; shape++) {
+            var args = mapper.createObjectNode().put("startLine", 1).put("endLine", 3);
+            if ((shape & 1) != 0) args.put("startText", "first");
+            if ((shape & 2) != 0) args.put("endText", "last");
+            NativeToolArgumentValidator.validate(tool.getName(), args, type);
+            args.put("visibility", "PRIVATE").put("service", "example").put("label", "test");
+            NativeToolArgumentValidator.validate(tool.getName(), args, type);
+            for (var name :
+                    List.of(
+                            "visibility",
+                            "service",
+                            "label",
+                            "startText",
+                            "endText",
+                            "unexpected")) {
+                var invalid = args.deepCopy().put(name, "visibility".equals(name) ? "UNKNOWN" : "");
+                assertThrows(
+                        ToolExecutionException.class,
+                        () -> NativeToolArgumentValidator.validate(tool.getName(), invalid, type));
+            }
+            for (var name : List.of("startLine", "endLine")) {
+                var incomplete = args.deepCopy();
+                incomplete.remove(name);
+                assertThrows(
+                        ToolExecutionException.class,
+                        () ->
+                                NativeToolArgumentValidator.validate(
+                                        tool.getName(), incomplete, type));
+                incomplete.putNull(name);
+                assertThrows(
+                        ToolExecutionException.class,
+                        () ->
+                                NativeToolArgumentValidator.validate(
+                                        tool.getName(), incomplete, type));
+            }
+        }
+    }
+
+    @Test
     void everyDeclaredRequiredParameterIsRejectedCentrallyWhenMissingOrNull() {
         for (CapabilityTool<?> tool : tools) {
             verifyRequiredParameters(tool.getName(), tool.getClass(), tool.getArgsClass());

@@ -3,6 +3,7 @@ package top.focess.veto.agent.screening;
 import jakarta.annotation.PostConstruct;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -10,12 +11,30 @@ import java.util.stream.Collectors;
 import org.jspecify.annotations.NonNull;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
+import top.focess.veto.api.agent.tool.DeploymentCapabilities;
+import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.security.HostPathInput;
 
 /** All deployer-policy configuration, kept in one binding object. */
 @Configuration
 @ConfigurationProperties(prefix = "veto.security")
 public class DeployerPolicyConfiguration {
+    private @NonNull DeploymentCapabilities capabilities =
+            new DeploymentCapabilities(EnumSet.allOf(ToolCapability.class));
+
+    /** Omission retains local tools. An explicit empty list disables all agent tools. */
+    public @NonNull Set<@NonNull ToolCapability> getAllowedCapabilities() {
+        return capabilities.allowed();
+    }
+
+    public void setAllowedCapabilities(@NonNull Set<@NonNull ToolCapability> allowed) {
+        capabilities = new DeploymentCapabilities(allowed);
+    }
+
+    public @NonNull DeploymentCapabilities capabilities() {
+        return capabilities;
+    }
+
     private @NonNull DeployerPolicy deployerPolicy = DeployerPolicy.FULL_ACCESS;
     private @NonNull PathProtection protectedPolicy = new PathProtection();
     private @NonNull ScopedPolicy sandboxed = new ScopedPolicy();

@@ -2,13 +2,16 @@ package top.focess.veto.integration.plugins.storage;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
+import java.util.Base64;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
+import javax.crypto.KeyGenerator;
+import javax.crypto.Mac;
+import javax.crypto.SecretKey;
 import org.jspecify.annotations.NonNull;
 import org.springframework.transaction.support.TransactionTemplate;
 import top.focess.veto.agent.tool.ToolCallContextHolder;
@@ -22,17 +25,16 @@ import top.focess.veto.util.Nullness;
 import top.focess.veto.vault.CurrentUser;
 import top.focess.veto.vault.UserEntity;
 
-/** One plugin activation and its issued grants; grant state is synchronized on this binding. */
+/** One plugin activation and its scope authentication key. */
 final class PluginStorageBinding implements PluginStorage {
+    private static final @NonNull String GRANT_ALGORITHM = "HmacSHA256";
     private final @NonNull EntityManager database;
     private final @NonNull TransactionTemplate transactions;
     private final @NonNull ObjectMapper mapper;
     private final int maxBytes;
     private final @NonNull ManagedPlugin plugin;
     final @NonNull String namespace;
-    private final @NonNull Set<@NonNull String> selectionIds;
-    private final @NonNull Map<@NonNull String, @NonNull IssuedStorageGrant> grants =
-            new HashMap<>();
+    private final @NonNull SecretKey grantKey = generateGrantKey();
 
     PluginStorageBinding(
             @NonNull ManagedPlugin plugin,
@@ -46,9 +48,6 @@ final class PluginStorageBinding implements PluginStorage {
         this.maxBytes = maxBytes;
         this.plugin = plugin;
         namespace = plugin.identity().id();
-        var ids = new HashSet<>(plugin.historicalIds());
-        ids.add(namespace);
-        selectionIds = Set.copyOf(ids);
     }
 
     void admitted() {
@@ -58,44 +57,50 @@ final class PluginStorageBinding implements PluginStorage {
     }
 
     @SuppressWarnings("ConstantValue") // WHY: EntityManager.find returns null for a missing row
-    private synchronized PluginStorage.@NonNull Grant<?> issue(
-            @NonNull UUID userId, String session) {
-        admitted();
+    private void requireUser(@NonNull UUID userId) {
         UserEntity user = database.find(UserEntity.class, userId);
-        if (user == null) throw new SecurityException("User scope no longer exists");
-        UUID identity = user.getUserId();
-        database.flush();
-        if (session != null) validateSession(userId, session);
-        for (IssuedStorageGrant issued : grants.values()) {
-            var grant = issued.grant();
-            if (identity.equals(grant.scope().userId())
-                    && (session == null && grant.scope() instanceof Scope.UserScope
-                            || grant.scope() instanceof Scope.SessionScope value
-                                    && value.session().equals(session))) return grant;
-        }
-        String token = UUID.randomUUID().toString();
-        PluginStorage.Grant<?> grant =
-                session == null
-                        ? new PluginStorage.Grant<>(token, new Scope.UserScope(identity))
-                        : new PluginStorage.Grant<>(
-                                token, new Scope.SessionScope(identity, session));
-        grants.put(token, new IssuedStorageGrant(grant, userId));
-        return grant;
+        if (user == null || !userId.equals(user.getUserId()))
+            throw new SecurityException("User scope no longer exists");
     }
 
     PluginStorage.@NonNull Grant<Scope.@NonNull UserScope> issueUser(@NonNull UUID userId) {
-        var issued = issue(userId, null);
-        if (!(issued.scope() instanceof Scope.UserScope user))
-            throw new IllegalStateException("User scope has another identity type");
-        return new PluginStorage.Grant<>(issued.token(), user);
+        admitted();
+        requireUser(userId);
+        database.flush();
+        return new PluginStorage.Grant<>(grantToken("user:" + userId), new Scope.UserScope(userId));
     }
 
     PluginStorage.@NonNull Grant<Scope.@NonNull SessionScope> issueSession(
             @NonNull UUID userId, @NonNull String session) {
-        var issued = issue(userId, session);
-        if (!(issued.scope() instanceof Scope.SessionScope identity))
-            throw new IllegalStateException("Session scope has another identity type");
-        return new PluginStorage.Grant<>(issued.token(), identity);
+        admitted();
+        requireUser(userId);
+        database.flush();
+        validateSession(userId, session);
+        return new PluginStorage.Grant<>(
+                grantToken("session:" + userId + ":" + session),
+                new Scope.SessionScope(userId, session));
+    }
+
+    private static @NonNull SecretKey generateGrantKey() {
+        try {
+            var generator = KeyGenerator.getInstance(GRANT_ALGORITHM);
+            generator.init(256);
+            return generator.generateKey();
+        } catch (GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot generate a plugin storage key", failure);
+        }
+    }
+
+    private @NonNull String grantToken(@NonNull String identity) {
+        try {
+            var mac = Mac.getInstance(GRANT_ALGORITHM);
+            mac.init(grantKey);
+            return Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString(mac.doFinal(identity.getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot authenticate a plugin storage grant", failure);
+        }
     }
 
     @SuppressWarnings("ConstantValue") // WHY: EntityManager.find returns null for a missing row
@@ -104,35 +109,35 @@ final class PluginStorageBinding implements PluginStorage {
         if (session == null || !session.getUserId().equals(userId))
             throw new SecurityException("Session scope no longer exists");
         var bindings = session.getPluginBindings();
-        String revision = plugin.binding().revision();
-        if (bindings == null
-                || bindings.stream()
-                        .noneMatch(
-                                binding ->
-                                        selectionIds.contains(binding.id())
-                                                && binding.version()
-                                                        .equals(plugin.identity().version())
-                                                && binding.revision().equals(revision)))
+        if (bindings == null || bindings.stream().noneMatch(plugin::matchesBinding))
             throw new SecurityException("Plugin is not selected for this session");
         return session;
     }
 
-    @SuppressWarnings("ConstantValue") // WHY: EntityManager.find returns null for a missing row
-    synchronized @NonNull IssuedStorageGrant validate(PluginStorage.@NonNull Grant<?> grant) {
+    @NonNull UUID validate(PluginStorage.@NonNull Grant<?> grant) {
         admitted();
-        IssuedStorageGrant issued = grants.get(grant.token());
-        if (issued == null || !issued.grant().equals(grant))
+        var scope = grant.scope();
+        UUID userId;
+        String expected;
+        if (scope instanceof Scope.UserScope user) {
+            userId = user.userId();
+            expected = grantToken("user:" + userId);
+        } else if (scope instanceof Scope.SessionScope session) {
+            userId = session.userId();
+            expected = grantToken("session:" + userId + ":" + session.session());
+        } else {
+            throw new SecurityException("Invalid storage scope kind");
+        }
+        if (!MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                grant.token().getBytes(StandardCharsets.UTF_8)))
             throw new SecurityException("Unrecognized storage scope");
-        UserEntity user = database.find(UserEntity.class, issued.userId());
-        if (user == null || !user.getUserId().equals(grant.scope().userId()))
-            throw new SecurityException("Expired storage scope");
-        if (grant.scope() instanceof Scope.SessionScope session)
-            validateSession(issued.userId(), session.session());
-        return issued;
+        requireUser(userId);
+        if (scope instanceof Scope.SessionScope session) validateSession(userId, session.session());
+        return userId;
     }
 
-    @NonNull IssuedStorageGrant validate(
-            PluginStorage.@NonNull Grant<?> grant, @NonNull PluginScope kind) {
+    @NonNull UUID validate(PluginStorage.@NonNull Grant<?> grant, @NonNull PluginScope kind) {
         if (kind == PluginScope.USER && !(grant.scope() instanceof Scope.UserScope)
                 || kind == PluginScope.SESSION && !(grant.scope() instanceof Scope.SessionScope))
             throw new SecurityException("Storage grant kind does not match the operation");
@@ -204,7 +209,7 @@ final class PluginStorageBinding implements PluginStorage {
                         for (var session :
                                 sessions.subList(0, Math.min(pageSize, sessions.size()))) {
                             try {
-                                scopes.add(issue(session.getUserId(), session.getId()));
+                                scopes.add(issueSession(session.getUserId(), session.getId()));
                             } catch (SecurityException ignored) {
                                 /* Only selected, existing sessions are granted. */
                             }
@@ -246,7 +251,7 @@ final class PluginStorageBinding implements PluginStorage {
                         var record = records.getFirst();
                         if (record.user == null) continue;
                         try {
-                            scopes.add(issue(record.user.getUserId(), null));
+                            scopes.add(issueUser(record.user.getUserId()));
                         } catch (SecurityException ignored) {
                             /* Deleted or no longer selected scopes are not recoverable. */
                         }
@@ -259,7 +264,4 @@ final class PluginStorageBinding implements PluginStorage {
                                     : null);
                 });
     }
-
-    /** One activation-issued scope grant and its canonical user identity. */
-    record IssuedStorageGrant(PluginStorage.@NonNull Grant<?> grant, @NonNull UUID userId) {}
 }

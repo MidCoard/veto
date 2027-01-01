@@ -17,10 +17,19 @@ import top.focess.veto.api.process.ProcessHost;
  */
 public record ToolPreparation(@NonNull Intent intent, JsonValue.@NonNull ObjectValue facts) {
     /** Closed set of effects supported by the current preparation boundary. */
-    public sealed interface Intent permits ProcessIntent, InputIntent, DisclosureIntent {}
+    public sealed interface Intent permits ProcessIntent, InputIntent, CredentialIntent {}
 
-    /** Whether this operation authorizes exposing stored content to a model. */
-    public record DisclosureIntent(boolean modelReadable) implements Intent {}
+    /** Saving a value and releasing it to a model are separately authorized effects. */
+    public sealed interface CredentialIntent extends Intent
+            permits CredentialImport, CredentialRead {}
+
+    /** Validated source coordinates only. The effect contains no secret or retention option. */
+    public record CredentialImport(
+            int startLine, int endLine, int startColumn, int endColumn, boolean requestedPublic)
+            implements CredentialIntent {}
+
+    /** Separate, per-use request for a literal value. */
+    public record CredentialRead() implements CredentialIntent {}
 
     /**
      * Immutable request to launch a command chain.

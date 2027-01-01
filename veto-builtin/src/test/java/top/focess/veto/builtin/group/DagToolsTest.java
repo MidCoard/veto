@@ -2,7 +2,6 @@ package top.focess.veto.builtin.group;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
@@ -21,8 +20,6 @@ class DagToolsTest {
     private final @NonNull GroupRegistry registry = fixture.runtime.registry();
     private final @NonNull GroupOrchestrator orchestrator =
             new GroupOrchestrator(registry, blackboard);
-    private final @NonNull CreateGroupNodeTool createNode =
-            new CreateGroupNodeTool(fixture.runtime.operations());
     private final @NonNull RemoveGroupNodeTool removeNode =
             new RemoveGroupNodeTool(fixture.runtime.operations());
 
@@ -59,7 +56,7 @@ class DagToolsTest {
         if (group == null) throw new AssertionError("Missing group");
         registry.put(group.withMate("alice", "Review calculations"));
         setContext("leader-1", id);
-        var tool = new CreateGroupTaskTool(createNode.groupControlCapability());
+        var tool = new CreateGroupTaskTool(fixture.runtime.operations());
         execute(tool, new CreateGroupTaskTool.Args("first", "Calculate", "alice", null));
         execute(tool, new CreateGroupTaskTool.Args("second", "Recheck", "alice", null));
         Group updated = orchestrator.tick(id);
@@ -75,7 +72,7 @@ class DagToolsTest {
     void explicitTaskRejectsUnknownMemberWithoutCreatingWork() throws Exception {
         UUID id = activeGroup();
         setContext("leader-1", id);
-        var tool = new CreateGroupTaskTool(createNode.groupControlCapability());
+        var tool = new CreateGroupTaskTool(fixture.runtime.operations());
         assertThrows(
                 ToolExecutionException.class,
                 () ->
@@ -184,80 +181,10 @@ class DagToolsTest {
     // --- tool surface ---
 
     @Test
-    void createNodeReturnsProseOnSuccess() throws Exception {
-        UUID groupId = activeGroup();
-        setContext("leader-1", groupId);
-        String out =
-                execute(
-                        createNode,
-                        new CreateGroupNodeTool.Args(
-                                "node-1", "Implement login", "coding", null, null, null));
-        assertEquals("Node created: node-1 (skillset: coding). It is eligible for dispatch.", out);
-    }
-
-    @Test
-    void createNodeMentionsDependenciesOnSuccess() throws Exception {
-        UUID groupId = activeGroup();
-        setContext("leader-1", groupId);
-        execute(
-                createNode,
-                new CreateGroupNodeTool.Args("node-1", "a", "coding", null, null, null));
-        String out =
-                execute(
-                        createNode,
-                        new CreateGroupNodeTool.Args(
-                                "node-2", "Test login", "testing", List.of("node-1"), null, null));
-        assertEquals(
-                "Node created: node-2 (skillset: testing, depends on: node-1). It becomes eligible"
-                        + " after its dependencies verify.",
-                out);
-    }
-
-    @Test
-    void createNodeMapsRejectionToInstructiveString() throws Exception {
-        UUID groupId = activeGroup();
-        setContext("leader-1", groupId);
-        ToolExecutionException error =
-                assertThrows(
-                        ToolExecutionException.class,
-                        () ->
-                                execute(
-                                        createNode,
-                                        new CreateGroupNodeTool.Args(
-                                                "node-1",
-                                                "a",
-                                                "coding",
-                                                List.of("node-9"),
-                                                null,
-                                                null)));
-        assertEquals(
-                "Node not created: unknown dependency node-9. Create dependencies before the nodes"
-                        + " that need them.",
-                ToolErrors.normalize(error.getMessage()));
-    }
-
-    @Test
-    void createNodeRequiresGroupContext() throws Exception {
-        setContext("agent-1", null);
-        ToolExecutionException error =
-                assertThrows(
-                        ToolExecutionException.class,
-                        () ->
-                                execute(
-                                        createNode,
-                                        new CreateGroupNodeTool.Args(
-                                                "node-1", "a", "coding", null, null, null)));
-        String message = ToolErrors.normalize(error.getMessage());
-        assertTrue(message.startsWith("Node not created: no active group"), message);
-    }
-
-    @Test
     void removeNodeReturnsProseOnSuccess() throws Exception {
         UUID groupId = activeGroup();
         setContext("leader-1", groupId);
-        execute(
-                createNode,
-                new CreateGroupNodeTool.Args("node-2", "a", "coding", null, null, null));
+        orchestrator.addNode(groupId, "node-2", "a", "coding", Set.of());
         String out = execute(removeNode, new RemoveGroupNodeTool.Args("node-2"));
         assertEquals("Node removed: node-2 (marked stale).", out);
     }
@@ -266,13 +193,8 @@ class DagToolsTest {
     void removeNodeMapsDependentRefusalToInstructiveString() throws Exception {
         UUID groupId = activeGroup();
         setContext("leader-1", groupId);
-        execute(
-                createNode,
-                new CreateGroupNodeTool.Args("node-1", "a", "coding", null, null, null));
-        execute(
-                createNode,
-                new CreateGroupNodeTool.Args(
-                        "node-3", "b", "testing", List.of("node-1"), null, null));
+        orchestrator.addNode(groupId, "node-1", "a", "coding", Set.of());
+        orchestrator.addNode(groupId, "node-3", "b", "testing", Set.of("node-1"));
         ToolExecutionException error =
                 assertThrows(
                         ToolExecutionException.class,
@@ -284,7 +206,6 @@ class DagToolsTest {
 
     @Test
     void toolNamesAreSnakeCase() throws Exception {
-        assertEquals("create_node", createNode.getName());
         assertEquals("remove_node", removeNode.getName());
     }
 

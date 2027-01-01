@@ -2,8 +2,10 @@ package top.focess.veto.agent.tool;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
+import java.util.Map;
 import org.jspecify.annotations.NonNull;
 import top.focess.veto.api.agent.screening.Danger;
+import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.agent.tool.ToolDoc;
 import top.focess.veto.api.agent.tool.ToolDocumentation;
@@ -60,6 +62,11 @@ public sealed interface ToolDefinition permits LocalToolDefinition, RemoteToolDe
 
     /** The deterministic danger assigned before argument-, policy-, and model-aware escalation. */
     @NonNull Danger defaultDanger();
+
+    /** Typed argument roles, available from local tool definitions. */
+    default @NonNull Map<@NonNull String, @NonNull ParamCategory> paramHints() {
+        return Map.of();
+    }
 
     /** The JSON Schema describing this tool's argument object, as advertised to the model. */
     @NonNull JsonNode inputSchema();

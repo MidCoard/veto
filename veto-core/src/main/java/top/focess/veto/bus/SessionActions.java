@@ -72,16 +72,17 @@ public class SessionActions {
     private void send(@NonNull UUID sessionId, @NonNull String @NonNull [] resources) {
         sessions.findById(sessionId.toString())
                 .ifPresent(
-                        session ->
-                                runtime.session(
-                                                new Scope.SessionScope(
-                                                        session.getUserId(), sessionId.toString()))
-                                        .send(
-                                                new Frame.Action(
-                                                        new Scope.SessionScope(
-                                                                session.getUserId(),
-                                                                sessionId.toString()),
-                                                        List.of(resources))));
+                        session -> {
+                            var scope =
+                                    new Scope.SessionScope(
+                                            session.getUserId(), sessionId.toString());
+                            runtime.findOwned(scope)
+                                    .ifPresent(
+                                            active ->
+                                                    active.send(
+                                                            new Frame.Action(
+                                                                    scope, List.of(resources))));
+                        });
     }
 
     /** Queues a scoped publication after commit, without sending under caller locks. */
@@ -90,7 +91,10 @@ public class SessionActions {
         var sessionId = frame.scope().session();
         if (user == null || sessionId == null)
             throw new IllegalArgumentException("Session output requires an owner and session");
-        afterCommit(() -> runtime.session(new Scope.SessionScope(user, sessionId)).send(frame));
+        afterCommit(
+                () ->
+                        runtime.findOwned(new Scope.SessionScope(user, sessionId))
+                                .ifPresent(active -> active.send(frame)));
     }
 
     private void afterCommit(@NonNull Runnable action) {

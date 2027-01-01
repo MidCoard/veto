@@ -6,13 +6,15 @@ import static org.mockito.Mockito.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.UUID;
+import java.util.Optional;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import top.focess.veto.agent.AgentService;
 import top.focess.veto.contract.Delta;
+import top.focess.veto.model.SessionEntity;
+import top.focess.veto.model.SessionRepository;
 import top.focess.veto.session.SessionService;
 import top.focess.veto.session.TestAgentSessions;
 import top.focess.veto.session.TestConnection;
@@ -61,12 +63,14 @@ class SessionCommandServiceTest {
 
     @Test
     void backendNoticeUsesTheAgentAndNeverEchoesPotentialCredentials() throws Exception {
-        var runtime = TestAgentSessions.create();
         var sessions = mock(SessionService.class);
         var agents = mock(AgentService.class);
-        TestAgentSessions.bind(sessions, agents);
+        var repository = mock(SessionRepository.class);
+        var entity = new SessionEntity(TestUsers.OWNER, "notice");
+        var id = entity.getId();
+        when(repository.findById(id)).thenReturn(Optional.of(entity));
+        var runtime = TestAgentSessions.create(repository, agents);
         var service = new SessionCommandService(sessions, runtime);
-        var id = UUID.randomUUID();
         List<@NonNull Delta> frames = new ArrayList<>();
         var connection =
                 new TestConnection(
@@ -76,14 +80,8 @@ class SessionCommandServiceTest {
                         });
         runtime.connectBrowser(connection.connection());
         try {
-            service.notice(
-                    TestUsers.OWNER,
-                    id.toString(),
-                    "child",
-                    "/signup secret-password",
-                    Locale.ENGLISH);
-            service.notice(
-                    TestUsers.OWNER, id.toString(), "child", "ordinary prompt", Locale.ENGLISH);
+            service.notice(TestUsers.OWNER, id, "child", "/signup secret-password", Locale.ENGLISH);
+            service.notice(TestUsers.OWNER, id, "child", "ordinary prompt", Locale.ENGLISH);
             assertEquals(1, frames.size());
             var frame = frames.getFirst();
             assertInstanceOf(Delta.Notice.class, frame.data());
@@ -92,10 +90,14 @@ class SessionCommandServiceTest {
             assertEquals("child", agentId);
             assertFalse(((Delta.Notice) frame.data()).text().contains("secret-password"));
             assertTrue(((Delta.Notice) frame.data()).text().contains("message"));
+            when(repository.findById(id)).thenReturn(Optional.empty());
+            service.notice(TestUsers.OWNER, id, "child", "/unknown", Locale.ENGLISH);
+            assertEquals(1, frames.size(), "A late notice must not reopen a deleted session");
+            when(repository.findById(id)).thenReturn(Optional.of(entity));
         } finally {
             runtime.disconnect(connection.connection());
         }
-        service.notice(TestUsers.OWNER, id.toString(), "child", "/unknown", Locale.ENGLISH);
+        service.notice(TestUsers.OWNER, id, "child", "/unknown", Locale.ENGLISH);
         assertEquals(1, frames.size());
         verifyNoInteractions(sessions, agents);
     }

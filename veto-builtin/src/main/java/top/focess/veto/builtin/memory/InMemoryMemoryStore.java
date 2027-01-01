@@ -175,7 +175,6 @@ public class InMemoryMemoryStore implements MemoryStore {
             return 0;
         }
         crossSession.sort(Comparator.comparing(Memory::createdAt).reversed());
-        int toRemove = crossSession.size() - maxCrossSessionSize;
         int removed = 0;
         for (int i = maxCrossSessionSize; i < crossSession.size(); i++) {
             store.remove(crossSession.get(i).id());

@@ -123,8 +123,11 @@ public final class DeletePathTool extends WorkspaceWriteTool<DeletePathTool.Args
                 Instant started = Instant.now();
                 for (int i = 0; i < entries.size(); i++) {
                     var entry = entries.get(i);
-                    if ("directory".equals(entry.kind())) entries.addAll(entry.children());
-                    if (entries.size() > MAX_ENTRIES
+                    var children =
+                            "directory".equals(entry.kind())
+                                    ? entry.children()
+                                    : List.<@NonNull WritableWorkspaceFile>of();
+                    if (children.size() > MAX_ENTRIES - entries.size()
                             || Duration.between(started, Instant.now()).compareTo(MAX_DURATION)
                                     > 0) {
                         return ToolErrors.failure(
@@ -132,6 +135,7 @@ public final class DeletePathTool extends WorkspaceWriteTool<DeletePathTool.Args
                                 "Delete limit exceeded: directory preflight exceeded its safety"
                                         + " limit.");
                     }
+                    entries.addAll(children);
                 }
             }
             for (int i = entries.size() - 1; i >= 0; i--) {

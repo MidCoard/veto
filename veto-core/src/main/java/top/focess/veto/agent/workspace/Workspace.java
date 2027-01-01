@@ -1,7 +1,6 @@
 package top.focess.veto.agent.workspace;
 
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -20,10 +19,10 @@ public record Workspace(
 
     /** Validates the roots and current index, warning on root-name collisions. */
     public Workspace {
-        if (roots.isEmpty()) {
-            throw new IllegalArgumentException("workspace must have >= 1 root");
-        }
-        if (currentRootIndex < 0 || currentRootIndex >= roots.size()) {
+        roots = List.copyOf(roots);
+        if (roots.isEmpty()
+                ? currentRootIndex != -1
+                : (currentRootIndex < 0 || currentRootIndex >= roots.size())) {
             throw new IllegalArgumentException("currentRootIndex out of range");
         }
         warnOnRootNameCollisions(roots);
@@ -66,12 +65,18 @@ public record Workspace(
 
     /** The session-selected root used as the working directory for process tools. */
     public @NonNull Path currentHostRoot() {
+        if (roots.isEmpty()) throw new IllegalStateException("No workspace is mounted");
         return roots.get(currentRootIndex).hostPath();
     }
 
     /** A {@link VetoMdResolver} that merges the Law across this workspace's roots. */
     public @NonNull VetoMdResolver vetoMdResolver() {
         return new VetoMdResolver(roots);
+    }
+
+    /** No mounted directories or implicit host working directory. */
+    public static @NonNull Workspace unmounted() {
+        return new Workspace(List.of(), PathMode.VIRTUAL, -1);
     }
 
     /** The N=1 case (today's single-root usage). */
@@ -99,9 +104,7 @@ public record Workspace(
         PathMode mode = "VIRTUAL".equalsIgnoreCase(pathMode) ? PathMode.VIRTUAL : PathMode.REAL;
         if (!rootsCsv.isBlank()) {
             List<@NonNull WorkspaceRoot> roots =
-                    Arrays.stream(rootsCsv.split(","))
-                            .map(String::trim)
-                            .filter(s -> !s.isEmpty())
+                    WorkspaceBinding.explicitRoots(rootsCsv).stream()
                             .map(p -> WorkspaceRoot.of(Path.of(p), TrustMarker.OWNED))
                             .toList();
             return new Workspace(roots, mode, currentRootIndex);

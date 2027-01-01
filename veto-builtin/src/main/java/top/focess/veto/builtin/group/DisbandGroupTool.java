@@ -18,7 +18,7 @@ import top.focess.veto.api.agent.tool.ToolResultFormat;
                 """
                 Ends your current group and stops its Mates, then returns you to the standalone role with the \
                 standalone tools and model binding. The continuation includes the delegated outcome and any \
-                available compaction summary. Group state is unavailable after a backend restart.\
+                available compaction summary. History is retained. Disbanded teams stay closed after restart.\
                 """,
         whenToUse =
                 """

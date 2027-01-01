@@ -14,8 +14,18 @@ public interface VaultAccess {
      */
     @NonNull Handle open(@NonNull Map<@NonNull String, ?> arguments);
 
+    /** Authenticated retention choice for this call only. Never supplied by model arguments. */
+    enum ImportDecision {
+        TEMPORARY,
+        PERMANENT,
+        DECLINE
+    }
+
     /** An invocation-bound vault handle, never an authorization token for a later call. */
     interface Handle {
+        /** The owner's choice for the current import. Fails outside an approved import call. */
+        @NonNull ImportDecision importDecision();
+
         /**
          * Returns the host-attributed identity of this invocation after rechecking admission. The
          * returned identity is not a transferable vault authorization.

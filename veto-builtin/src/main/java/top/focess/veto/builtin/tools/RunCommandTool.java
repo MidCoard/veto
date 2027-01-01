@@ -102,12 +102,7 @@ import top.focess.veto.builtin.process.ProcessExecutionCapability;
             "\n[stderr]\nCreateProcessW(AppContainer) failed (Win32 error=2)\r\n\n(exit code: 125)"
         })
 public final class RunCommandTool extends PreparedTool<RunCommandTool.Args> {
-    private final ProcessExecutionCapability capability;
-
-    /** Declaration-only instance; the host supplies the capability at execution time. */
-    public RunCommandTool() {
-        this.capability = null;
-    }
+    private final @NonNull ProcessExecutionCapability capability;
 
     /** Creates an instance bound to the given host capability. */
     public RunCommandTool(@NonNull ProcessExecutionCapability capability) {
@@ -182,18 +177,6 @@ public final class RunCommandTool extends PreparedTool<RunCommandTool.Args> {
 
     @Override
     public @NonNull String execute(@NonNull Args args) {
-        return execute(args, processExecutionCapability());
-    }
-
-    /** Returns the host-supplied capability; throws if none was injected. */
-    public @NonNull ProcessExecutionCapability processExecutionCapability() {
-        if (capability == null) throw new SecurityException("Host must supply tool capability");
-        return capability;
-    }
-
-    /** Runs the tool against the supplied capability. */
-    public @NonNull String execute(
-            @NonNull Args args, @NonNull ProcessExecutionCapability capability) {
         var commands =
                 args.commands().stream().map(c -> new Command(c.executable(), c.args())).toList();
         ChainMode mode = args.connect();

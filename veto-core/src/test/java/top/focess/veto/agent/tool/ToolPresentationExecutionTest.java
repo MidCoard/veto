@@ -14,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 import org.springframework.context.ApplicationContext;
 import top.focess.veto.agent.intercept.ToolExecutionPermit;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.tool.*;
@@ -36,7 +37,8 @@ class ToolPresentationExecutionTest {
                         List.of(),
                         app,
                         Mockito.mock(SessionPlugins.class),
-                        Mockito.mock(EventManager.class));
+                        Mockito.mock(EventManager.class),
+                        new DeployerPolicyConfiguration());
         engine.init();
         ToolDefinition definition = engine.resolveDefinition("conditional");
         if (definition == null) throw new AssertionError("Conditional tool was not registered");

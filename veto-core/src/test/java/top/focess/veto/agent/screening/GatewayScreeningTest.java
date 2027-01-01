@@ -7,23 +7,32 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
+import top.focess.veto.agent.capability.CapabilityResolver;
 import top.focess.veto.agent.drift.ReadHistory;
 import top.focess.veto.agent.intercept.Gateway;
 import top.focess.veto.agent.intercept.GatewayResult;
+import top.focess.veto.agent.intercept.ToolExecutionPermit;
 import top.focess.veto.agent.tool.AgentToolDefinition;
 import top.focess.veto.agent.tool.NativeToolDefinition;
+import top.focess.veto.agent.tool.ToolCallContext;
+import top.focess.veto.agent.tool.ToolCallContextHolder;
 import top.focess.veto.agent.workspace.PathMode;
 import top.focess.veto.agent.workspace.Workspace;
+import top.focess.veto.api.agent.capability.WorkspaceReadCapability;
 import top.focess.veto.api.agent.screening.Danger;
 import top.focess.veto.api.agent.screening.Relevance;
 import top.focess.veto.api.agent.tool.ParamCategory;
 import top.focess.veto.api.agent.tool.ToolCapability;
 import top.focess.veto.api.llm.ToolCall;
+import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.builtin.planning.PlanStepContext;
 
 @SuppressWarnings("initialization.field.uninitialized")
@@ -202,24 +211,73 @@ class GatewayScreeningTest {
 
     @Test
     void writeDriftProducesDriftResult() throws Exception {
-        Path f = root.resolve("a.txt");
-        Files.writeString(f, "original");
-        ReadHistory rh = new ReadHistory();
-        rh.record(f.toString(), 8L, Files.getLastModifiedTime(f).toInstant(), "h1");
-        Workspace ws = Workspace.single(root, PathMode.REAL);
-        Gateway g =
+        Path f = Files.writeString(root.resolve("a.txt"), "original");
+        var history = new ReadHistory();
+        var workspace = Workspace.single(root, PathMode.REAL);
+        var gateway =
                 new Gateway(
-                        ws,
+                        workspace,
                         new DangerComputation(),
                         SlmScreeningProvider.unavailable(),
                         DeployerPolicy.FULL_ACCESS,
                         ProtectedSet.empty(),
-                        rh);
-        Files.writeString(f, "CHANGED"); // drift
-        ToolCall call =
-                new ToolCall("write_to_file", Map.of("path", f.toString(), "content", "new"));
-        GatewayResult r = g.screen(call, writeDef());
-        assertInstanceOf(GatewayResult.DriftResult.class, r);
+                        history);
+        String readPath = root.resolve(".").resolve("a.txt").toString();
+        var read = new ToolCall("view_file", Map.of("path", readPath));
+        var write = new ToolCall("write_to_file", Map.of("path", f.toString(), "content", "new"));
+        var user = UUID.randomUUID();
+        var session = UUID.randomUUID();
+        var permit =
+                ToolExecutionPermit.capture(
+                                read,
+                                readDef(),
+                                workspace,
+                                DeployerPolicy.FULL_ACCESS,
+                                ProtectedSet.empty())
+                        .withCaller("agent", user, session);
+        ToolCallContextHolder.set(
+                new ToolCallContext(
+                        "agent",
+                        user,
+                        session,
+                        ToolResultPresentationMode.BASIC,
+                        permit,
+                        "request",
+                        history));
+        ReflectionTestUtils.invokeMethod(
+                ToolCallContextHolder.class, "setCurrentCallId", read.callId());
+        try {
+            var file = CapabilityResolver.require(WorkspaceReadCapability.class).file(readPath);
+            try (var input = file.openRead()) {
+                assertEquals('o', input.read());
+            }
+            assertTrue(history.lookup(f.toString()).isEmpty());
+            try (var input = file.openRead()) {
+                assertArrayEquals(
+                        new byte[] {'o', 'r', 'i', 'g', 'i', 'n', 'a', 'l'}, input.readAllBytes());
+            }
+        } finally {
+            ToolCallContextHolder.clear();
+        }
+        assertTrue(history.lookup(f.toString()).isPresent());
+        assertInstanceOf(GatewayResult.Screened.class, gateway.screen(write, writeDef()));
+        Files.writeString(f, "modified"); // same length, so drift requires a digest comparison
+        assertInstanceOf(GatewayResult.DriftResult.class, gateway.screen(write, writeDef()));
+        var protectedGateway =
+                new Gateway(
+                        workspace,
+                        new DangerComputation(),
+                        SlmScreeningProvider.unavailable(),
+                        DeployerPolicy.PROTECTED,
+                        new ProtectedSet(Set.of(f)),
+                        history);
+        assertEquals(
+                Danger.CRITICAL,
+                assertInstanceOf(
+                                GatewayResult.Screened.class,
+                                protectedGateway.screen(write, writeDef()))
+                        .screening()
+                        .danger());
     }
 
     @Test

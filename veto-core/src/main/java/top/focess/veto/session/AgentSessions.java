@@ -3,6 +3,7 @@ package top.focess.veto.session;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
@@ -45,10 +46,17 @@ public final class AgentSessions {
     }
 
     public @NonNull AgentSession requireOwned(@NonNull String id, @NonNull UUID user) {
+        return findOwned(new Scope.SessionScope(user, id))
+                .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    }
+
+    /** Best-effort publication resolves the live session before opening a runtime entry. */
+    public synchronized @NonNull Optional<@NonNull AgentSession> findOwned(
+            Scope.@NonNull SessionScope scope) {
+        var id = scope.session();
         var entity = repository.findById(id).orElse(null);
-        if (entity == null || !user.equals(entity.getUserId()))
-            throw new IllegalArgumentException("Session not found");
-        return session(new Scope.SessionScope(user, id));
+        if (entity == null || !scope.userId().equals(entity.getUserId())) return Optional.empty();
+        return Optional.of(session(scope));
     }
 
     public synchronized void connectTerminal(
@@ -111,7 +119,11 @@ public final class AgentSessions {
 
     public synchronized void close(Scope.@NonNull SessionScope scope) {
         var id = scope.session();
-        var session = session(scope);
+        var session = sessions.get(id);
+        if (session == null) return;
+        if (!session.scope().equals(scope))
+            throw new IllegalArgumentException("Session owner mismatch");
+        sessions.remove(id);
         session.closed = true;
         session.connections.clear();
         terminals.entrySet().removeIf(entry -> entry.getValue().scope().session().equals(id));

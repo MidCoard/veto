@@ -273,6 +273,18 @@ class NativeProvidersWireTest {
             assertThrows(
                     ModelSchemaException.class,
                     () -> client.complete(new ResolvedRequest(request, url, "local-invalid")));
+            if (type == ProviderType.DEEPSEEK) {
+                var invalid = MAPPER.createObjectNode();
+                invalid.put("status", "queued");
+                invalid.put("output_text", "not complete");
+                invalid.putObject("usage").put("input_tokens", 75).put("output_tokens", 12);
+                LlmSystemUsage.drain();
+                reply.set(invalid.toString());
+                assertThrows(
+                        ModelSchemaException.class,
+                        () -> client.complete(new ResolvedRequest(request, url, "local-invalid")));
+                assertEquals(75L, LlmSystemUsage.drain().getFirst().promptTokens());
+            }
             var noTools =
                     new VetoRequest(
                             "System",
@@ -344,6 +356,7 @@ class NativeProvidersWireTest {
                     }
             }
             case DEEPSEEK -> {
+                root.put("status", "completed");
                 var output = root.putArray("output");
                 if (nativeCalls)
                     for (int i = 1; i <= 2; i++) {

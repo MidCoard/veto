@@ -12,6 +12,8 @@ package top.focess.veto.agent.intercept;
 public enum VetoScenario {
     /** Scenario R — read-tool approval (file reads entering context as observations). */
     READ,
+    /** Choose retention without granting permission to read or send the value. */
+    CREDENTIAL_IMPORT,
     /** Scenario W — write-tool drift (target changed since the agent last read it). */
     WRITE_DRIFT,
     /** Write tool, no drift — plain write approval. */

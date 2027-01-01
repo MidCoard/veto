@@ -110,7 +110,6 @@ class GroupToolAdmissionTest {
                             List.of(
                                     "inspect_group",
                                     "create_task",
-                                    "create_node",
                                     "remove_node",
                                     "post_message",
                                     "disband_group")) {

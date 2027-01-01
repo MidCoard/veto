@@ -31,13 +31,13 @@ public class HitlController {
     }
 
     /**
-     * GET /api/sessions/{name}/vetoes - the pending veto prompts for the session's agents:
+     * GET /api/sessions/{sessionId}/vetoes - the pending veto prompts for the session's agents:
      * [{callId, toolName, args, options}]. Empty when nothing is parked (or the session has no
      * primary agent yet); 404 when the session does not exist.
      */
-    @GetMapping("/{name}/vetoes")
-    public @NonNull ResponseEntity<?> pending(@PathVariable @NonNull String name) {
-        String agentId = RequestAuthorization.requireAgentId(name, sessionService, vault);
+    @GetMapping("/{sessionId}/vetoes")
+    public @NonNull ResponseEntity<?> pending(@PathVariable @NonNull String sessionId) {
+        String agentId = RequestAuthorization.requireAgentId(sessionId, sessionService, vault);
         return ResponseEntity.ok(
                 hitlRegistry.sessionAgents(agentId).stream()
                         .flatMap(id -> hitlRegistry.pendingFor(id).stream())
@@ -45,9 +45,9 @@ public class HitlController {
     }
 
     /** Recorded decisions, excluding credential-bearing matching arguments. */
-    @GetMapping("/{name}/veto-history")
-    public @NonNull ResponseEntity<?> history(@PathVariable @NonNull String name) {
-        String agentId = RequestAuthorization.requireAgentId(name, sessionService, vault);
+    @GetMapping("/{sessionId}/veto-history")
+    public @NonNull ResponseEntity<?> history(@PathVariable @NonNull String sessionId) {
+        String agentId = RequestAuthorization.requireAgentId(sessionId, sessionService, vault);
         return ResponseEntity.ok(hitlRegistry.decisions(agentId));
     }
 }

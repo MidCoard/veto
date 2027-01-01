@@ -25,6 +25,7 @@ import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.tool.ToolResult;
 import top.focess.veto.api.llm.ChatMessage;
 import top.focess.veto.api.llm.LlmOptions;
+import top.focess.veto.api.llm.LlmOptions.Invocation;
 import top.focess.veto.api.llm.ProviderType;
 import top.focess.veto.api.llm.ResponseContract;
 import top.focess.veto.api.llm.ToolCall;
@@ -226,6 +227,29 @@ class PromptCompilerContextBudgetTest {
                                     2, new ToolCall("run_task", Map.of(), "approved-call")),
                             receipt,
                             TurnRecord.userPrompt(4, "A different request"));
+            var nativeCompiler = compiler(32000);
+            var nativeMessages =
+                    nativeCompiler.resolveRewinds(history, mode, Invocation.LOCAL_NATIVE);
+            assertEquals(
+                    List.of("user", "assistant", "tool", "user"),
+                    nativeMessages.stream().map(message -> message.role()).toList());
+            assertEquals(original, nativeMessages.get(2).content());
+            assertTrue(receipt.payload().containsKey("approval"));
+            assertEquals(
+                    "Custom task",
+                    nativeCompiler
+                            .linkSystemSource(
+                                    persona,
+                                    workspace,
+                                    "Custom task\n",
+                                    mode,
+                                    Invocation.LOCAL_NATIVE)
+                            .text());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            nativeCompiler.linkSystemSource(
+                                    persona, workspace, null, mode, Invocation.LOCAL_NATIVE));
             var compiled = compiler(32000).compile(persona, workspace, null, history, 1.1, mode);
             var messages = compiled.messages();
             var response =

@@ -105,7 +105,7 @@ public class PromptHandler {
         if (opt.isEmpty()) {
             return Frame.Error.ofError(
                     "No active session in this workspace. Use /session create <pattern> or"
-                            + " /session activate <name>.");
+                            + " /session activate <id>.");
         }
         LlmConfig config = opt.get();
         String sessionId = sessionService.activeSession(terminalId).orElseThrow();

@@ -20,6 +20,7 @@ import top.focess.veto.agent.intercept.Gateway;
 import top.focess.veto.agent.intercept.GatewayResult;
 import top.focess.veto.agent.screening.DangerComputation;
 import top.focess.veto.agent.screening.DeployerPolicy;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.agent.screening.ProtectedSet;
 import top.focess.veto.agent.screening.SlmScreeningProvider;
 import top.focess.veto.agent.tool.ToolCallContext;
@@ -31,6 +32,7 @@ import top.focess.veto.agent.workspace.Workspace;
 import top.focess.veto.api.agent.AgentResult;
 import top.focess.veto.api.agent.AgentState;
 import top.focess.veto.api.agent.tool.AgentTool;
+import top.focess.veto.api.credentials.VaultAccess;
 import top.focess.veto.api.llm.ToolCall;
 import top.focess.veto.api.llm.ToolResultPresentationMode;
 import top.focess.veto.api.plugin.PluginHost;
@@ -100,7 +102,8 @@ public final class SecretAgentHostFixture implements PluginAgentHostFactory {
                             List.of(),
                             context,
                             PluginTestSupport.sessionPlugins(plugins),
-                            PluginTestSupport.eventManager(plugins));
+                            PluginTestSupport.eventManager(plugins),
+                            new DeployerPolicyConfiguration());
             tools.afterSingletonsInstantiated();
             engine.set(tools);
             return plugins;
@@ -181,19 +184,15 @@ public final class SecretAgentHostFixture implements PluginAgentHostFactory {
                                                                                     .resolveDefinition(
                                                                                             name));
                                                             for (var value : secrets) {
-                                                                if (!text.contains(value)) continue;
+
+                                                                var arguments =
+                                                                        selectionArguments(
+                                                                                text, value);
+                                                                if (arguments == null) continue;
                                                                 var call =
                                                                         new ToolCall(
                                                                                 name,
-                                                                                Map.of(
-                                                                                        "value",
-                                                                                        value,
-                                                                                        "visibility",
-                                                                                        "PRIVATE",
-                                                                                        "service",
-                                                                                        "github",
-                                                                                        "label",
-                                                                                        "Repository"),
+                                                                                arguments,
                                                                                 UUID.randomUUID()
                                                                                         .toString());
                                                                 var invocation =
@@ -208,6 +207,12 @@ public final class SecretAgentHostFixture implements PluginAgentHostFactory {
                                                                                 call,
                                                                                 definition,
                                                                                 invocation);
+                                                                if (prepared == null)
+                                                                    throw new AssertionError(
+                                                                            "Import preparation missing");
+                                                                prepared.chooseImport(
+                                                                        VaultAccess.ImportDecision
+                                                                                .PERMANENT);
                                                                 var screened =
                                                                         (GatewayResult.Screened)
                                                                                 gateway.screen(
@@ -249,8 +254,7 @@ public final class SecretAgentHostFixture implements PluginAgentHostFactory {
                                                             }
                                                             result.complete(
                                                                     AgentResult.success(
-                                                                            "{\"tool_calls\":[]}",
-                                                                            Map.of()));
+                                                                            "", Map.of()));
                                                         } catch (Throwable failure) {
                                                             result.completeExceptionally(failure);
                                                         } finally {
@@ -295,5 +299,62 @@ public final class SecretAgentHostFixture implements PluginAgentHostFactory {
                 }
             };
         };
+    }
+
+    private static Map<@NonNull String, Object> selectionArguments(
+            @NonNull String prompt, @NonNull String value) {
+        var numbered = prompt.lines().filter(row -> row.matches("[0-9]+ \\| .*")).toList();
+        var expected = value.lines().toList();
+        if (expected.isEmpty()) return null;
+        for (int i = 0; i + expected.size() <= numbered.size(); i++) {
+            var matches = true;
+            for (int j = 0; j < expected.size(); j++) {
+                var row = numbered.get(i + j);
+                var body = row.substring(row.indexOf(" | ") + 3);
+                var selected = expected.get(j);
+                matches &=
+                        expected.size() == 1
+                                ? body.contains(selected)
+                                : j == 0
+                                        ? body.endsWith(selected)
+                                        : j == expected.size() - 1
+                                                ? body.startsWith(selected)
+                                                : body.equals(selected);
+            }
+            if (!matches) continue;
+            if (expected.size() == 1) {
+                return Map.of(
+                        "startLine",
+                        i + 1,
+                        "endLine",
+                        i + 1,
+                        "startText",
+                        value,
+                        "endText",
+                        value,
+                        "visibility",
+                        "PRIVATE",
+                        "service",
+                        "github",
+                        "label",
+                        "Repository");
+            }
+            return Map.of(
+                    "startLine",
+                    i + 1,
+                    "endLine",
+                    i + expected.size(),
+                    "startText",
+                    expected.getFirst(),
+                    "endText",
+                    expected.getLast(),
+                    "visibility",
+                    "PRIVATE",
+                    "service",
+                    "github",
+                    "label",
+                    "Repository");
+        }
+        return null;
     }
 }

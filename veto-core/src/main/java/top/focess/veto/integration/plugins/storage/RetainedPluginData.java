@@ -3,15 +3,13 @@ package top.focess.veto.integration.plugins.storage;
 import jakarta.persistence.EntityManager;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.jspecify.annotations.NonNull;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.server.ResponseStatusException;
 import top.focess.veto.api.plugin.PluginScope;
 import top.focess.veto.api.plugin.PluginState;
-import top.focess.veto.controller.RequestAuthorization;
 import top.focess.veto.integration.plugins.PluginManager;
 import top.focess.veto.plugin.runtime.ManagedPlugin;
 import top.focess.veto.plugin.runtime.ScriptPlugin;
@@ -57,28 +55,27 @@ public class RetainedPluginData {
 
     private final @NonNull EntityManager database;
     private final @NonNull PluginManager plugins;
-    private final @NonNull RequestAuthorization authorization;
 
     /** Creates the host-managed read-only inventory. */
-    public RetainedPluginData(
-            @NonNull EntityManager database,
-            @NonNull PluginManager plugins,
-            @NonNull RequestAuthorization authorization) {
+    public RetainedPluginData(@NonNull EntityManager database, @NonNull PluginManager plugins) {
         this.database = database;
         this.plugins = plugins;
-        this.authorization = authorization;
     }
 
     /** Lists only metadata from one scope kind; application records require an administrator. */
     @Transactional(readOnly = true)
-    public @NonNull Page list(@NonNull PluginScope kind, String pluginId, String after, int limit) {
-        UUID userId = authorization.requireUserId();
+    public @NonNull Page list(
+            @NonNull UUID userId,
+            boolean admin,
+            @NonNull PluginScope kind,
+            String pluginId,
+            String after,
+            int limit) {
         if (kind == PluginScope.AGENT)
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST, "Agent-scoped storage is not available");
-        if (kind == PluginScope.APPLICATION) authorization.requireAdmin();
-        if (limit < 1 || limit > 100)
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Limit must be 1 to 100");
+            throw new IllegalArgumentException("Agent-scoped storage is not available");
+        if (kind == PluginScope.APPLICATION && !admin)
+            throw new SecurityException("Administrator role required");
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("Limit must be 1 to 100");
         String query =
                 "select r from PluginRecord r where r.kind = :kind and r.id > :after"
                         + userClause(kind)
@@ -98,32 +95,30 @@ public class RetainedPluginData {
     }
 
     /**
-     * Exports exactly one authorized stored document; missing and unauthorized IDs both yield 404.
+     * Exports exactly one authorized stored document; missing and unauthorized IDs both produce an
+     * empty result.
      */
     @Transactional(readOnly = true)
-    public @NonNull Export export(@NonNull String id) {
-        UUID userId = authorization.requireUserId();
+    public @NonNull Optional<@NonNull Export> export(
+            @NonNull UUID userId, boolean admin, @NonNull String id) {
         PluginRecord row = database.find(PluginRecord.class, id);
-        if (row == null) throw notFound();
+        if (row == null) return Optional.empty();
         PluginScope kind;
         try {
             kind = PluginScope.valueOf(row.kind);
         } catch (IllegalArgumentException invalid) {
-            throw notFound();
+            return Optional.empty();
         }
+        if (kind == PluginScope.AGENT) return Optional.empty();
         if (kind == PluginScope.APPLICATION) {
-            try {
-                authorization.requireAdmin();
-            } catch (ResponseStatusException denied) {
-                throw notFound();
-            }
+            if (!admin) return Optional.empty();
         } else if (row.user == null
                 || !userId.equals(row.user.getUserId())
                 || (kind == PluginScope.SESSION
                         && (row.session == null || !userId.equals(row.session.getUserId())))) {
-            throw notFound();
+            return Optional.empty();
         }
-        return new Export(metadata(row), row.payload);
+        return Optional.of(new Export(metadata(row), row.payload));
     }
 
     private static @NonNull String userClause(@NonNull PluginScope kind) {
@@ -174,9 +169,5 @@ public class RetainedPluginData {
                 row.payload.getBytes(StandardCharsets.UTF_8).length,
                 presence,
                 Interpretation.OPAQUE);
-    }
-
-    private static @NonNull ResponseStatusException notFound() {
-        return new ResponseStatusException(HttpStatus.NOT_FOUND, "Plugin record not found");
     }
 }

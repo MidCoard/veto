@@ -17,6 +17,7 @@ import top.focess.command.CommandPermission;
 import top.focess.command.CommandResult;
 import top.focess.veto.agent.continuation.RequestContinuationStore;
 import top.focess.veto.agent.intercept.HitlRecordRepository;
+import top.focess.veto.agent.screening.DeployerPolicyConfiguration;
 import top.focess.veto.api.event.*;
 import top.focess.veto.api.plugin.Scope;
 import top.focess.veto.api.plugin.contract.StandardContributionPoints;
@@ -75,7 +76,7 @@ class RegistrationHooksTest {
                             vault,
                             lifecycle,
                             accounts,
-                            new SignupPolicy("public", "LOCAL"));
+                            new SignupPolicy("public", new DeployerPolicyConfiguration()));
             var controller = new AuthController(auth);
             var sender = mock(VetoCommandSender.class);
             when(sender.hasPermission(any(CommandPermission.class))).thenReturn(true);
@@ -228,7 +229,7 @@ class RegistrationHooksTest {
                             vault,
                             lifecycle,
                             accounts(users, vault, lifecycle, plugins, transactions),
-                            new SignupPolicy("public", "LOCAL"));
+                            new SignupPolicy("public", new DeployerPolicyConfiguration()));
             assertEquals(
                     AuthException.Kind.INVALID_INPUT,
                     assertThrows(
@@ -269,6 +270,7 @@ class RegistrationHooksTest {
                 mock(ScopedPluginStorage.class),
                 mock(HitlRecordRepository.class),
                 mock(RequestContinuationStore.class),
+                mock(),
                 transactions);
     }
 }

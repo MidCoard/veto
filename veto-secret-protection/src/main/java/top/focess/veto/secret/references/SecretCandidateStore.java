@@ -10,11 +10,14 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.NonNull;
+import top.focess.veto.api.agent.tool.CredentialReference;
 import top.focess.veto.api.plugin.Scope;
 
 /** Bounded transient captures. No raw-value lookup is exposed to tools or model callers. */
@@ -27,6 +30,7 @@ public final class SecretCandidateStore {
     /** Lifecycle state of a captured candidate. */
     public enum State {
         AVAILABLE,
+        SESSION,
         IMPORTED,
         EXPIRED,
         DISCARDED
@@ -101,14 +105,96 @@ public final class SecretCandidateStore {
             @NonNull String input,
             @NonNull String value,
             boolean preserveLines) {
-        if (value.isEmpty() || value.length() > maxValueBytes || !input.contains(value))
+        if (value.isEmpty() || !input.contains(value))
             throw new IllegalArgumentException("Credential must be an exact nonempty source value");
+        if (value.getBytes(StandardCharsets.UTF_8).length > maxValueBytes)
+            throw new IllegalStateException("Secret candidate capacity exceeded");
         List<Span> matches = new ArrayList<>();
+        addOccurrences(matches, input, value, "slm-detected");
+        return captureMatches(scope, sourceId, input, preserveLines, matches, Set.of());
+    }
+
+    /** Only live candidates of this user can affect their proposed outbound arguments. */
+    public synchronized boolean containsValue(@NonNull UUID userId, @NonNull String text) {
+        expire();
+        for (var candidate : entries.values()) {
+            var value = candidate.value;
+            if (value != null && candidate.scope.userId().equals(userId) && text.contains(value))
+                return true;
+        }
+        return false;
+    }
+
+    private static void addOccurrences(
+            @NonNull List<Span> matches,
+            @NonNull String input,
+            @NonNull String value,
+            @NonNull String category) {
+        int end = 0;
         for (int start = input.indexOf(value);
                 start >= 0;
-                start = input.indexOf(value, start + value.length()))
-            matches.add(new Span(start, start + value.length(), "slm-detected"));
-        return captureMatches(scope, sourceId, input, preserveLines, matches);
+                start = input.indexOf(value, start + 1)) {
+            if (start < end)
+                throw new IllegalStateException("Credential occurrences overlap partially");
+            end = start + value.length();
+            matches.add(new Span(start, end, category));
+        }
+    }
+
+    /** Remember masks present at admission so expiry during inference cannot expose their text. */
+    public synchronized @NonNull Set<@NonNull String> knownReferences(
+            Scope.@NonNull AgentScope scope, @NonNull String sourceId, @NonNull String input) {
+        var known = captureMatches(scope, sourceId, input, false, List.of(), Set.of());
+        Set<@NonNull String> required = new HashSet<>();
+        for (var descriptor : known.candidates()) required.add(descriptor.reference());
+        return required;
+    }
+
+    /** Apply both stages on original offsets. Only admitted imports have a vault receipt. */
+    public synchronized @NonNull String maskForPublication(
+            Scope.@NonNull AgentScope scope,
+            @NonNull String sourceId,
+            @NonNull String input,
+            boolean preserveLines,
+            @NonNull Set<@NonNull String> required) {
+        return maskForPublication(scope, sourceId, input, preserveLines, required, Set.of());
+    }
+
+    /** Refused selections are erased without retaining a usable candidate. */
+    public synchronized @NonNull String maskForPublication(
+            Scope.@NonNull AgentScope scope,
+            @NonNull String sourceId,
+            @NonNull String input,
+            boolean preserveLines,
+            @NonNull Set<@NonNull String> required,
+            @NonNull Set<@NonNull String> declined) {
+        List<Span> matches = new ArrayList<>();
+        for (var value : declined) {
+            if (value.isEmpty()) throw new IllegalArgumentException("Empty credential selection");
+            addOccurrences(matches, input, value, "declined");
+        }
+        for (var value : CredentialRules.find(input))
+            addOccurrences(matches, input, value, "rule-detected");
+        var captured = captureMatches(scope, sourceId, input, preserveLines, matches, required);
+        String text = captured.text();
+        for (var descriptor : captured.candidates().stream().distinct().toList()) {
+            var entry = entries.get(descriptor.reference());
+            var receipt = entry == null ? null : entry.imported;
+            if (receipt != null)
+                text =
+                        text.replace(
+                                "[SECRET_REF:" + descriptor.reference() + "]",
+                                "[SECRET_REF:" + receipt.credentialRef() + "]");
+        }
+        return text;
+    }
+
+    private void requireActive(Scope.@NonNull AgentScope scope) {
+        if (closedUsers.contains(scope.userId())
+                || retiredSessions.contains(
+                        new SecretSessionIdentity(scope.userId(), scope.session())))
+            throw new IllegalStateException("Secret capture is unavailable");
+        expire();
     }
 
     private @NonNull Capture captureMatches(
@@ -116,23 +202,24 @@ public final class SecretCandidateStore {
             @NonNull String sourceId,
             @NonNull String input,
             boolean preserveLines,
-            @NonNull List<Span> detected) {
-        if (closedUsers.contains(scope.userId())
-                || retiredSessions.contains(
-                        new SecretSessionIdentity(scope.userId(), scope.session())))
-            throw new IllegalStateException("Secret capture is unavailable");
-        expire();
+            @NonNull List<Span> detected,
+            @NonNull Set<@NonNull String> required) {
+        requireActive(scope);
+        for (var reference : required) {
+            var entry = entries.get(reference);
+            if (entry == null || !entry.belongsTo(scope) || entry.value == null)
+                throw new IllegalStateException("Secret reference expired before publication");
+        }
         var references = referenceRanges(scope, input);
+        var declined =
+                detected.stream().filter(span -> span.category().equals("declined")).toList();
         List<Span> matches = new ArrayList<>(detected);
         Map<String, SecretCandidate> known = new LinkedHashMap<>();
         for (SecretCandidate entry : entries.values()) {
             String value = entry.value;
-            if (!entry.scope.equals(scope) || value == null) continue;
+            if (!entry.belongsTo(scope) || value == null) continue;
             known.put(value, entry);
-            for (int index = input.indexOf(value);
-                    index >= 0;
-                    index = input.indexOf(value, index + value.length()))
-                matches.add(new Span(index, index + value.length(), entry.descriptor.category()));
+            addOccurrences(matches, input, value, entry.descriptor.category());
         }
         matches.sort(
                 Comparator.comparingInt(Span::start)
@@ -148,16 +235,29 @@ public final class SecretCandidateStore {
                         .sum();
         long count = entries.values().stream().filter(entry -> entry.value != null).count();
         for (var match : matches) {
-            if (match.start() < end) continue;
+            if (match.start() < end) {
+                if (match.end() > end)
+                    throw new IllegalStateException("Secret captures overlap partially");
+                continue;
+            }
             boolean insideReference = false;
             for (int[] range : references) {
                 if (match.start() >= range[1] || match.end() <= range[0]) continue;
                 if (match.start() < range[0] || match.end() > range[1])
                     throw new IllegalStateException("Secret capture overlaps a reference");
+                // A validated marker encloses its bare vault ID. The outer range owns both.
                 insideReference = true;
+                break;
             }
             if (insideReference) continue;
             String value = input.substring(match.start(), match.end());
+            if (declined.stream()
+                    .anyMatch(span -> span.start() < match.end() && span.end() > match.start())) {
+                text.append(input, end, match.start()).append("[REDACTED]");
+                if (preserveLines) appendLineBreaks(text, input, match);
+                end = match.end();
+                continue;
+            }
             SecretCandidate entry = known.get(value);
             if (entry == null) {
                 int size = value.getBytes(StandardCharsets.UTF_8).length;
@@ -184,12 +284,7 @@ public final class SecretCandidateStore {
                     .append("[SECRET_REF:")
                     .append(entry.descriptor.reference())
                     .append(']');
-            if (preserveLines) {
-                for (int position = match.start(); position < match.end(); position++) {
-                    char character = input.charAt(position);
-                    if (character == '\r' || character == '\n') text.append(character);
-                }
-            }
+            if (preserveLines) appendLineBreaks(text, input, match);
             captured.add(entry.descriptor);
             end = match.end();
         }
@@ -197,6 +292,14 @@ public final class SecretCandidateStore {
         entries.putAll(added);
         trimTombstones();
         return new Capture(text.toString(), List.copyOf(captured));
+    }
+
+    private static void appendLineBreaks(
+            @NonNull StringBuilder text, @NonNull String input, @NonNull Span match) {
+        for (int position = match.start(); position < match.end(); position++) {
+            char character = input.charAt(position);
+            if (character == '\r' || character == '\n') text.append(character);
+        }
     }
 
     private record Span(int start, int end, @NonNull String category) {}
@@ -207,14 +310,22 @@ public final class SecretCandidateStore {
         var matcher = REFERENCE.matcher(input);
         while (matcher.find()) {
             String reference = matcher.group(1);
+            // An opaque vault ID is transferable. Only an owner-checked service lease can resolve
+            // it.
+            if (reference != null
+                    && reference.startsWith("cred_")
+                    && reference.matches(CredentialReference.ID)) {
+                ranges.add(new int[] {matcher.start(), matcher.end()});
+                continue;
+            }
             SecretCandidate entry = reference == null ? null : resolveReference(scope, reference);
-            if (entry == null || !entry.scope.equals(scope) || entry.value == null)
+            if (entry == null || !entry.belongsTo(scope) || entry.value == null)
                 throw new IllegalStateException("Secret reference is unavailable");
             ranges.add(new int[] {matcher.start(), matcher.end()});
         }
         for (var entry : entries.values()) {
             var receipt = entry.imported;
-            if (receipt == null || !entry.scope.equals(scope)) continue;
+            if (receipt == null || !entry.belongsTo(scope)) continue;
             String reference = receipt.credentialRef();
             for (int index = input.indexOf(reference);
                     index >= 0;
@@ -230,9 +341,48 @@ public final class SecretCandidateStore {
             Scope.@NonNull AgentScope scope, @NonNull String reference) {
         expire();
         SecretCandidate entry = entries.get(reference);
-        return entry == null || !entry.scope.equals(scope)
+        return entry == null || !entry.belongsTo(scope)
                 ? Optional.empty()
                 : Optional.of(entry.descriptor);
+    }
+
+    /** An approved session credential survives agent turnover but never session retirement. */
+    public synchronized void saveTemporary(
+            Scope.@NonNull AgentScope scope, @NonNull String reference, String service) {
+        requireActive(scope);
+        var entry = entries.get(reference);
+        if (entry == null
+                || !entry.belongsTo(scope)
+                || entry.value == null
+                || entry.imported != null)
+            throw new IllegalStateException("Session credential is unavailable");
+        var d = entry.descriptor;
+        if (d.state() == State.SESSION && !Objects.equals(entry.service, service))
+            throw new IllegalArgumentException("Credential service binding cannot be changed");
+        entry.service = service;
+        entry.descriptor =
+                new Descriptor(
+                        d.reference(),
+                        d.sourceId(),
+                        d.start(),
+                        d.end(),
+                        d.category(),
+                        Instant.MAX,
+                        State.SESSION);
+    }
+
+    /** A promoted candidate cannot bypass its service restriction through its earlier marker. */
+    public synchronized @NonNull Optional<char @NonNull []> copyTemporary(
+            Scope.@NonNull AgentScope scope, @NonNull String reference, @NonNull String service) {
+        requireActive(scope);
+        var entry = entries.get(reference);
+        if (entry == null
+                || !entry.belongsTo(scope)
+                || entry.imported != null
+                || (entry.service != null && !service.equals(entry.service)))
+            return Optional.empty();
+        var value = entry.value;
+        return value == null ? Optional.empty() : Optional.of(value.toCharArray());
     }
 
     /** Returns an owned live value; callers enforce browser or tool disclosure authorization. */
@@ -244,19 +394,19 @@ public final class SecretCandidateStore {
                 || retiredSessions.contains(
                         new SecretSessionIdentity(scope.userId(), scope.session()))
                 || entry == null
-                || !entry.scope.equals(scope)) return Optional.empty();
+                || !entry.belongsTo(scope)) return Optional.empty();
         return Optional.ofNullable(entry.value);
     }
 
     private SecretCandidate resolveReference(
             Scope.@NonNull AgentScope scope, @NonNull String reference) {
         var candidate = entries.get(reference);
-        if (candidate != null && candidate.scope.equals(scope)) return candidate;
+        if (candidate != null && candidate.belongsTo(scope)) return candidate;
         return entries.values().stream()
                 .filter(
                         entry -> {
                             var receipt = entry.imported;
-                            return entry.scope.equals(scope)
+                            return entry.belongsTo(scope)
                                     && receipt != null
                                     && receipt.credentialRef().equals(reference);
                         })
@@ -264,15 +414,21 @@ public final class SecretCandidateStore {
                 .orElse(null);
     }
 
-    /** Storage transition only. The trusted caller must validate the execution permit first. */
-    public synchronized void recordImport(
+    /**
+     * Validate live ownership before the vault write. Expiry and retirement wait for publication.
+     */
+    public synchronized @NonNull ImportReceipt recordImport(
             Scope.@NonNull AgentScope scope,
             @NonNull String reference,
-            @NonNull ImportReceipt receipt) {
+            String service,
+            @NonNull Function<@NonNull Optional<ImportReceipt>, @NonNull ImportReceipt> writer) {
         expire();
         var entry = entries.get(reference);
-        if (entry == null || !entry.scope.equals(scope) || entry.value == null)
+        if (entry == null || !entry.belongsTo(scope) || entry.value == null)
             throw new IllegalStateException("Secret reference is unavailable");
+        if (entry.service != null && !entry.service.equals(service))
+            throw new IllegalArgumentException("Credential service binding cannot be changed");
+        var receipt = writer.apply(Optional.ofNullable(entry.imported));
         if (entry.imported != null && !entry.imported.equals(receipt))
             throw new IllegalStateException("Credential receipt changed");
         entry.imported = receipt;
@@ -284,8 +440,9 @@ public final class SecretCandidateStore {
                         d.start(),
                         d.end(),
                         d.category(),
-                        d.expiresAt(),
+                        d.state() == State.SESSION ? clock.instant().plus(ttl) : d.expiresAt(),
                         State.IMPORTED);
+        return receipt;
     }
 
     /** Discards the captured values of one userId/session; does not block future captures. */
@@ -304,7 +461,10 @@ public final class SecretCandidateStore {
      */
     public synchronized void discardAgent(Scope.@NonNull AgentScope scope) {
         entries.values().stream()
-                .filter(entry -> entry.scope.equals(scope))
+                .filter(
+                        entry ->
+                                entry.scope.equals(scope)
+                                        && entry.descriptor.state() != State.SESSION)
                 .forEach(entry -> entry.discard(State.DISCARDED));
     }
 
@@ -320,6 +480,7 @@ public final class SecretCandidateStore {
      */
     public synchronized void closeUser(@NonNull UUID userId) {
         closedUsers.add(userId);
+        retiredSessions.removeIf(identity -> identity.userId().equals(userId));
         discardUser(userId);
     }
 
@@ -366,6 +527,15 @@ public final class SecretCandidateStore {
         @NonNull Descriptor descriptor;
         String value;
         ImportReceipt imported;
+        String service;
+
+        boolean belongsTo(Scope.@NonNull AgentScope requested) {
+            return scope.equals(requested)
+                    || (descriptor.state() == State.SESSION
+                            && scope.userId().equals(requested.userId())
+                            && scope.session().equals(requested.session()));
+        }
+
         final int bytes;
 
         SecretCandidate(

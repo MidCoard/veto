@@ -128,6 +128,7 @@ public final class PromptInputs {
 
     /** Projects the workspace's path mode and roots into prompt input facts. */
     public static @NonNull WorkspaceInput workspace(@NonNull Workspace workspace) {
+        if (workspace.roots().isEmpty()) return new WorkspaceInput("NONE", List.of());
         Path operational = workspace.pathResolver().operationalRoot();
         return new WorkspaceInput(
                 workspace.pathMode().name(),
