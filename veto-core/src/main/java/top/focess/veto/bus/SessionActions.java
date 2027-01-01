@@ -4,6 +4,7 @@ import jakarta.annotation.PreDestroy;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import top.focess.veto.api.plugin.Scope;
+import top.focess.veto.api.util.Threads;
 import top.focess.veto.contract.Frame;
 import top.focess.veto.model.AgentInstanceRepository;
 import top.focess.veto.model.SessionRepository;
@@ -27,6 +29,7 @@ public class SessionActions {
     private final @NonNull AgentSessions runtime;
     private final @NonNull SessionRepository sessions;
     private final @NonNull AgentInstanceRepository agents;
+    private final @NonNull List<@NonNull Thread> deliveryWorkers = new CopyOnWriteArrayList<>();
     private final @NonNull ThreadPoolExecutor delivery =
             new ThreadPoolExecutor(
                     1,
@@ -34,7 +37,17 @@ public class SessionActions {
                     0,
                     TimeUnit.SECONDS,
                     new ArrayBlockingQueue<>(512),
-                    Thread.ofPlatform().daemon().name("session-actions").factory());
+                    task -> {
+                        deliveryWorkers.removeIf(
+                                worker -> worker.getState() == Thread.State.TERMINATED);
+                        var worker =
+                                Thread.ofPlatform()
+                                        .daemon()
+                                        .name("session-actions")
+                                        .unstarted(task);
+                        deliveryWorkers.add(worker);
+                        return worker;
+                    });
 
     /** Creates the resource publisher on top of runtime sessions and the agent registry. */
     public SessionActions(
@@ -135,5 +148,16 @@ public class SessionActions {
     public void close() {
         delivery.shutdownNow();
         delivery.close();
+        // The executor signals termination from its worker before that thread exits.
+        boolean interrupted = false;
+        while (true) {
+            try {
+                Threads.joinAll(deliveryWorkers);
+                break;
+            } catch (InterruptedException stopping) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 }

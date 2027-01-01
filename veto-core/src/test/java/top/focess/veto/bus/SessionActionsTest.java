@@ -50,6 +50,8 @@ class SessionActionsTest {
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             service.changed(UUID.randomUUID(), "agents");
             assertTrue(entered.await(2, TimeUnit.SECONDS));
+            var queuedSession = UUID.randomUUID();
+            service.changed(queuedSession, "groups");
             var closing = workers.submit(service::close);
             try {
                 assertTrue(interrupted.await(2, TimeUnit.SECONDS));
@@ -61,6 +63,7 @@ class SessionActionsTest {
             var running = worker.get();
             assertNotNull(running);
             assertFalse(running.isAlive());
+            verify(sessions, never()).findById(queuedSession.toString());
         } finally {
             release.countDown();
             service.close();
