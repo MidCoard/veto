@@ -108,12 +108,12 @@ public final class ConstrainedSubprocessSubstrate implements SandboxSubstrate {
         Duration effectiveTimeout = boundedTimeout(timeout, h.profile().maxWallClock());
         Path workdir = resolveUnderWorkspace(h, cwd);
         List<PreparedSandboxProcess> builders = new ArrayList<>();
-        for (Command c : cmds) {
-            builders.add(processBuilderFor(c, workdir, h.profile()));
-        }
 
         try {
             try {
+                for (Command c : cmds) {
+                    builders.add(processBuilderFor(c, workdir, h.profile()));
+                }
                 return switch (connect) {
                     case PIPE -> runPipeline(builders, effectiveTimeout, h);
                     case RUN_ALL, STOP_ON_FAILURE ->
@@ -227,7 +227,7 @@ public final class ConstrainedSubprocessSubstrate implements SandboxSubstrate {
         }
         KernelSandboxSubstrate.PreparedCommand prepared = null;
         List<String> launchCommand = command;
-        if (kernelWall != null && kernelWall.isAvailable()) {
+        if (kernelWall != null) {
             prepared = kernelWall.prepareCommand(command, profile, workdir);
             launchCommand = prepared.command();
         }

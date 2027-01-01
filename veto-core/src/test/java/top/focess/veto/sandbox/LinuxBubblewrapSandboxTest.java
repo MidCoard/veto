@@ -1,6 +1,7 @@
 package top.focess.veto.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,9 +12,27 @@ import java.util.List;
 import java.util.Set;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class LinuxBubblewrapSandboxTest {
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void availabilityFollowsTheConfiguredExecutable(@TempDir @NonNull Path root) throws Exception {
+        Path launcher = root.resolve("launcher");
+        Path renamed = root.resolve("renamed-launcher");
+        var sandbox = new LinuxBubblewrapSandbox(launcher);
+
+        assertFalse(sandbox.isAvailable());
+        assertEquals(launcher, Files.createSymbolicLink(launcher, currentJavaExecutable()));
+        assertTrue(sandbox.isAvailable());
+
+        assertEquals(renamed, Files.move(launcher, renamed));
+        assertFalse(sandbox.isAvailable());
+        assertTrue(new LinuxBubblewrapSandbox(renamed).isAvailable());
+    }
 
     @Test
     void commandUsesReadOnlyRootNamespacesWorkspaceBindAndInnerSeccomp(@TempDir @NonNull Path root)

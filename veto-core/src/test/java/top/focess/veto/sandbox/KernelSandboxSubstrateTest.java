@@ -1,6 +1,11 @@
 package top.focess.veto.sandbox;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
@@ -51,10 +56,53 @@ class KernelSandboxSubstrateTest {
         KernelSandboxSubstrate substrate = new KernelSandboxSubstrate();
         boolean available = substrate.isAvailable();
         String os = System.getProperty("os.name", "").toLowerCase();
-        if (os.contains("win") || os.contains("mac")) {
+        if (os.contains("linux")) {
+            assertEquals(
+                    new LinuxBubblewrapSandbox().isAvailable(),
+                    available,
+                    "Linux availability must follow Bubblewrap discovery");
+        } else if (os.contains("win")) {
             assertTrue(available, "The mandatory Windows kernel32 bindings must load");
+        } else if (os.contains("mac")) {
+            assertTrue(available, "The macOS Seatbelt launcher must be available");
         } else {
-            assertFalse(available, "No Linux hard wall is implemented yet");
+            assertFalse(available, "Unsupported platforms have no kernel wall");
+        }
+    }
+
+    @Test
+    void lossOfRequiredWallAfterProvisionRefusesForegroundAndBackgroundLaunches(
+            @TempDir @NonNull Path workspace) {
+        var kernel = mock(KernelSandboxSubstrate.class);
+        when(kernel.isAvailable()).thenReturn(true);
+        doCallRealMethod().when(kernel).prepareCommand(anyList(), any(), any());
+        var substrate = new ConstrainedSubprocessSubstrate(kernel);
+        var handle = substrate.provision(SandboxProfile.defaults(workspace));
+        try {
+            when(kernel.isAvailable()).thenReturn(false);
+            var command =
+                    new Command(workspace.resolve("absent-sandbox-target").toString(), List.of());
+            var foregroundFailure =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () ->
+                                    substrate.runCommands(
+                                            handle,
+                                            List.of(command),
+                                            workspace,
+                                            ChainMode.STOP_ON_FAILURE,
+                                            Duration.ofSeconds(10)));
+            var backgroundFailure =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> substrate.startBackground(handle, command, workspace));
+            String unavailable =
+                    "OS sandbox is unavailable on platform "
+                            + System.getProperty("os.name", "").toLowerCase();
+            assertEquals(unavailable, foregroundFailure.getMessage());
+            assertEquals(unavailable, backgroundFailure.getMessage());
+        } finally {
+            substrate.deprovision(handle);
         }
     }
 
