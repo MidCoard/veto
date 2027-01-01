@@ -16,9 +16,7 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
   return (
     <>
       <section class="stack report"><h4>训练报告</h4>
-        {run.progress.completed_step !== undefined && <p>已完成 {decimal.format(run.progress.completed_step)} 步
-          {training?.earlyStopped ? ' · 验证损失连续未改善，已早停' : ''}
-        </p>}
+        {training?.earlyStopped && <p>验证损失连续未改善，训练已提前结束。</p>}
         {training?.validations.length ? (
           <div class="table-scroll" role="region" aria-label="各轮验证" tabindex={0}>
             <table aria-label="各轮验证损失">

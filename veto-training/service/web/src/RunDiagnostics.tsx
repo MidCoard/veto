@@ -26,6 +26,9 @@ export default function RunDiagnostics({ run }: { run: Run }) {
     ...(event.kind === 'process_exit' ? [['进程退出码', event.native_process_exit_code ?? '未知']] : []),
   ] : [];
 
+  if (!event && !incomplete && monitor?.kind !== 'windows_monitor_recovered') {
+    return <p class="muted">{monitor ? '已保存的监控记录中没有告警。' : '暂无监控记录。'}</p>;
+  }
   const recovered = resumed && active.has(run.status) && !unavailable && !incomplete;
   const label = event ? recovered ? '进度已恢复' : '需要关注' : incomplete ? '监控不完整' : monitor ? '监控记录已保存' : '暂无监控记录';
   return <section class="stack report" aria-label="运行诊断">
@@ -43,7 +46,7 @@ export default function RunDiagnostics({ run }: { run: Run }) {
       {event.kind === 'windows_driver_event' && <p>这是同期的驱动事件，训练异常原因仍待确认。</p>}
       <FDisclosure summary="原始诊断记录"><pre>{JSON.stringify(event,null,2)}</pre></FDisclosure>
     </> : <p>
-      {incomplete ? incompleteMessage : monitor ? '当前保存的监控记录未报告异常。历史驱动事件与本次运行告警分开记录。' : '本次运行尚无诊断记录，无法确认监控是否可用。'}
+      {incomplete && incompleteMessage}
     </p>}
   </section>;
 }

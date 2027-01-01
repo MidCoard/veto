@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,80 @@ class DatasetTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def purge(self, **payload):
+        return self.store.purge(self.identifier, {"confirmed": True, "datasetRevision": 1, **payload},
+                                lambda path: None, lambda path: None)
+
+    def test_permanent_delete_requires_confirmation_archive_and_current_revision(self):
+        target = self.store.directory(self.identifier)
+        with self.assertRaisesRegex(ValueError, "确认"):
+            self.purge(confirmed=1)
+        with self.assertRaisesRegex(ValueError, "归档"):
+            self.purge(datasetRevision=0)
+        self.store.mutate(self.identifier, "archive", {"datasetRevision": 0})
+        for stale in (None, True, 0, 1.0):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "刷新"):
+                self.purge(datasetRevision=stale)
+        self.store.jobs["fixture"] = {"dataset": self.identifier, "status": "running"}
+        with self.assertRaisesRegex(ValueError, "批量"):
+            self.purge()
+        self.store.jobs.clear()
+        sibling = self.store.create("Core", "instruction")
+        self.assertEqual({"deleted": True}, self.purge())
+        self.assertFalse(target.exists())
+        self.assertEqual([sibling], [row["id"] for row in self.store.catalog()])
+
+    def test_permanent_delete_preserves_nonmanaged_and_linked_content(self):
+        path = self.store.directory(self.identifier)
+        self.store.mutate(self.identifier, "archive", {"datasetRevision": 0})
+        foreign = path / "unmanaged.jsonl"
+        foreign.write_text("preserve")
+        with self.assertRaisesRegex(ValueError, "非受管"):
+            self.purge()
+        self.assertEqual("preserve", foreign.read_text())
+        foreign.unlink()
+        external = self.root / "external.jsonl"
+        external.write_text("also preserve")
+        link = path / "files" / ("a" * 32 + ".jsonl")
+        os.link(external, link)
+        with self.assertRaisesRegex(ValueError, "非受管"):
+            self.purge()
+        self.assertEqual("also preserve", external.read_text())
+        self.assertTrue(link.is_file())
+
+    def test_detached_purge_is_hidden_and_resumes_after_partial_cleanup(self):
+        original = self.store.directory(self.identifier)
+        self.store.mutate(self.identifier, "archive", {"datasetRevision": 0})
+
+        def partial_cleanup(path):
+            (path / "dataset.json").unlink()
+            raise PermissionError("blocked")
+
+        with patch.object(datasets.shutil, "rmtree", side_effect=partial_cleanup), self.assertLogs(level="WARNING"):
+            result = self.purge()
+        self.assertFalse(result["deleted"])
+        self.assertTrue(result["cleanupPending"])
+        self.assertEqual([], self.store.catalog())
+        self.assertFalse(original.exists())
+        self.assertEqual(1, len(list(self.store.root.glob("purge-*.pending"))))
+        self.store.recover()
+        self.store.recover_purges(lambda path: None, lambda path: None)
+        self.assertEqual([], list(self.store.root.iterdir()))
+
+    def test_recovery_does_not_remove_a_purge_named_folder_without_intent(self):
+        for identifier in ("0123456789abcdef", "0123456789abcdee"):
+            pending = self.store.root / f"purge-{identifier}-1.pending"
+            pending.mkdir()
+            marker = pending / "dataset.json"
+            marker.write_text("{}")
+            if identifier.endswith("e"):
+                pending.with_suffix(".intent").write_text("0:0")
+        with self.assertLogs(level="WARNING"):
+            self.store.recover_purges(lambda path: None, lambda path: None)
+        for pending in self.store.root.glob("purge-*.pending"):
+            self.assertEqual("{}", (pending / "dataset.json").read_text())
+        self.assertEqual(2, len(list(self.store.root.glob("purge-*.pending"))))
 
     def test_file_disable_split_delete_and_frozen_export(self):
         record = {"instruction": "hello", "output": "safe"}

@@ -11,8 +11,7 @@ Create saves a recipe without training and uses scoped reserve checks to avoid f
 uses its frozen run recipe. Pause is acknowledged only when the worker saves a
 complete checkpoint. Remove deletes the task from the list, persists across service
 restarts and retains historical runs, recipes, datasets and models. Active tasks
-cannot be removed. Disabled presets are omitted. At most ten current profiles and
-twenty runs are listed. Unsaved form dismissal requires discard confirmation.
+cannot be removed. Disabled profiles are omitted. Task and model lists and their run histories share search, paging and row styles. Expand a run to inspect its ID, output, logs and report. The archive offers recovery or confirmed permanent deletion. Keep the exact target visible during confirmation and refusal. Unsaved form dismissal requires discard confirmation.
 
 | Capability | Canonical owner | Source of truth | Verification |
 |---|---|---|---|

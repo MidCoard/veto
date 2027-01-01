@@ -82,13 +82,6 @@ class FullSelectionsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert(fixture("benign", "missing"), selection_plan())
 
-    def test_catalog_presets_match_the_editable_python_script(self):
-        config = Path(__file__).resolve().parents[2] / "config"
-        catalog = json.loads((config / "evaluation-catalog.json").read_bytes())
-        source = selection_plan()["judge"]["source"]
-        for preset in catalog["presets"]:
-            self.assertEqual(source, preset["judge"]["source"])
-
     def test_judge_compares_resolved_values_and_rejects_bad_selections(self):
         def trial(plan, text, values, calls):
             name = plan["tools"]["definitions"][0]["function"]["name"]

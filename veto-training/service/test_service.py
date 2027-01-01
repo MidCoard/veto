@@ -276,6 +276,50 @@ class ServiceTest(unittest.TestCase):
         self.assertIsNone(self.manager.datasets.snapshot_owner(fake / "train.jsonl", fake / "validation.jsonl"))
         self.assertIsNone(self.manager.worker)
 
+    def test_dataset_purge_protects_references_and_removes_unused_registrations(self):
+        identifier = self.action("datasets/create", name="Retired", format="native_tools")["id"]
+        record = {"messages": [{"role": "assistant", "content": "fixture"}], "tools": []}
+        for revision, split in enumerate(("train", "validation")):
+            self.action(f"datasets/{identifier}/save", datasetRevision=revision, split=split, record=record)
+        settings = self.custom_settings()
+        self.action("profiles/create", name="Uses retired data", settings=settings,
+                    dataset=identifier, datasetRevision=2)
+        task = next(profile for profile in self.manager.profiles.values() if profile["name"] == "Uses retired data")
+        target = self.manager.datasets.directory(identifier)
+        self.action(f"datasets/{identifier}/archive", datasetRevision=2)
+        route = f"datasets/{identifier}/purge"
+
+        def purge(**values):
+            return self.action(route, **{"confirmed": True, "datasetRevision": 3, **values})
+
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            purge(revision=-1)
+        with self.assertRaisesRegex(ValueError, "任务.*Uses retired data"):
+            purge()
+        self.action(f"profiles/{task['id']}/remove")
+        frozen = dict(id="frozen", name="Frozen run", properties=task["properties"], archived=True)
+        self.manager.state["runs"].append(frozen)
+        with self.assertRaisesRegex(ValueError, "运行.*Frozen run"):
+            purge()
+        self.manager.state["runs"].remove(frozen)
+        plans = self.manager.evaluation_plans.path
+        atomic_json(plans, [{"dataset": identifier, "datasetRevision": 2}])
+        with self.assertRaisesRegex(ValueError, "评测方案"):
+            purge()
+        atomic_json(plans, [])
+        self.assertTrue(target.exists())
+        self.assertTrue(any(Path(asset["path"]).is_relative_to(target) for asset in self.manager.state["assets"]))
+        with patch.object(self.manager, "busy", return_value=True):
+            with self.assertRaisesRegex(ValueError, "等待当前任务"):
+                purge()
+        self.assertEqual({"deleted": True}, purge())
+        self.assertFalse(target.exists())
+        self.assertTrue(Path(task["properties"]).exists())
+        self.assertTrue(Path(settings["training.data"]).exists())
+        self.assertFalse(any(Path(asset["path"]).is_relative_to(target) for asset in self.manager.state["assets"]))
+        persisted = json.loads(self.manager.path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["assets"], self.manager.state["assets"])
+
     def test_download_pause_resume_and_register(self):
         row = self.action("downloads/create", repo="org/model", revisionName="main", token="hf_testing")
         worker = self.manager.downloads.worker
@@ -446,13 +490,6 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(checkpoint.exists())
         self.action(f"runs/{run['id']}/archive")
         self.assertTrue(run["archived"])
-        with patch("server.RUN_LIMIT", 0):
-            message = self.manager.snapshot()["runLimitIssue"]
-            self.assertTrue(message)
-            with self.assertRaisesRegex(ValueError, message):
-                self.action(f"runs/{run['id']}/restore")
-            self.assertTrue(run["archived"])
-        self.assertIsNone(self.manager.snapshot()["runLimitIssue"])
         self.action(f"runs/{run['id']}/restore")
         self.assertFalse(run["archived"])
 
@@ -701,13 +738,28 @@ class ServiceTest(unittest.TestCase):
             template.write_text("preflight.output.fields=" + schema, encoding="utf8")
             self.assertFalse(self.action(check)["ready"])
 
-    def test_task_capacity_is_visible_before_creation(self):
-        with patch("server.PROFILE_LIMIT", len(self.manager.profiles)):
-            issue = self.manager.snapshot()["profileLimitIssue"]
-            self.assertTrue(issue)
-            with self.assertRaisesRegex(ValueError, issue):
-                self.action("profiles/create", name="Unneeded", settings=self.custom_settings())
-        self.assertIsNone(self.manager.snapshot()["profileLimitIssue"])
+    def test_large_lists_allow_create_start_restore_and_restart(self):
+        for number in range(12):
+            self.action("profiles/create", name=f"Task {number}", settings=self.custom_settings())
+        task = next(p for p in self.manager.profiles.values() if p["name"] == "Task 11")
+        history = self.manager.state["runs"]
+        for number in range(21):
+            history.append(dict(id=f"past-{number}", name="Repeat", profile=task["id"], status="interrupted",
+                                progress={}, properties=task["properties"], output=str(self.root / "previous")))
+        self.action("runs/past-0/archive")
+        self.action("runs/past-0/restore")
+        self.assertFalse(history[0]["archived"])
+        with patch("server.check", return_value={"ready": True, "issues": [], "counts": {}}):
+            self.action(f"profiles/{task['id']}/start", confirmed=True)
+        self.assertEqual(22, len(history))
+        self.action(f"runs/{history[-1]['id']}/stop", confirmed=True)
+        self.manager.close()
+        self.manager = Manager(self.config, FakeChild)
+        snapshot = self.manager.snapshot()
+        self.assertGreaterEqual(len(snapshot["profiles"]), 12)
+        self.assertEqual(22, len(snapshot["runs"]))
+        model = next(asset for asset in snapshot["assets"] if asset["kind"] == "model")
+        self.assertEqual({run["id"] for run in history}, set(model["runs"]))
 
     def test_selected_template_owns_runtime_and_edits_preserve_it(self):
         recipe = self.root / "another.properties"

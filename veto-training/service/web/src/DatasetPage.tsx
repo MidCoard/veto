@@ -1,6 +1,7 @@
 import {FAlert, FButton, FCombobox, FDialog, FDisclosure, FInput, FPageControls, FProgress, FSelect, FTag} from '@focess/ui';
 import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
-import {action, formats, readActionResponse, type Snapshot} from './api';
+import {useRecordList} from './recordList';
+import {action, formats, readActionResponse, type Dataset, type Snapshot} from './api';
 import {RecordEditor, RecordView, type Sample} from './SampleRecord';
 import BulkToolsDialog from './BulkToolsDialog';
 import DeriveDatasetDialog from './DeriveDatasetDialog';
@@ -22,7 +23,7 @@ type RecordPage = {name: string; record: Sample; index: number; total: number; s
 type ToolGroup = {signature: string; function: Sample; count: number};
 const titles = {
   create: '新建数据集', edit: '新增样本', import: '导入 JSONL 文件', record: '样本', delete: '永久删除此文件？',
-  rename: '重命名数据集', archive: '归档此数据集？', restore_dataset: '恢复此数据集？',
+  rename: '重命名数据集', archive: '归档此数据集？', restore_dataset: '恢复此数据集？', purge: '永久删除数据集？',
 };
 type View = keyof typeof titles;
 type Props = {snapshot: Snapshot; disabled: boolean; onRefresh: () => Promise<void>};
@@ -39,6 +40,9 @@ export default defineComponent((props: Props) => {
   const pending = ref(false);
   const error = ref('');
   const dialog = ref<View>();
+  const purgeTarget = shallowRef<{id: string; name: string; revision: number; serviceRevision: number}>();
+  const cleanupNotice = ref('');
+
   const name = ref('');
   const format = ref('instruction');
   const recordPage = shallowRef<RecordPage>();
@@ -60,6 +64,8 @@ export default defineComponent((props: Props) => {
   const toolGroups = shallowRef<ToolGroup[]>([]);
   const dataset = computed(() => props.snapshot.datasets?.find(item => item.id === selected.value));
   const datasets = computed(() => (props.snapshot.datasets ?? []).filter(item => !!item.archived === archived.value));
+  const activeList = useRecordList<Dataset>('数据集','搜索数据集名称', (item, term) => item.name.toLowerCase().includes(term));
+  const archivedList = useRecordList<Dataset>('归档数据集','搜索归档数据集', (item, term) => item.name.toLowerCase().includes(term));
   const overview = ref<HTMLElement>();
   const datasetHeading = ref<HTMLElement>();
   const busy = computed(() => pending.value || loading.value);
@@ -70,6 +76,7 @@ export default defineComponent((props: Props) => {
 
   async function selectDataset(id: string) {
     selected.value = id;
+    filter.value = '';
     page.value = 0;
     query.value = '';
     await nextTick();
@@ -236,6 +243,27 @@ export default defineComponent((props: Props) => {
     }
   }
 
+  async function purge() {
+    const target = purgeTarget.value;
+    if (!target || blocked.value) return;
+    pending.value = true;
+    error.value = '';
+    try {
+      const result = await action({...props.snapshot, revision: target.serviceRevision}, 'datasets/'+target.id+'/purge',
+        {datasetRevision: target.revision, confirmed: true});
+      if (result.deleted !== true && result.cleanupPending !== true) throw new Error('无法确认删除结果，请刷新列表。');
+      cleanupNotice.value = result.cleanupPending ? result.message : '';
+      dialog.value = undefined;
+      purgeTarget.value = undefined;
+      await selectDataset('');
+      await props.onRefresh();
+    } catch (cause) {
+      error.value = (cause as Error).message;
+    } finally {
+      pending.value = false;
+    }
+  }
+
   async function mutate(operation: string, values: Record<string, unknown> = {}) {
     if (blocked.value || (operation !== 'create' && !data.value)) return;
     pending.value = true;
@@ -283,6 +311,7 @@ export default defineComponent((props: Props) => {
       case 'edit': return void mutate('save', {record: draft.value, split: split.value});
       case 'record': return void mutate('update_record', {sample: sample.value, index: recordPage.value?.index, record: draft.value});
       case 'delete': return void mutate(view, {sample: sample.value});
+      case 'purge': return void purge();
       case 'archive':
       case 'restore_dataset': return void mutate(view);
     }
@@ -356,6 +385,7 @@ export default defineComponent((props: Props) => {
   return () => {
     const current = dataset.value;
     const browse = data.value;
+    const list = (archived.value ? archivedList : activeList).view(datasets.value);
     const record = recordPage.value;
     const row = recordRow.value;
     const view = dialog.value;
@@ -376,17 +406,24 @@ export default defineComponent((props: Props) => {
             </FButton>
           </div>
         </div>
+        {cleanupNotice.value && <FAlert tone="warning">{cleanupNotice.value}</FAlert>}
         {error.value && !view && <FAlert tone="danger">{error.value}</FAlert>}
         {!current && <section class="panel flush dataset-overview">
           <h3 ref={overview} tabindex={-1}>{archived.value ? '已归档数据集' : '可用数据集'}</h3>
-          {datasets.value.length ? <ul class="dataset-catalog">
-            {datasets.value.map(item => <li key={item.id}>
-              <FButton variant="ghost" disabled={pending.value} aria-label={item.name} onClick={() => void selectDataset(item.id)}>
+          {list.toolbar}
+          {list.shown.length ? <ul class="dataset-catalog">
+            {list.shown.map(item => <li key={item.id}>
+              <FButton variant="ghost" disabled={pending.value} aria-label={item.name}
+                aria-describedby={`dataset-info-${item.id}`} onClick={() => void selectDataset(item.id)}>
                 <strong translate="no">{item.name}</strong>
-                <span class="muted">{formatOptions.find(option => option.value === item.format)?.label ?? item.format}</span>
+                <span class="muted" id={`dataset-info-${item.id}`}>
+                  {datasets.value.some(other => other.id !== item.id && other.name === item.name) &&
+                    <small class="dataset-id" translate="no">{item.id}</small>}
+                  {formatOptions.find(option => option.value === item.format)?.label ?? item.format}
+                </span>
               </FButton>
             </li>)}
-          </ul> : <p class="empty">{archived.value ? '暂无归档数据集' : '暂无数据集'}</p>}
+          </ul> : <p class="empty">{list.empty}</p>}
         </section>}
         {current && <>
           <div class="panel stack">
@@ -397,9 +434,17 @@ export default defineComponent((props: Props) => {
               </div>
               <FButton variant="secondary" disabled={pending.value} onClick={() => void selectDataset('')}>返回列表</FButton>
             </div>
-            <div class="row">
-              <FButton variant="primary" disabled={blocked.value || !browse || archived.value} onClick={newSample}>新增样本</FButton>
-              <FButton variant="secondary" disabled={blocked.value || !browse || archived.value}
+            {archived.value ? <div class="row">
+              <FButton variant="secondary" disabled={blocked.value || !browse} onClick={() => open('restore_dataset')}>恢复数据集</FButton>
+              <FButton variant="ghost" class="danger-text" disabled={blocked.value || !browse || !current.archived}
+                onClick={() => {
+                  if (!browse) return;
+                  purgeTarget.value = {id: current.id, name: current.name, revision: browse.revision, serviceRevision: props.snapshot.revision};
+                  open('purge');
+                }}>永久删除</FButton>
+            </div> : <div class="row">
+              <FButton variant="primary" disabled={blocked.value || !browse} onClick={newSample}>新增样本</FButton>
+              <FButton variant="secondary" disabled={blocked.value || !browse}
                 onClick={() => { upload.value = undefined; path.value = ''; split.value = 'train'; open('import'); }}>导入 JSONL</FButton>
               {current.format === 'native_tools' && !archived.value && !current.archived && <FButton variant="secondary"
                 disabled={blocked.value || !browse} onClick={event => {
@@ -407,10 +452,8 @@ export default defineComponent((props: Props) => {
                     trigger: event.currentTarget instanceof HTMLElement ? event.currentTarget : null};
                 }}>创建训练副本</FButton>}
               <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => { name.value = current.name; open('rename'); }}>重命名</FButton>
-              <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => open(archived.value ? 'restore_dataset' : 'archive')}>
-                {archived.value ? '恢复数据集' : '归档数据集'}
-              </FButton>
-            </div>
+              <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => open('archive')}>归档数据集</FButton>
+            </div>}
           </div>
           {current.format === 'native_tools' && browse && <div class="panel dataset-tools stack">
             <div class="row">
@@ -478,12 +521,13 @@ export default defineComponent((props: Props) => {
                     editing.value = true;
                   }}>编辑</FButton>}
             </> : <>
-              <FButton disabled={pending.value} onClick={close}>取消</FButton>
-              <FButton variant={view === 'delete' ? 'danger' : 'primary'} loading={pending.value}
+              <FButton variant="secondary" autofocus={view === 'delete' || view === 'purge'} disabled={pending.value} onClick={close}>取消</FButton>
+              <FButton variant={view === 'delete' || view === 'purge' ? 'danger' : 'primary'} loading={pending.value}
                 disabled={blocked.value || ((view === 'create' || view === 'rename') && !name.value.trim())
                   || (view === 'import' && !path.value && !upload.value) || (view === 'edit' && !draftValid.value)
                   || (view === 'delete' && !fileToDelete.value)}
-                onClick={submit}>{view === 'delete' ? '永久删除' : view === 'import' ? '导入' : '保存'}</FButton>
+                onClick={submit}>{view === 'delete' || view === 'purge' ? '永久删除' : view === 'import' ? '导入' :
+                  view === 'archive' ? '归档' : view === 'restore_dataset' ? '恢复' : '保存'}</FButton>
             </>,
           }}
         >
@@ -530,7 +574,14 @@ export default defineComponent((props: Props) => {
                 <strong class="dataset-file" translate="no">{fileToDelete.value?.name}</strong>
                 <p>永久删除此文件及其中的样本。已有训练快照会保留。</p>
               </>}
-              {view === 'archive' && <div>不再用于新任务，文件会保留，可随时恢复。</div>}
+              {view === 'archive' && <p>归档后，新任务无法选择此数据集。文件保留，可随时恢复。</p>}
+              {view === 'restore_dataset' && <p>恢复后可继续编辑和使用「{current?.name}」。</p>}
+              {view === 'purge' && <>
+                <strong class="dataset-file" translate="no">{purgeTarget.value?.name}</strong>
+                <code class="muted" translate="no">数据集编号 {purgeTarget.value?.id}</code>
+                <p>将永久删除此数据集的样本、工具定义和导出快照。删除后无法恢复。</p>
+                <p class="muted">外部导入源文件和独立保存的报告不受影响。</p>
+              </>}
             </div>
           </div>
         </FDialog>

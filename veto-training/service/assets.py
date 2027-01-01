@@ -118,7 +118,8 @@ def describe(asset, references):
     for group, label, values in references:
         if any(kind == asset["kind"] and value and identity(Path(value)) == identity(path)
                for key, kind in FIELDS.items() if (value := values.get(key))):
-            row[group].append(label)
+            if label not in row[group]:
+                row[group].append(label)
     row["trainable"] = asset["kind"] == "model" and asset["format"] == "huggingface" and row["available"]
     return row
 

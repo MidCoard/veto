@@ -158,7 +158,7 @@ export default defineComponent({
       try {
         const data = await evaluationGet<EvaluationCatalog>('/api/evaluation-plans', controller.signal);
         if (catalogRequest !== controller) return;
-        if (![data.plans, data.datasets, data.presets, data.reports].every(Array.isArray)) throw new ApiError('评测方案列表无效。');
+        if (![data.plans, data.datasets, data.reports].every(Array.isArray)) throw new ApiError('评测方案列表无效。');
         catalog.value = data;
         catalogError.value = '';
         if (!data.plans.some(plan => plan.id === chosenPlan.value)) chosenPlan.value = data.plans[0]?.id ?? '';
@@ -292,18 +292,20 @@ export default defineComponent({
       }
     }
 
+    function createPlan(event: Event) {
+      const datasets = catalog.value?.datasets;
+      const dataset = datasets?.find(item => Object.values(item.counts).some(total => total > 0)) ?? datasets?.[0];
+      openPlan(event, defaultPlan(dataset));
+    }
+
     function plansView() {
       const data = catalog.value;
       const plan = selectedPlan.value;
       const dataset = selectedDataset.value;
-      const preferredDataset = data?.datasets.find(item => Object.values(item.counts).some(total => total > 0)) ?? data?.datasets[0];
       return <section class="panel stack">
         <div class="section-head">
           <h3>评测方案</h3>
-          <div class="row">
-            {plan && <FButton variant="secondary" disabled={props.disabled} onClick={event => openPlan(event, plan)}>编辑方案</FButton>}
-            <FButton disabled={props.disabled || !data} onClick={event => openPlan(event, defaultPlan(preferredDataset))}>新建方案</FButton>
-          </div>
+          {plan && <FButton variant="secondary" disabled={props.disabled} onClick={event => openPlan(event, plan)}>编辑方案</FButton>}
         </div>
         {catalogError.value && <FAlert tone="danger" v-slots={{actions: () =>
           <FButton variant="secondary" onClick={loadCatalog}>重试</FButton>}}>{catalogError.value}</FAlert>}
@@ -314,10 +316,6 @@ export default defineComponent({
           Object.values(dataset.counts).filter(total => total > 0).length === 1 && dataset.counts[plan.split] > 0
           ? `${count.format(dataset.counts[plan.split])} 条` : splitNames[plan.split]} · {judgeNames[plan.judge.kind]}</p>}
         {stalePlan.value && <FAlert tone="warning">请编辑方案，检查数据集版本和划分，再开始评测。</FAlert>}
-        {!!data?.presets.length && <FDisclosure summary="从预设创建">
-          <div class="row">{data.presets.map((preset, index) => <FButton key={index} variant="secondary" disabled={props.disabled}
-            onClick={event => openPlan(event, {...preset, id: '', revision: 0})}>{preset.name}</FButton>)}</div>
-        </FDisclosure>}
       </section>;
     }
 
@@ -507,7 +505,10 @@ export default defineComponent({
       </>;
     }
     return ()=><>
-      <div class="section-head page-head"><h2>模型评测</h2></div>
+      <div class="section-head page-head">
+        <h2>模型评测</h2>
+        <FButton disabled={props.disabled || !catalog.value} onClick={createPlan}>新建方案</FButton>
+      </div>
       {plansView()}
       {operationsView()}
       <div class="section-head">

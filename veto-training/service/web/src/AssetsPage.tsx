@@ -1,7 +1,9 @@
-import { FAlert, FButton, FDialog, FDisclosure, FTag } from '@focess/ui';
-import { defineComponent, shallowRef, ref, type PropType } from 'vue';
+import { FAlert, FButton, FDialog } from '@focess/ui';
+import { defineComponent, shallowRef, ref, type PropType, type VNode } from 'vue';
+import { useRecordList } from './recordList';
+import RunHistory from './RunHistory';
 import ModelSources from './ModelSources';
-import { action, type Asset, type Snapshot } from './api';
+import { action, type Asset, type Run, type Snapshot } from './api';
 import { storageSize } from './storageSize';
 
 const formatLabels: Record<string, string> = {
@@ -10,13 +12,17 @@ const formatLabels: Record<string, string> = {
 
 export default defineComponent({
   props: {
+    detail: { type: Function as PropType<(run: Run) => VNode>, required: true },
     snapshot: { type: Object as PropType<Snapshot>, required: true },
     disabled: { type: Boolean, required: true },
     onRefresh: { type: Function as PropType<() => Promise<void>>, required: true },
   },
   setup(props) {
+    const list = useRecordList<Asset>('模型', '搜索模型名称或路径', (asset, needle) =>
+      asset.name.toLowerCase().includes(needle) || asset.path.toLowerCase().includes(needle));
     const error = ref('');
     const pending = ref(false);
+    const expanded = ref<{id:string; section:'path'|'tasks'|'runs'}>();
     const removal = shallowRef<{ asset: Asset; revision: number }>();
 
     async function removeEntry() {
@@ -40,40 +46,55 @@ export default defineComponent({
     }
 
     function modelRow(asset: Asset) {
+      const associated = new Set(asset.runs);
+      const runs = props.snapshot.runs.filter(run => associated.has(run.id));
+      const current = expanded.value?.id === asset.id ? expanded.value.section : undefined;
+      const toggle = (section: 'path'|'tasks'|'runs', label: string) =>
+        <FButton size="sm" variant={current === section ? 'secondary' : 'ghost'}
+          aria-expanded={current === section}
+          onClick={() => { expanded.value = current === section ? undefined : {id:asset.id, section}; }}>{label}</FButton>;
       return (
-        <section key={asset.id} class="panel stack">
+        <section key={asset.id} class="record model-record">
           <div class="section-head item-head">
-            <h3 class="grow" translate="no">{asset.name}</h3>
+            <div class="grow">
+              <h3 translate="no">{asset.name}</h3>
+              <p class="metadata">
+                <span>{formatLabels[asset.format] || asset.format}</span>
+                <span class={!asset.available ? 'unavailable' : undefined}>
+                  {!asset.available ? '路径不可用' : asset.trainable ? '可训练' : '仅推理'}
+                </span>
+                {asset.bytes != null && <span>{storageSize(asset.bytes)}</span>}
+              </p>
+            </div>
             <FButton size="sm" variant="ghost" class="danger-text" disabled={props.disabled || pending.value} onClick={() => {
               error.value = '';
               removal.value = { asset, revision: props.snapshot.revision };
             }}>移除模型</FButton>
           </div>
-          <small class="resource-path" translate="no">{asset.path}</small>
-          <div class="row">
-            <FTag color="primary">{formatLabels[asset.format] || asset.format}</FTag>
-            {asset.available && <FTag color={asset.trainable ? 'success' : 'muted'}>{asset.trainable ? '可训练' : '仅推理'}</FTag>}
-            {asset.bytes !== null && <small class="muted">{storageSize(asset.bytes)}</small>}
-            {!asset.available && <FTag color="danger">路径不可用</FTag>}
+          <div class="row model-actions">
+            {toggle('path','模型路径')}
+            {!!asset.tasks.length && toggle('tasks','关联任务 · ' + asset.tasks.length)}
+            {!!runs.length && toggle('runs','运行记录 · ' + runs.length)}
           </div>
-          {(asset.tasks.length > 0 || asset.runs.length > 0) &&
-            <FDisclosure summary={`${asset.tasks.length} 个任务 · ${asset.runs.length} 次运行`}>
-              <ul>
-                {asset.tasks.map((name, index) => <li key={`task-${index}`}>任务：{name}</li>)}
-                {asset.runs.map(id => <li key={`run-${id}`}>运行：{id}</li>)}
-              </ul>
-            </FDisclosure>}
+          {current === 'path' && <code class="resource-path" translate="no">{asset.path}</code>}
+          {current === 'tasks' && <ul class="task-names">{asset.tasks.map((name, index) =>
+            <li key={index} translate="no">{name}</li>)}</ul>}
+          {current === 'runs' && <RunHistory runs={runs} detail={props.detail}/>}
         </section>
       );
     }
 
     return () => {
       const entries = props.snapshot.assets.filter(asset => asset.kind === 'model');
+      const {shown, toolbar, empty} = list.view(entries);
       const selected = removal.value?.asset;
       return (
         <>
           <ModelSources snapshot={props.snapshot} disabled={props.disabled} onRefresh={props.onRefresh} />
-          {entries.length ? entries.map(modelRow) : <p class="panel empty">暂无已登记模型</p>}
+          <div class="panel flush record-list">
+            {toolbar}
+            {shown.length ? shown.map(modelRow) : <p class="empty">{entries.length ? empty : '暂无已登记模型'}</p>}
+          </div>
           <FDialog title="永久移除模型？" closeLabel="关闭" modelValue={!!selected} dismissible={!pending.value}
             onUpdate:modelValue={open => { if (!open) close(); }}
             v-slots={{ actions: () => <>

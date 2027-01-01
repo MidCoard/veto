@@ -233,9 +233,12 @@ def render_input(plan, row):
     validate(plan)
     if not isinstance(row, dict):
         raise ValueError("评测样本必须是 JSON 对象。")
-    renderer, tools, judge = (plan[key] for key in ("renderer", "tools", "judge"))
-    if judge["kind"] == "calls" and "messages" not in row:
+    if plan["judge"]["kind"] == "calls" and "messages" not in row:
         raise ValueError("工具判题需要带原生工具标注的对话样本。")
+    return render_request(plan["renderer"], plan["tools"], row)
+
+
+def render_request(renderer, tools, row):
     source, messages, targets = source_and_target(row)
     old_system = messages[0].get("content", "") if messages and messages[0]["role"] == "system" else ""
     if not isinstance(old_system, str):

@@ -37,7 +37,7 @@ function renderEvaluation(initial: Partial<Snapshot> = {}, savedReport: object =
   const disabled = ref(false);
   const onRefresh = vi.fn(async () => {});
   const latestReport = shallowRef(savedReport);
-  const catalog = shallowRef<EvaluationCatalog>({plans: [plan], datasets: [dataset], presets: [], reports: [], ...configuration});
+  const catalog = shallowRef<EvaluationCatalog>({plans: [plan], datasets: [dataset], reports: [], ...configuration});
   const request = vi.fn(async (url: string, options?: RequestInit) => {
     if (options?.method === 'POST') return Response.json({accepted: true});
     if (url === '/api/selection-report') return Response.json(latestReport.value);
@@ -148,30 +148,29 @@ it('previews an edited text plan and saves the draft with its data revision and 
   expect(screen.getByRole('combobox', {name: '已保存的方案'})).toHaveTextContent('Review announcements · 第 1 版');
 });
 
-it('preserves a preset’s exact multiline template and prefixes through preview and validates custom JSON before sending', async () => {
-  const preset = {
-    ...defaultPlan(dataset), name: 'Find inventory entries', saveDetails: true,
+it('preserves a saved plan’s exact multiline template and prefixes through preview and validates custom JSON before sending', async () => {
+  const saved = {
+    ...plan, name: 'Find inventory entries', saveDetails: true,
     renderer: {system: 'Scan inventory', template: 'Item list:\n{{input}}\n', numberLines: true, rules: {systemVariables: {tone: {default: 'brief', lines: {}}}}},
     tools: {mode: 'custom' as const, definitions: [{type: 'function', function: {name: 'pick_item', description: '', parameters: {type: 'object'}}}]},
     judge: {...pythonJudge, receiptPrefix: 'sim_'},
   };
-  const {request} = renderEvaluation({}, {status: 'missing'}, {presets: [preset]});
-  await fireEvent.click(await screen.findByText('从预设创建'));
-  await fireEvent.click(screen.getByRole('button', {name: preset.name}));
-  const dialog = within(screen.getByRole('dialog', {name: '新建评测方案'}));
+  const {request} = renderEvaluation({}, {status: 'missing'}, {plans: [saved]});
+  await fireEvent.click(await screen.findByRole('button', {name: '编辑方案'}));
+  const dialog = within(screen.getByRole('dialog', {name: '编辑评测方案'}));
   const store = dialog.getByRole('checkbox', {name: '保存逐条详情'});
   expect(store).toBeChecked();
   await fireEvent.click(store);
-  expect(dialog.getByRole('textbox', {name: '用户消息模板'})).toHaveValue(preset.renderer.template);
+  expect(dialog.getByRole('textbox', {name: '用户消息模板'})).toHaveValue(saved.renderer.template);
   await fireEvent.click(dialog.getByText('高级渲染规则', {selector: 'summary'}));
   const rendererRules = dialog.getByRole('textbox', {name: '渲染规则（JSON）'});
-  expect(JSON.parse((rendererRules as HTMLTextAreaElement).value)).toEqual(preset.renderer.rules);
+  expect(JSON.parse((rendererRules as HTMLTextAreaElement).value)).toEqual(saved.renderer.rules);
   expect(dialog.queryByText('标记同一行的多个赋值字段')).toBeNull();
   await fireEvent.input(rendererRules, {target: {value: '[]'}});
   await fireEvent.click(dialog.getByRole('button', {name: '生成预览'}));
   expect(await dialog.findByText('请输入 JSON 对象。没有规则时可填写 {}。')).toBeVisible();
   expect(request.mock.calls.some(([url]) => url === '/api/evaluation/preview')).toBe(false);
-  await fireEvent.input(rendererRules, {target: {value: JSON.stringify(preset.renderer.rules)}});
+  await fireEvent.input(rendererRules, {target: {value: JSON.stringify(saved.renderer.rules)}});
   expect(dialog.getByRole('textbox', {name: '模拟回执前缀'})).toHaveValue('sim_');
   const custom = dialog.getByRole('textbox', {name: '自定义工具（JSON）'});
   await fireEvent.input(custom, {target: {value: 'invalid JSON'}});
@@ -184,11 +183,11 @@ it('preserves a preset’s exact multiline template and prefixes through preview
       {role: 'assistant', content: '', tool_calls: [{id:'lookup-42', function:{name:'inventory_lookup', arguments:'{}'}}]},
       {role: 'tool', content: 'Available', tool_call_id:'lookup-42'},
       {role: 'user', content: 'Inventory item A'},
-    ], tools: preset.tools.definitions,
+    ], tools: saved.tools.definitions,
     targetMessages: [{role: 'assistant', tool_calls: [{function: {name: 'reference_pick', arguments: {item: 'item A'}}}]}],
     expectedValues: ['item A'], source: 'Inventory item A',
   })) : original(url, options));
-  await fireEvent.input(custom, {target: {value: JSON.stringify(preset.tools.definitions)}});
+  await fireEvent.input(custom, {target: {value: JSON.stringify(saved.tools.definitions)}});
   await fireEvent.click(dialog.getByRole('button', {name: '生成预览'}));
   expect(await dialog.findByRole('heading', {name: '发送给模型的消息'})).toBeVisible();
   const preview = request.mock.calls.find(([url]) => url === '/api/evaluation/preview');
@@ -199,7 +198,7 @@ it('preserves a preset’s exact multiline template and prefixes through preview
   expect(dialog.getByRole('region', {name: '消息 1'})).toHaveTextContent('inventory_lookup');
   expect(dialog.getByRole('region', {name: '消息 1'})).toHaveTextContent('lookup-42');
   expect(dialog.getByRole('region', {name: '消息 2'})).toHaveTextContent('lookup-42');
-  expect(payload(preview?.[1]).plan).toEqual({...preset, saveDetails: false});
+  expect(payload(preview?.[1]).plan).toEqual({...saved, saveDetails: false});
 });
 
 it('omits launch controls before a plan exists and avoids offering the only report twice', async () => {

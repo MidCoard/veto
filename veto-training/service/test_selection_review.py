@@ -58,22 +58,24 @@ class SelectionReviewTest(unittest.TestCase):
     def test_archived_input_requires_verified_settings_without_running_scripts(self):
         path = self.root / "config/evaluation-catalog.json"
         config = json.loads(path.read_bytes())
-        preset = plan("python", [tool("locate")], renderer={"numberLines": True},
-                      judge={"source": "raise Exception()"})
-        config["presets"] = [preset]
-        settings = json.dumps([preset["renderer"], preset["tools"]], ensure_ascii=False,
-                              sort_keys=True, separators=(",", ":")).encode()
-        config["archive"].update(renderer="r", inputSha256=digest(settings))
-        report = self.write_report([case(0), case(1)], renderer="r")
+        settings = plan("calls", [tool("locate")], renderer={"numberLines": True})
+        archived_input = {key: settings[key] for key in ("renderer", "tools")}
+        encoded = json.dumps(list(archived_input.values()), ensure_ascii=False,
+                             sort_keys=True, separators=(",", ":")).encode()
+        config["archive"].update(renderer="exact-request", input=archived_input, inputSha256=digest(encoded))
+        report = self.write_report([case(0), case(1)], renderer="exact-request")
         path.write_text(json.dumps(config), encoding="utf8")
         result = self.review.case(digest(report), 2)
         self.assertEqual("locate", result["tools"][0]["function"]["name"])
         self.assertNotIn("referenceCalls", result)
         self.assertTrue(result["reconstructed"])
-        preset["tools"]["definitions"][0]["function"]["description"] = "Changed"
+        archived_input["tools"]["definitions"][0]["function"]["description"] = "Changed"
         path.write_text(json.dumps(config), encoding="utf8")
         changed = self.review.case(digest(report), 2)
         self.assertNotIn("referenceCalls", changed)
+        self.assertFalse(changed["reconstructed"])
+        self.assertIsNone(changed["messages"])
+        self.assertIsNone(changed["tools"])
         self.assertEqual(result["targetMessages"], changed["targetMessages"])
 
     def test_historical_reference_recovery_uses_the_actual_request_not_current_tool_names(self):

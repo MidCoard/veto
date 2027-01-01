@@ -1,10 +1,12 @@
 """Managed JSONL dataset files; immutable training exports are derived from enabled files."""
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 from pathlib import Path
@@ -17,6 +19,44 @@ MAX_RECORD = 1_000_000
 SHARD_RECORDS = 1000
 SHARD_BYTES = 32_000_000
 FILE_NAMES = {"train": "训练.jsonl", "validation": "验证.jsonl", "test": "测试.jsonl"}
+DATASET_ID = re.compile(r"[0-9a-f]{16}")
+PURGE_PENDING = re.compile(r"purge-([0-9a-f]{16})-([0-9]+)\.pending")
+PURGE_ENTRIES = {
+    "dataset": (r"dataset\.(?:json|tmp)", ((r"files", "files"), (r"exports", "exports"))),
+    "files": (r"[0-9a-f]{32}\.(?:jsonl|tmp)", ()),
+    "exports": (r"(?!)", ((r"[0-9]+-[0-9a-f]{8}(?:\.pending)?", "snapshot"),)),
+    "snapshot": (r"manifest\.(?:json|tmp)|(?:train|validation|test)\.jsonl", ()),
+}
+
+
+def checked_entry(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("数据集目录含链接或重解析点，不能永久删除。")
+    return info
+
+
+def check_purge_tree(path, volume, kind="dataset"):
+    info = checked_entry(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_dev != volume:
+        raise ValueError("数据集目录不在受管存储内，不能永久删除。")
+    files, directories = PURGE_ENTRIES[kind]
+    for entry in path.iterdir():
+        info = checked_entry(entry)
+        if stat.S_ISDIR(info.st_mode):
+            subkind = next((label for pattern, label in directories if re.fullmatch(pattern, entry.name)), None)
+            if subkind is not None:
+                check_purge_tree(entry, volume, subkind)
+                continue
+        elif (re.fullmatch(files, entry.name) and stat.S_ISREG(info.st_mode)
+                and info.st_dev == volume and info.st_nlink == 1):
+            continue
+        raise ValueError("数据集目录含非受管内容，不能永久删除。")
+
+
+def purge_identity(path):
+    info = checked_entry(path)
+    return f"{info.st_dev}:{info.st_ino}\n".encode("ascii")
 
 
 def write(path, value):
@@ -203,7 +243,7 @@ class Datasets:
         for pending in self.root.glob("derive-*.pending"):
             if re.fullmatch(r"derive-[0-9a-f]{16}\.pending", pending.name):
                 remove_tree(pending)
-        for metadata in self.root.glob("*/dataset.json"):
+        for metadata in self.metadata_files():
             path = self.directory(metadata.parent.name)
             meta = read(metadata)
             if "samples" in meta:
@@ -315,15 +355,18 @@ class Datasets:
                 file.unlink()
 
     def directory(self, identifier):
-        if not isinstance(identifier, str) or len(identifier) != 16 or any(c not in "0123456789abcdef" for c in identifier):
+        if not isinstance(identifier, str) or not DATASET_ID.fullmatch(identifier):
             raise ValueError("数据集 ID 无效。")
         path = self.root / identifier
         if path.is_symlink() or path.is_junction() or not (path / "dataset.json").is_file():
             raise ValueError("数据集不存在。")
         return path
 
+    def metadata_files(self):
+        return (path for path in sorted(self.root.glob("*/dataset.json")) if DATASET_ID.fullmatch(path.parent.name))
+
     def catalog(self):
-        return [dict(id=p.parent.name, name=(meta := read(p))["name"], format=meta["format"], revision=meta["revision"], archived=meta.get("archived", False)) for p in sorted(self.root.glob("*/dataset.json"))][:50]
+        return [dict(id=p.parent.name, name=(meta := read(p))["name"], format=meta["format"], revision=meta["revision"], archived=meta.get("archived", False)) for p in self.metadata_files()][:50]
 
     def create(self, name, format):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or format not in ("instruction", "native_tools"):
@@ -339,6 +382,123 @@ class Datasets:
     def metadata(self, identifier):
         path = self.directory(identifier)
         return path, read(path / "dataset.json")
+
+    def purge_volume(self):
+        for directory in (self.root, *self.root.parents):
+            checked_entry(directory)
+        if self.root.resolve() != self.root.absolute():
+            raise ValueError("数据集存储路径含链接，不能永久删除。")
+        return checked_entry(self.root).st_dev
+
+    def check_purge_intent(self, pending, intent):
+        try:
+            info = checked_entry(intent)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 100:
+                with intent.open("rb") as stream:
+                    if stream.read(101) == purge_identity(pending):
+                        return
+        except FileNotFoundError:
+            pass
+        raise ValueError("找不到对应的永久删除确认记录，已保留暂存目录。")
+
+    def finish_purge(self, pending, original, volume, detach_references):
+        intent = pending.with_suffix(".intent")
+        self.check_purge_intent(pending, intent)
+        check_purge_tree(pending, volume)
+        detach_references(original)
+        shutil.rmtree(pending)
+        intent.unlink()
+
+    def recover_purges(self, require_unused, detach_references):
+        for intent in self.root.glob("purge-*.intent"):
+            pending = intent.with_suffix(".pending")
+            if match := PURGE_PENDING.fullmatch(pending.name):
+                original = self.root / match[1]
+                try:
+                    volume = self.purge_volume()
+                    try:
+                        original.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if pending.exists():
+                            raise ValueError("Original dataset path still exists.")
+                        # A shutdown before detach leaves the selected dataset untouched.
+                        self.check_purge_intent(original, intent)
+                        intent.unlink()
+                        continue
+                    if not pending.exists():
+                        continue
+                    require_unused(original)
+                    self.finish_purge(pending, original, volume, detach_references)
+                except (OSError, ValueError) as error:
+                    logging.warning("Dataset %s purge cleanup is pending: %s", match[1], error)
+
+    def referenced_by_dataset(self, target):
+        for metadata in self.metadata_files():
+            sibling = metadata.parent
+            if sibling == target:
+                continue
+            if sibling.resolve().is_relative_to(target) or (sibling / "files").resolve().is_relative_to(target):
+                return True
+            try:
+                if any((sibling / "files" / item["file"]).resolve().is_relative_to(target)
+                       for item in read(metadata)["files"].values()):
+                    return True
+            except (AttributeError, KeyError, TypeError, RuntimeError) as error:
+                raise ValueError("无法验证其他数据集的文件引用，请检查数据集存储目录。") from error
+        return False
+
+    def purge(self, identifier, payload, require_unused, detach_references):
+        if payload.get("confirmed") is not True:
+            raise ValueError("请确认永久删除数据集。")
+        revision = payload.get("datasetRevision")
+        if type(revision) is not int or revision < 0:
+            raise ValueError("数据集已变化，请刷新后重试。")
+        if not isinstance(identifier, str) or not DATASET_ID.fullmatch(identifier):
+            raise ValueError("数据集 ID 无效。")
+        if self.active_job(identifier):
+            raise ValueError("批量定义任务正在执行，请完成后重试。")
+        original = self.root / identifier
+        pending = self.root / f"purge-{identifier}-{revision}.pending"
+        intent = pending.with_suffix(".intent")
+        try:
+            volume = self.purge_volume()
+            if pending.exists() or pending.is_symlink() or pending.is_junction():
+                if original.exists() or original.is_symlink() or original.is_junction():
+                    raise ValueError("数据集有冲突的删除记录，请检查数据集存储目录。")
+                self.check_purge_intent(pending, intent)
+                require_unused(original)
+            else:
+                path = self.directory(identifier)
+                check_purge_tree(path, volume)
+                meta = read(path / "dataset.json")
+                if revision != meta["revision"]:
+                    raise ValueError("数据集已变化，请刷新后重试。")
+                if meta.get("archived") is not True:
+                    raise ValueError("请先归档此数据集。")
+                require_unused(path)
+                if intent.exists():
+                    self.check_purge_intent(path, intent)
+                else:
+                    with intent.open("xb") as stream:
+                        stream.write(purge_identity(path))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                try:
+                    path.rename(pending)
+                except OSError:
+                    intent.unlink(missing_ok=True)
+                    raise
+        except OSError as error:
+            raise ValueError("无法移出数据集，请检查目录权限或关闭占用文件的程序后重试。") from error
+        try:
+            self.finish_purge(pending, original, volume, detach_references)
+        except (OSError, ValueError) as error:
+            logging.warning("Dataset %s purge cleanup is pending: %s", identifier, error)
+            return {"deleted": False, "cleanupPending": True,
+                    "message": "数据集已移出归档列表，文件清理尚未完成。请关闭占用文件的程序后重启 Trainer，让服务继续清理。"}
+        return {"deleted": True}
 
     def snapshot_owner(self, training, validation):
         if training.name != "train.jsonl" or validation.name != "validation.jsonl" or training.parent != validation.parent:

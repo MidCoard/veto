@@ -338,12 +338,12 @@ def archived_input(root, report, row_number):
         archive = config["archive"]
         if not archive.get("renderer") or report.get("renderer") != archive["renderer"]:
             return known
-        for preset in config.get("presets", []):
-            settings = json.dumps([preset["renderer"], preset["tools"]], ensure_ascii=False,
-                                  sort_keys=True, separators=(",", ":")).encode()
-            if digest(settings) == archive.get("inputSha256"):
-                prepared = eval_engine.render_input(preset, row)
-                return dict(known, messages=prepared["messages"], tools=prepared["tools"], reconstructed=True)
-        return known
+        renderer, tools = (archive["input"][key] for key in ("renderer", "tools"))
+        settings = json.dumps([renderer, tools], ensure_ascii=False,
+                              sort_keys=True, separators=(",", ":")).encode()
+        if digest(settings) != archive.get("inputSha256"):
+            return known
+        prepared = eval_engine.render_request(renderer, tools, row)
+        return dict(known, messages=prepared["messages"], tools=prepared["tools"], reconstructed=True)
     except (IndexError, KeyError, OSError, TypeError, ValueError, RuntimeError):
         return known

@@ -1,6 +1,6 @@
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watchEffect } from 'vue';
-import { FAlert, FButton, FDialog, FDisclosure, FIcon, FLink, FNav, FProgress, FSpinner, FTag } from '@focess/ui';
-import { action, active, getSnapshot, status, type Profile, type Run, type Settings, type Snapshot } from './api';
+import { FAlert, FButton, FDialog, FDisclosure, FIcon, FLink, FNav, FProgress, FSpinner } from '@focess/ui';
+import { action, active, getSnapshot, type Profile, type Run, type Settings, type Snapshot } from './api';
 import CreateTask, { Parameters } from './CreateTask';
 import AssetsPage from './AssetsPage';
 import DatasetPage from './DatasetPage';
@@ -8,6 +8,8 @@ import ServicePage from './ServicePage';
 import { storageSize } from './storageSize';
 import EvaluationPage from './EvaluationPage';
 import RunDiagnostics from './RunDiagnostics';
+import { useRecordList } from './recordList';
+import RunHistory from './RunHistory';
 import RunReport from './RunReport';
 
 const pages = {tasks:'任务',models:'模型',datasets:'数据集',evaluations:'评测',service:'服务'};
@@ -18,8 +20,7 @@ const pageFromLocation = () => {
 };
 type Confirmation = {path:string;title:string;name:string;revision:number;settings?:Settings;values?:Record<string,unknown>;remove?:boolean;stop?:boolean;export?:boolean};
 const number = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4});
-const date = (value:string) => value && !Number.isNaN(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN',{hour12:false}) : '时间未知';
-const metricLabels:Record<string,string> = {completed_step:'训练步数',epoch:'轮数',loss:'训练损失',eval_loss:'验证损失'};
+const metricLabels:Record<string,string> = {epoch:'轮数',loss:'训练损失',eval_loss:'验证损失'};
 function Progress({run}:{run:Run}) {
   const p=run.progress;
   const step=p.completed_step ?? 0;
@@ -56,7 +57,8 @@ export default defineComponent({
     const checked=shallowRef<{name:string;result:Check}>();
     const online=ref(true),loading=ref(true),pending=ref(false),error=ref(''),dialogError=ref('');
     const creating=ref(false),editing=shallowRef<Profile>(),confirmation=shallowRef<Confirmation>();
-    const selected=ref<string>(),archived=ref(false),logs=ref<string>(),logsPending=ref(false);
+    const taskList=useRecordList<Profile>('任务','搜索任务名称',(profile,needle)=>profile.name.toLowerCase().includes(needle));
+    const archived=ref(false),logs=ref<string>(),logsPending=ref(false);
     const page=ref<Page>(pageFromLocation());
     const main=ref<HTMLElement>();
     const dark=ref(false);
@@ -160,7 +162,7 @@ export default defineComponent({
     function task(profile:Profile) {
       const state=snapshot.value!;
       const path='profiles/'+profile.id+'/';
-      return <article class="profile" key={profile.id}>
+      return <article class="record profile" key={profile.id}>
         <div class="section-head">
           <div class="grow"><h3>{profile.name}</h3>
             <p class="muted">训练集 {profile.counts?.['training.data']?.toLocaleString('zh-CN')??'—'} 条 · 验证集 {profile.counts?.['validation.data']?.toLocaleString('zh-CN')??'—'} 条</p></div>
@@ -169,7 +171,7 @@ export default defineComponent({
               onClick={event=>checkTask(profile,event.currentTarget)}>{checking.value===profile.id?'检查中…':'训练前检查'}</FButton>
             <FButton size="sm" variant="ghost" disabled={disabled.value||state.busy} onClick={()=>{editing.value=profile;creating.value=true;}}>编辑</FButton>
             <FButton size="sm" variant="ghost" class="danger-text" disabled={disabled.value||state.runs.some(r=>r.profile===profile.id && active.has(r.status))} onClick={()=>confirm({path:path+'remove',title:'删除任务？',name:profile.name,remove:true})}>删除</FButton>
-            <FButton size="sm" variant="secondary" disabled={disabled.value||state.busy||!!state.runLimitIssue} onClick={()=>confirm({path:path+'start',title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</FButton>
+            <FButton size="sm" variant="secondary" disabled={disabled.value||state.busy} onClick={()=>confirm({path:path+'start',title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</FButton>
           </div>
         </div>
         <FDisclosure summary="数据与参数"><Parameters settings={profile.settings}/></FDisclosure>
@@ -180,22 +182,20 @@ export default defineComponent({
       const name=run.name||run.profile;
       const running=active.has(run.status);
       const pauseRequested=['pause_pending','pausing'].includes(run.status);
-      const locked=disabled.value||state.busy||archived.value;
-      const failed=['failed','interrupted'].includes(run.status);
+      const locked=disabled.value||state.busy||run.archived;
       return <div class="stack run-detail" key={run.id}>
-        <div class="section-head"><h3>{name}</h3><FTag color={failed?'danger':running?'primary':run.status==='completed'?'success':'muted'}>{status[run.status]||run.status}</FTag></div>
-        <div class="muted">更新于 {date(run.updated)}</div>
+        <div class="run-meta muted">运行编号 <code translate="no">{run.id}</code></div>
         {run.output && <FDisclosure summary="输出目录"><code translate="no">{run.output}</code></FDisclosure>}
         {running && <Progress run={run}/>}
         {run.message && run.status!=='completed' && <p>{run.message}</p>}
         {run.status!=='completed' && <dl class="row">{Object.entries(run.progress).filter(([key])=>Object.hasOwn(metricLabels,key) && (!running || key==='loss' || key==='eval_loss')).map(([key,v])=><div key={key}><dt>{metricLabels[key]}</dt><dd>{number.format(v)}</dd></div>)}</dl>}
-        {!!run.artifacts?.length && <div><h4>模型产物</h4>{run.artifacts.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}<FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink></div>}
+        {!!run.artifacts?.length && <div><h4>模型产物</h4>{run.artifacts.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}{page.value !== 'models' && <FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink>}</div>}
         <div class="row">
           {running && run.status!=='exporting' && <FButton disabled={disabled.value||pauseRequested} onClick={()=>execute(path+'pause')}>{pauseRequested?'等待保存…':'暂停并保存'}</FButton>}
           {running && <FButton variant="danger" disabled={disabled.value} onClick={()=>confirm({path:path+'stop',title:run.status==='exporting'?'立即停止导出？':'立即停止训练？',name,stop:true})}>立即停止</FButton>}
           {run.exportReady && <FButton disabled={locked} onClick={()=>confirm({path:path+'export',title:'重新导出模型？',name,export:true})}>重试导出</FButton>}
           <FButton size="sm" variant="secondary" disabled={disabled.value||logsPending.value} onClick={event=>showLog(run,event.currentTarget)}>查看日志</FButton>
-          {!running && <FButton size="sm" variant="ghost" disabled={disabled.value||(archived.value&&!!snapshot.value?.runLimitIssue)} onClick={()=>execute(path+(archived.value?'restore':'archive'))}>{archived.value?'恢复记录':'归档记录'}</FButton>}
+          {!running && <FButton size="sm" variant="ghost" disabled={disabled.value} onClick={()=>execute(path+(run.archived?'restore':'archive'))}>{run.archived?'恢复记录':'归档记录'}</FButton>}
         </div>
         {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4>{run.checkpoints.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}</div>}
         {run.status==='completed' && <RunReport run={run} onOpenEvaluations={event=>void followRoute(event,'evaluations',true)}/>}
@@ -203,24 +203,23 @@ export default defineComponent({
       </div>;
     }
     function tasks(state:Snapshot) {
-      const profiles=state.profiles.filter(p=>p.enabled);
+      const {shown,toolbar,empty}=taskList.view(state.profiles.filter(p=>p.enabled));
       const runs=state.runs.filter(r=>!!r.archived===archived.value);
-      const run=runs.find(r=>r.id===selected.value)??runs[0];
       return <>
-          <div class="section-head page-head"><h2>任务</h2><div class="row">
+        <div class="section-head page-head"><h2>任务</h2><div class="row">
           <FButton variant="secondary" disabled={loading.value} onClick={reload}>刷新</FButton>
-          <FButton variant="primary" disabled={disabled.value||!!state.profileLimitIssue} onClick={()=>{editing.value=undefined;creating.value=true;}}>创建任务</FButton>
+          <FButton variant="primary" disabled={disabled.value} onClick={()=>{editing.value=undefined;creating.value=true;}}>创建任务</FButton>
         </div></div>
-        {state.profileLimitIssue && <p class="muted">{state.profileLimitIssue}</p>}
-        {state.runLimitIssue && <p class="muted">{state.runLimitIssue}</p>}
-        <div class="panel flush">{profiles.length?profiles.map(task):<p class="empty">暂无任务</p>}</div>
-        <div class="section-head"><h2>{archived.value?'已归档运行':'运行记录'}</h2><FButton size="sm" variant="secondary" onClick={()=>{archived.value=!archived.value;selected.value=undefined;}}>{archived.value?'返回运行记录':'查看归档'}</FButton></div>
-        {run?<div class="panel flush history">
-          <nav aria-label="运行记录" class="run-list">{runs.map(item=><button type="button" key={item.id} aria-current={run.id===item.id?'true':undefined} onClick={()=>{selected.value=item.id;}}>
-            <strong>{item.name||item.profile}</strong><span>{status[item.status]||item.status} · {date(item.updated)}</span>
-          </button>)}</nav>
-          {detail(run,state)}
-        </div>:<p class="panel empty">暂无运行记录</p>}
+        <div class="panel flush record-list">
+          {toolbar}
+          {shown.length?shown.map(task):<p class="empty">{empty}</p>}
+        </div>
+        <div class="section-head"><h2>{archived.value?'已归档运行':'运行记录'}</h2>
+          <FButton size="sm" variant="secondary" onClick={()=>{archived.value=!archived.value;}}>{archived.value?'返回运行记录':'查看归档'}</FButton>
+        </div>
+        <div class="panel flush">
+          <RunHistory key={String(archived.value)} runs={runs} detail={run=>detail(run,state)} expandFirst/>
+        </div>
       </>;
     }
     function dialogs(state:Snapshot) {
@@ -241,7 +240,10 @@ export default defineComponent({
             {check.result.destination && <div><p>输出目录 · 可用 {storageSize(check.result.freeBytes)}</p><code>{check.result.destination}</code></div>}
           </div>
         </FDialog>}
-        {creating.value && <CreateTask profile={editing.value} defaults={editing.value?.settings||state.templates[0]?.settings||{}} snapshot={state} onSaved={reload} onClose={()=>{creating.value=false;}}/>}
+        {creating.value && <CreateTask profile={editing.value} defaults={editing.value?.settings||state.templates[0]?.settings||{}} snapshot={state} onSaved={async()=>{
+          await reload();
+          if(!editing.value)taskList.showLast(snapshot.value?.profiles.filter(p=>p.enabled)??[]);
+        }} onClose={()=>{creating.value=false;}}/>}
         {logs.value!==undefined && <FDialog modelValue title="运行日志" closeLabel="关闭" onUpdate:modelValue={v=>{if(!v)logs.value=undefined;}}><pre>{logs.value}</pre></FDialog>}
         {c && <FDialog modelValue title={c.title} closeLabel="关闭" dismissible={!pending.value} onUpdate:modelValue={v=>{if(!v&&!pending.value)confirmation.value=undefined;}}
           v-slots={{actions:()=> <><FButton disabled={pending.value} variant="secondary" onClick={()=>{confirmation.value=undefined;}}>取消</FButton>
@@ -285,7 +287,7 @@ export default defineComponent({
           {warning && page.value!=='service' && <FAlert tone="warning" v-slots={{actions:()=> <FLink href={href('service')} onClick={event=>followRoute(event,'service',true)}>查看存储</FLink>}}>{warning}</FAlert>}
           {error.value && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="ghost" onClick={()=>{error.value='';}}>关闭</FButton>}}>{error.value}</FAlert>}
           {state && page.value==='tasks' && tasks(state)}
-          {state && page.value==='models' && <AssetsPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
+          {state && page.value==='models' && <AssetsPage detail={run=>detail(run,state)} snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
           {state && page.value==='datasets' && <DatasetPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
           {state && page.value==='evaluations' && <EvaluationPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
           {state && page.value==='service' && <ServicePage snapshot={state} disabled={disabled.value} onRefresh={reload} onStopped={()=>{stopped.value=true;}}/>}

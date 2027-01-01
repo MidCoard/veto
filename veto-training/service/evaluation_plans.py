@@ -36,7 +36,7 @@ def read_config(path, default):
 
 
 def catalog(root):
-    return read_config(root / "config/evaluation-catalog.json", {"datasets": [], "presets": []})
+    return read_config(root / "config/evaluation-catalog.json", {"datasets": []})
 
 
 def validate_plan(plan, *, preview=False):
@@ -100,7 +100,7 @@ class EvaluationPlans:
             counts[spec["split"]] = spec["rows"]
             choices.append(dict(id=spec["id"], name=spec["name"], revision=spec["revision"],
                                 format=spec["format"], counts=counts))
-        return dict(plans=read_config(self.path, []), datasets=choices, presets=config["presets"])
+        return dict(plans=read_config(self.path, []), datasets=choices)
 
     def selection(self, plan, *, preview):
         validate_plan(plan, preview=preview)

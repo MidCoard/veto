@@ -59,8 +59,8 @@ the deliberately separate UI scope.
 
 ### Evaluation plans
 
-On [评测](http://127.0.0.1:8778/?page=evaluations), choose 新建方案 or open
-从预设创建. Select a managed dataset and an enabled split. A test split works
+On [评测](http://127.0.0.1:8778/?page=evaluations), choose 新建方案.
+Select an evaluation dataset and an enabled split. A test split works
 without a training job. A plan binds to the dataset revision. Review the changed
 data and save a new version before running it again.
 
@@ -90,7 +90,7 @@ A failed or cancelled run leaves previous results intact. Review a row and
 optionally record a pass or fail with a note. Original scores remain unchanged.
 Choose 保存逐条详情 in the plan to keep rendered messages, tool definitions,
 reference answers and the full assistant output of every turn as plaintext on this
-machine. It works for managed datasets and operator presets alike. Leave it off to
+machine. Leave it off to
 keep those details in memory until the next successful evaluation or a service
 restart. The score report, plan settings and manual decisions still persist. Keep
 sensitive material out of templates and notes.
@@ -104,7 +104,7 @@ completion. Other judges show the dataset reference directly. 判题详情 shows
 what the judge compared.
 
 To reproduce the training format, select the same saved plan and revision.
-A new preset can contain a different prompt. The offline full-data builder
+The offline full-data builder
 `veto-secret-protection/training/prepare_full_selections.py` requires a new
 destination plus `--plans <path-to-evaluation-plans.json> --plan-id <id> --revision <n>`.
 It requires numbered input and a Python reference function. It uses the saved renderer and tools on the
@@ -115,8 +115,8 @@ Select 请求消息 for the full conversation or 完整请求 for the request fi
 tools and options. Use 下一轮 to inspect the history after tool receipts. The service
 rejects a run over 64 MB of details or 16 MB of scores without replacing the previous
 report. The optional config/evaluation-catalog.json registers reference files by
-digest and supplies editable presets. An archive may show an initial request rebuilt
-from verified inputs. Reconstructed messages are labelled and never replace missing
+digest and holds the renderer and tools for historical request reconstruction.
+An archive may show an initial request rebuilt from verified inputs. Reconstructed messages are labelled and never replace missing
 model replies.
 
 ## Java API

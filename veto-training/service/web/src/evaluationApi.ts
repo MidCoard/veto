@@ -30,7 +30,7 @@ export type EvaluationDataset = {
   counts: Record<Split, number>;
 };
 export type EvaluationCatalog = {
-  plans: EvaluationPlan[]; datasets: EvaluationDataset[]; presets: EvaluationPlan[];
+  plans: EvaluationPlan[]; datasets: EvaluationDataset[];
   reports: { reportId: string; model: string; name: string; rows: number }[];
 };
 export type NativeMessage = { role?: string; content?: unknown; [key: string]: unknown };

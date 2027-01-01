@@ -93,3 +93,6 @@
 @media (max-width: 520px) {
   .dataset-record-nav > strong { flex-basis:100%; }
 }
+
+.dataset-id { display:block; font:12px/1.6 Consolas,monospace; color:var(--muted); }
+.dataset-overview > .list-bar { padding-top:0; }

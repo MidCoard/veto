@@ -31,7 +31,6 @@ export type Capacity = {error:string} | {
   reportBytes:number; stateLimitBytes:number; modelLimitBytes:number; headroomBytes:number; warning?:string;
 };
 export type Snapshot = {
-  profileLimitIssue?:string|null; runLimitIssue?:string|null;
   capacity?:Capacity; storage?:Record<string,number|null>; reserveBytes?:number;
   backend?:string; frontend?:string;
   evaluation?:{status:'idle'|'running'|'failed'|'cancelled'|'completed';model?:string;processed?:number;total?:number;message?:string;revision?:number};

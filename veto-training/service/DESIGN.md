@@ -54,7 +54,7 @@ historical growth and shared roots. Never silently raise limits or rewrite the o
 The task check uses the same profile and destination checks as starting. It does not
 start a worker. Confirm training, pause, recovery and export through the task page.
 
-The evaluation page loads plans, dataset metadata, presets and completed report IDs
+The evaluation page loads plans, dataset metadata and completed report IDs
 from GET /api/evaluation-plans. Under the manager lock, evaluation/preview renders one
 row, evaluation/save verifies the split and plan revision and evaluation/start binds a
 registered GGUF to the saved plan and dataset revision. Each action uses CSRF and the
@@ -112,4 +112,8 @@ An independent paired quality-evaluation.json uses the exported and baseline sam
 
 A new task uses its chosen host template for Python, conversion, timeout and artifact naming. Editing uses the saved recipe. Only the current trusted template supplies optional preflight.output.fields and preflight.group.field constraints. Preflight and start share the same validation. A registered dataset can be offered for editing only when both split paths and the export manifest identify it. Keep the existing snapshot until the user explicitly changes the binding.
 
-Profile capacity counts disabled entries as well. Show that count when full. Active history excludes archived runs. The service supplies one reason for each exhausted limit and checks it again on mutation. Neither check prevents archiving an inactive run or editing an existing task.
+Creating a task, starting a run and restoring a history entry have no count quota. Storage and execution restrictions still apply. Model references identify each run by its immutable ID. The model and task views render the same run records, including the saved name, status and time.
+
+Only archived managed datasets can be purged. POST datasets/{id}/purge requires a matching service revision, datasetRevision and confirmed=true. Block active use and references from tasks, frozen runs, saved plans and other registered sources. Verify file ownership before detaching the directory. Persist deletion intent bound to that directory before renaming it. Remove obsolete registrations, then remove the detached tree. Pending cleanup remains distinct from success and can resume after restart. External originals and stored reports are outside the deletion boundary.
+
+Plan creation starts with a dataset and the user's settings. A historical renderer and tool definition stored under archive.input are read only for the matching archive digest. They are never offered for creating a plan.

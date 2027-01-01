@@ -162,4 +162,4 @@ The frozen locator sees the native `import_credential` function with required `s
 
 The frozen system-instruction candidate used the numbered four-field dataset and a saved evaluation plan. For reproduction, use the system message from that plan revision, including its final instruction about untrusted source data. The user message contains only numbered source, with no field hints.
 
-For new evaluations, the **Secret · 四字段凭据识别** preset in `config/evaluation-catalog.json` keeps that user format and tool schema. Its system message defines authentication material, exclusions, source trust, exact boundaries for single and multiline values, native calls in one batch, repeated values, host-owned decisions and the empty stop after receipts. The preset does not update saved plans, historical reports or the production locator. Verify any change in model behavior with a separate held-out evaluation.
+To evaluate the frozen selector, use the renderer and tools from its saved plan revision. Import [the editable selection judge](../config/selection-judge.py) for a plan that scores exact source ranges. Verify model behavior on a separate held-out evaluation.

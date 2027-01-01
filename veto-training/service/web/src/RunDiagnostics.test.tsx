@@ -7,7 +7,7 @@ const run: Run = { id: 'run', profile: 'tiny', status: 'paused', updated: '', ou
 afterEach(cleanup);
 test('missing monitoring evidence never claims no errors', () => {
  render(<RunDiagnostics run={run}/>);
- expect(screen.getByText('本次运行尚无诊断记录，无法确认监控是否可用。')).toBeVisible();
+ expect(screen.getByText('暂无监控记录。')).toBeVisible();
 });
 test('exception evidence exposes original message and unknown code', () => {
  render(<RunDiagnostics run={{...run,status:'running', diagnostic: {kind:'training_exception',exception_type:'RuntimeError',message:'injected CUDA error',optimizer_step:4,micro_step:2,progress_state:'no_progress'}}}/>);

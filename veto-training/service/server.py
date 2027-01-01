@@ -22,7 +22,7 @@ from urllib.parse import urlparse, parse_qs
 from processes import Child
 from budget import Storage
 from evaluation import Evaluation
-from evaluation_plans import EvaluationPlans
+from evaluation_plans import EvaluationPlans, catalog as evaluation_catalog
 from datasets import Datasets
 from downloads import Downloads
 from profiles import DEFAULTS, InvalidProfile, validate
@@ -33,8 +33,6 @@ from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES, report_list
 from selection_review import SelectionReview
 
 ASSETS = Path(__file__).parent / "web" / "dist"
-PROFILE_LIMIT = 10
-RUN_LIMIT = 20
 ACTIVE = {"starting", "running", "pause_pending", "pausing", "exporting"}
 # The exporter is a separate CLI. Load its pure merge check without adding its
 # worker directory to the console's module search path.
@@ -281,8 +279,8 @@ class Manager:
         self.evaluation_revision = 0
         self.datasets.recover()
         self.profiles = {p["id"]: p for p in config["profiles"]}
-        if len(self.profiles) > PROFILE_LIMIT or any(not k.replace("-", "").isalnum() for k in self.profiles):
-            raise ValueError(f"Configure at most {PROFILE_LIMIT} named profiles")
+        if any(not k.replace("-", "").isalnum() for k in self.profiles):
+            raise ValueError("Invalid training profile identifier")
         self.state = read_json(self.path, {"revision": 0, "runs": []})
         self.state.setdefault("customProfiles", [])
         self.state.setdefault("removedProfiles", [])
@@ -306,6 +304,7 @@ class Manager:
             for _, _, values in self.asset_references():
                 self.state["assets"] = include_references(self.root, self.state["assets"], values)
         self.save()
+        self.datasets.recover_purges(self.require_dataset_unused, self.remove_dataset_registrations)
 
     def save(self):
         atomic_json(self.path, self.state)
@@ -314,16 +313,6 @@ class Manager:
         run.update(values, updated=stamp())
         self.state["revision"] += 1
         self.save()
-
-    def profile_limit_issue(self):
-        if len(self.profiles) >= PROFILE_LIMIT:
-            inactive = sum(not profile.get("enabled", True) for profile in self.profiles.values())
-            note = f"（含 {inactive} 个未启用的任务）" if inactive else ""
-            return f"已达任务上限 {PROFILE_LIMIT} 个{note}。删除任务后可新建，运行记录会保留。"
-
-    def run_limit_issue(self):
-        if sum(not run.get("archived") for run in self.state["runs"]) >= RUN_LIMIT:
-            return f"已有 {RUN_LIMIT} 条运行记录。归档一条后可开始训练或恢复记录。"
 
     def snapshot(self):
         with self.lock:
@@ -348,14 +337,13 @@ class Manager:
                     row["trainingReport"] = training_report(output, run["progress"].get("completed_step"))
                     row["qualityReport"] = quality_report(output, row["artifacts"])
                 if run["status"] in ("failed", "interrupted") and not row["checkpoints"] and not row["exportReady"] and not run.get("diagnostic"):
-                    row["message"] = "没有可用保存点或导出恢复；请查看日志。"
+                    row["message"] = "没有可恢复的保存点或模型，请查看日志。"
                 runs.append(row)
             return {"revision": self.state["revision"], "csrf": self.token,
                 "capacity": self.storage.snapshot(),
                 "evaluation": dict(self.evaluation.snapshot(), revision=self.evaluation_revision),
                 "backend": self.backend_status, "frontend": self.frontend_status, "stopping": self.stopping,
                 "busy": self.busy(), "runs": runs,
-                "profileLimitIssue": self.profile_limit_issue(), "runLimitIssue": self.run_limit_issue(),
                 "downloads": self.downloads.snapshot(),
                 "assets": [describe(asset, references) for asset in self.state["assets"]],
                 "templates": self.templates(),
@@ -432,7 +420,7 @@ class Manager:
         references = []
         sources = [("tasks", p["name"], self.root / p["properties"])
                    for p in self.profiles.values() if p.get("enabled", True)]
-        sources += [("runs", r.get("name", r["id"]), Path(r["properties"])) for r in self.state["runs"]]
+        sources += [("runs", r["id"], Path(r["properties"])) for r in self.state["runs"]]
         for group, label, source in sources:
             try:
                 values = properties(source)
@@ -444,12 +432,51 @@ class Manager:
                 continue
         for run in self.state["runs"]:
             for artifact in run.get("artifacts", []):
-                references.append(("runs", run.get("name", run["id"]), {"base.model": artifact}))
+                references.append(("runs", run["id"], {"base.model": artifact}))
         return references
 
+    def require_dataset_unused(self, target):
+        def points_to_dataset(value):
+            return bool(value) and local_path(self.root, value).is_relative_to(target)
+
+        sources = [("任务", profile["name"], self.root / profile["properties"])
+                   for profile in self.profiles.values()]
+        sources.extend(("运行", run.get("name", run["id"]), Path(run["properties"]))
+                       for run in self.state["runs"])
+        for group, name, source in sources:
+            try:
+                settings = properties(source)
+                referenced = source.resolve().is_relative_to(target) or any(
+                    points_to_dataset(settings.get(key))
+                    for key in ("training.data", "validation.data", "base.model", "output.directory"))
+            except (OSError, ValueError) as error:
+                raise ValueError(f"无法检查{group}「{name}」的配置，请修复配置后重试。") from error
+            if referenced:
+                if group == "运行":
+                    raise ValueError(f"运行「{name}」的冻结输入仍引用此数据集，不能永久删除。")
+                raise ValueError(f"任务「{name}」引用了此数据集，请先为任务选择其他数据集。")
+        if any(points_to_dataset(value) for run in self.state["runs"]
+               for value in [run.get("output"), *run.get("artifacts", [])]):
+            raise ValueError("运行历史引用了此数据集，不能永久删除。")
+        if any(asset["kind"] != "dataset" and points_to_dataset(asset["path"])
+               for asset in self.state["assets"]):
+            raise ValueError("已登记的模型引用了此数据集，不能永久删除。")
+        if any(plan["dataset"] == target.name for plan in self.evaluation_plans.list()["plans"]):
+            raise ValueError("已保存的评测方案引用了此数据集，请先将方案改用其他数据集。")
+        if any(points_to_dataset(spec["path"]) for spec in evaluation_catalog(self.root)["datasets"]):
+            raise ValueError("配置的评测数据源引用了此数据集，不能永久删除。")
+        if self.datasets.referenced_by_dataset(target):
+            raise ValueError("另一个数据集引用了此数据集，不能永久删除。")
+
+    def remove_dataset_registrations(self, target):
+        assets = [asset for asset in self.state["assets"] if asset["kind"] != "dataset"
+                  or not local_path(self.root, asset["path"]).is_relative_to(target)]
+        if len(assets) != len(self.state["assets"]):
+            next_state = dict(self.state, assets=assets, revision=self.state["revision"] + 1)
+            atomic_json(self.path, next_state)
+            self.state = next_state
+
     def create_profile(self, payload, editing=None):
-        if not editing and (issue := self.profile_limit_issue()):
-            raise InvalidProfile("name", issue)
         templates = {profile["id"]: profile for profile in self.config["profiles"]}
         if editing:
             recipe = self.profiles[editing]
@@ -754,8 +781,6 @@ class Manager:
                     raise ValueError("请确认开始训练。")
                 if not profile.get("enabled", True):
                     raise ValueError("此任务尚未配置可执行的训练计划。")
-                if issue := self.run_limit_issue():
-                    raise ValueError(issue)
             values = {**DEFAULTS, **properties(self.root / profile["properties"])}
             self.checking = True
         try:
@@ -818,6 +843,13 @@ class Manager:
                     return self.datasets.add_tool(identifier, payload)
                 if operation == "bulk_tools":
                     return self.datasets.start_bulk(identifier, payload)
+                if operation == "purge":
+                    if type(payload.get("revision")) is not int:
+                        raise ValueError("状态已变化，请刷新后重试。")
+                    if self.busy():
+                        raise ValueError("请等待当前任务结束后再永久删除数据集。")
+                    return self.datasets.purge(identifier, payload, self.require_dataset_unused,
+                                               self.remove_dataset_registrations)
                 source = local_path(self.root, payload.get("path")) if operation == "import" else None
                 return self.datasets.mutate(identifier, operation, payload, source)
             if parts == ["downloads", "create"] or len(parts) == 3 and parts[0] == "downloads":
@@ -916,8 +948,6 @@ class Manager:
             if action in ("archive", "restore"):
                 if run["status"] in ACTIVE:
                     raise ValueError("请先暂停训练。")
-                if action == "restore" and run.get("archived") and (issue := self.run_limit_issue()):
-                    raise ValueError(issue)
                 run["archived"] = action == "archive"
                 self.state["revision"] += 1
                 self.save()

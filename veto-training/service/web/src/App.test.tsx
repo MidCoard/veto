@@ -12,21 +12,10 @@ async function chooseOption(name:string) {
 const openDataset = async (name: string) => fireEvent.click(await screen.findByRole('button', {name}));
 
 const response=(body:unknown,ok=true)=>Promise.resolve({ok,json:async()=>body} as Response);
-const emptyEvaluationCatalog={plans:[],datasets:[],presets:[],reports:[]};
+const emptyEvaluationCatalog={plans:[],datasets:[],reports:[]};
 const setOutput=async()=>await fireEvent.input(screen.getByRole('textbox',{name:'输出目录'}),{target:{value:'D:/test-output'}});
 beforeEach(()=>{vi.stubGlobal('scrollTo', vi.fn());window.history.replaceState(null,'','/');state={revision:1,csrf:'token',busy:false,stopping:false,backendUrl:'http://localhost:5177',profiles:[{id:'secret',name:'Secret',enabled:true,settings},{id:'core',name:'Core',enabled:false,settings}],runs:[],assets:[],datasets:[{id:'secret-data',name:'Secret samples',format:'native_tools',revision:2},{id:'core-data',name:'Core samples',format:'instruction',revision:3}],templates:[{id:'secret',name:'Secret',settings},{id:'screening',name:'Core 意图识别模型',settings:{...settings,'prompt.format':'instruction','sequence.length':'1024'}}]};vi.stubGlobal('fetch',vi.fn(()=>response(state)));});
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
-test('list limits explain blocked actions once and leave editing available',async()=>{
- state.profileLimitIssue='Task list full';
- state.runLimitIssue='Archive a run';
- render(<App/>);
- expect(await screen.findByRole('button',{name:'创建任务'})).toBeDisabled();
- expect(screen.getByRole('button',{name:'开始训练'})).toBeDisabled();
- expect(screen.getByRole('button',{name:'编辑'})).toBeEnabled();
- expect(screen.getByText('Task list full')).toBeVisible();
- expect(screen.getByText('Archive a run')).toBeVisible();
-});
-
 const archiveRules = {kind: 'archive', requireCompletion: false};
 const accepted = {matched: true, automaticPassed: true, passed: true, unmet: []};
 
@@ -724,4 +713,69 @@ test('the theme button shows the destination icon and saves the choice', async (
  } finally {
   if (previous===null) localStorage.removeItem(key); else localStorage.setItem(key,previous);
  }
+});
+
+test('task and run lists remain searchable and actionable past the old limits', async()=>{
+ state.profiles=Array.from({length:12},(_,i)=>({...state.profiles[0],id:String(i),name:'Job '+i}));
+ state.runs=Array.from({length:22},(_,i)=>({id:'run-'+i,name:'Repeated',profile:'0',status:'completed',
+  updated:'2026-12-20T10:00:00Z',output:'',checkpoints:[],progress:{completed_step:i}}));
+ render(<App/>);
+ expect(await screen.findByRole('button',{name:'创建任务'})).toBeEnabled();
+ await fireEvent.click(screen.getAllByRole('button',{name:'下一页'})[0]);
+ expect(screen.getByText('Job 11')).toBeVisible();
+ await fireEvent.input(screen.getByRole('searchbox',{name:'查找任务'}),{target:{value:'Job 11'}});
+ expect(screen.getByRole('button',{name:'开始训练'})).toBeEnabled();
+ await fireEvent.input(screen.getByRole('searchbox',{name:'查找运行记录'}),{target:{value:'run-21'}});
+ const run=screen.getByRole('button',{name:/Repeated/});
+ expect(run).toHaveAttribute('aria-expanded','true');
+ expect(screen.getByText('run-21')).toBeVisible();
+ await fireEvent.click(run);
+ expect(screen.queryByText('run-21')).not.toBeInTheDocument();
+});
+
+test('a model lists only its linked runs even when task names match',async()=>{
+ window.history.replaceState(null,'','/?page=models');
+ state.assets=[{id:'model',kind:'model',name:'Registered',path:'D:/models/registered',format:'huggingface',
+  available:true,trainable:true,bytes:null,tasks:['Same'],runs:['id-b']}];
+ state.runs=['id-a','id-b'].map((id,i)=>({id,name:'Same',profile:'a',status:'completed',updated:'',
+  output:'',checkpoints:[],progress:{completed_step:i+1}}));
+ render(<App/>);
+ await fireEvent.click(await screen.findByText('运行记录 · 1'));
+ expect(screen.queryByText('1 步')).not.toBeInTheDocument();
+ await fireEvent.click(screen.getByText('2 步'));
+ expect(screen.getByText('id-b')).toBeVisible();
+ expect(screen.queryByRole('link',{name:'查看模型'})).not.toBeInTheDocument();
+});
+
+test('archived dataset purge binds confirmation to the exact revision and preserves the target on refusal',async()=>{
+ window.history.replaceState(null,'','/?page=datasets');
+ state.datasets=[{id:'retired',name:'Archived batch',archived:true,format:'instruction',revision:4}];
+ let reject=true;
+ vi.mocked(fetch).mockImplementation((url,options)=>{
+  if(String(url).endsWith('/browse'))return response({revision:4,rows:[],counts:{train:0,test:0,validation:0},total:0,disabled:0});
+  if(String(url).endsWith('/purge')){
+   expect(JSON.parse(options!.body as string)).toMatchObject({datasetRevision:4,revision:1,confirmed:true});
+   if(reject)return response({error:'运行历史仍在引用'},false);
+   state={...state,datasets:[]};
+   return response({deleted:true});
+  }
+  return response(state);
+ });
+ render(<App/>);
+ await fireEvent.click(await screen.findByRole('button',{name:'查看归档'}));
+ await fireEvent.click(screen.getByRole('button',{name:'Archived batch'}));
+ const remove=await screen.findByRole('button',{name:'永久删除'});
+ await waitFor(()=>expect(remove).toBeEnabled());
+ await fireEvent.click(remove);
+ const dialog=await screen.findByRole('dialog',{name:'永久删除数据集？'});
+ expect(within(dialog).getByText('Archived batch')).toBeVisible();
+ await fireEvent.click(within(dialog).getByRole('button',{name:'取消'}));
+ expect(vi.mocked(fetch).mock.calls.some(([url])=>String(url).endsWith('/purge'))).toBe(false);
+ await fireEvent.click(remove);
+ const confirm=()=>within(screen.getByRole('dialog')).getByRole('button',{name:'永久删除'});
+ await fireEvent.click(confirm());
+ expect(await screen.findByText('运行历史仍在引用')).toBeVisible();
+ reject=false;
+ await fireEvent.click(confirm());
+ expect(await screen.findByText('暂无归档数据集')).toBeVisible();
 });

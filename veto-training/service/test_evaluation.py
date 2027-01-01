@@ -223,7 +223,7 @@ class EvaluationTest(unittest.TestCase):
                     name="Weather", format="native_tools", rows=1, split="test")
         (self.root / "config").mkdir()
         (self.root / "config/evaluation-catalog.json").write_text(
-            json.dumps(dict(datasets=[spec], presets=[])), encoding="utf8")
+            json.dumps(dict(datasets=[spec])), encoding="utf8")
         self.assertNotIn("synthetic", next(item for item in self.store.list()["datasets"] if item["id"] == spec["id"]))
         settings = dict(plan("calls", [tool("forecast")]), name="Forecast", id="", revision=0,
                         dataset=spec["id"], datasetRevision=2, split="test", saveDetails=True)
@@ -267,7 +267,7 @@ class EvaluationTest(unittest.TestCase):
                     name="Products", format="native_tools", rows=1, split="test")
         (self.root / "config").mkdir()
         (self.root / "config/evaluation-catalog.json").write_text(
-            json.dumps(dict(datasets=[spec], presets=[])), encoding="utf8")
+            json.dumps(dict(datasets=[spec])), encoding="utf8")
         source = "def judge(case): return True"
         settings = dict(plan("python", [tool("lookup")], judge={"source": source}),
                         name="SKU", id="", revision=0, dataset="products", datasetRevision=1,
