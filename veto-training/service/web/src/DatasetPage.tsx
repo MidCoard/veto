@@ -1,11 +1,13 @@
-import {FAlert, FButton, FCombobox, FDialog, FInput, FProgress, FSelect, FTag} from '@focess/ui';
+import {FAlert, FButton, FCheckbox, FCombobox, FDialog, FInput, FProgress, FSelect, FTag} from '@focess/ui';
 import SampleCounts from './SampleCounts';
 import TrainerDisclosure from './TrainerDisclosure';
 import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
-import {byName, RecordPager, useRecordList} from './recordList';
+import {RecordPager} from './recordList';
 import {action, formats, readActionResponse, type Dataset, type Snapshot} from './api';
 import {RecordEditor, RecordView, type Sample} from './SampleRecord';
-import BulkToolsDialog from './BulkToolsDialog';
+import BulkToolsDialog, {loadToolGroups, type ToolGroup, type ToolGroupPage} from './BulkToolsDialog';
+import {usePage, type PageQuery, type RecordPage as BrowsePage} from './browse';
+import type {Choice} from './CatalogSelect';
 import DeriveDatasetDialog from './DeriveDatasetDialog';
 import './dataset.css';
 
@@ -19,10 +21,11 @@ const filterOptions = [{value: allSplits, label: '全部'}, ...splitOptions];
 const formatOptions = (['instruction', 'native_tools'] as const).map(value => ({value, label: formats[value]}));
 const count = new Intl.NumberFormat('zh-CN');
 const pageSize = 20;
+const noPaths: readonly string[] = [];
 type Row = {id: string; name: string; split: string; enabled: boolean; records: number};
 type Page = {rows: Row[]; total: number; counts: Record<string, number>; disabled: number; revision: number};
 type RecordPage = {name: string; record: Sample; index: number; total: number; split: string; enabled: boolean};
-type ToolGroup = {signature: string; function: Sample; count: number};
+type DatasetEntry = Dataset & {duplicateName?: boolean};
 const titles = {
   create: '新建数据集', edit: '新增样本', import: '导入 JSONL 文件', record: '样本', delete: '永久删除此文件？',
   rename: '重命名数据集', archive: '归档此数据集？', restore_dataset: '恢复此数据集？', purge: '永久删除数据集？',
@@ -56,6 +59,7 @@ export default defineComponent((props: Props) => {
   const draft = shallowRef<Sample>({});
   const originalDraft = shallowRef<Sample>({});
   const draftValid = ref(true);
+  const useAllTools = ref(false);
   const editing = ref(false);
   const recordNumber = ref('');
   const saved = ref(false);
@@ -63,22 +67,31 @@ export default defineComponent((props: Props) => {
   const discard = ref<'close' | 'view'>();
   const bulkMode = ref<'edit' | 'create'>();
   const deriveSource = shallowRef<{id: string; name: string; trigger: HTMLElement | null}>();
-  const toolGroups = shallowRef<ToolGroup[]>([]);
-  const dataset = computed(() => props.snapshot.datasets?.find(item => item.id === selected.value));
-  const datasets = computed(() => (props.snapshot.datasets ?? []).filter(item => !!item.archived === archived.value).sort(byName));
-  const matchDataset = (item: Dataset, term: string) =>
-    item.name.toLowerCase().includes(term) || item.id.toLowerCase().includes(term);
-  const activeList = useRecordList<Dataset>('数据集','搜索数据集名称或编号', matchDataset);
-  const archivedList = useRecordList<Dataset>('归档数据集','搜索归档数据集名称或编号', matchDataset);
-  const definitions = useRecordList<ToolGroup>('工具定义','搜索工具名称', (group, term) =>
-    String(group.function.name).toLowerCase().includes(term));
+  const activeList = usePage<DatasetEntry>('数据集', () => archived.value ? undefined : {kind: 'datasets', selected: selected.value});
+  const archivedList = usePage<DatasetEntry>('归档数据集', () => archived.value ? {kind: 'datasets', archived: true, selected: selected.value} : undefined);
+  const catalog = computed(() => archived.value ? archivedList : activeList);
+  const dataset = computed(() => {
+    const result = catalog.value.data.value;
+    if (!selected.value || !result) return undefined;
+    return result.selected?.id === selected.value ? result.selected : result.items.find(item => item.id === selected.value);
+  });
+  const importPaths = usePage<string>('已登记的文件路径', () => dialog.value === 'import' && !upload.value ? {kind: 'paths'} : undefined);
+  const toolSource = computed(() => dataset.value?.format === 'native_tools'
+    ? {kind: 'tool-groups', owner: selected.value} : undefined);
+  const toolReferenceSource = computed(() => toolSource.value && {kind: 'tool-references', owner: selected.value});
+  const definitions = usePage<ToolGroup>('工具定义', () => toolSource.value,
+    (request, signal) => loadToolGroups(props.snapshot, request, signal));
   const overview = ref<HTMLElement>();
   const datasetHeading = ref<HTMLElement>();
   const busy = computed(() => pending.value || loading.value);
   const blocked = computed(() => props.disabled || busy.value);
-  const availableTools = computed(() => toolGroups.value.map(group => group.function));
   const fileToDelete = computed(() => data.value?.rows.find(item => item.id === sample.value));
-  let sequence = 0;
+  let fileRequest: AbortController | undefined;
+
+  function loadToolReferences(request: PageQuery, signal: AbortSignal, exclude: readonly string[]): Promise<BrowsePage<Choice>> {
+    const {owner, q, page, selected} = request;
+    return action(props.snapshot, `datasets/${owner}/tool_groups`, {q, page, selected, mode: 'references', exclude}, signal);
+  }
 
   async function selectDataset(id: string) {
     error.value = '';
@@ -87,8 +100,18 @@ export default defineComponent((props: Props) => {
     page.value = 0;
     query.value = '';
     await nextTick();
-    if (id) datasetHeading.value?.focus();
-    else overview.value?.focus();
+    if (!id) overview.value?.focus();
+  }
+
+  watch(() => dataset.value?.id, async id => {
+    if (!id) return;
+    await nextTick();
+    if (id === selected.value) datasetHeading.value?.focus();
+  });
+
+  async function toggleArchive() {
+    archived.value = !archived.value;
+    await selectDataset('');
   }
 
   function closeDerivation() {
@@ -112,46 +135,41 @@ export default defineComponent((props: Props) => {
 
   async function load() {
     const id = selected.value;
-    const ticket = ++sequence;
+    fileRequest?.abort();
     loading.value = !!id;
     if (!id) return;
+    const request = new AbortController();
+    fileRequest = request;
     error.value = '';
     try {
-      const [result, tools] = await Promise.all([
-        action(props.snapshot, `datasets/${id}/browse`, {query: query.value.trim(), split: filter.value, page: page.value}),
-        dataset.value?.format === 'native_tools'
-          ? action(props.snapshot, `datasets/${id}/tool_groups`)
-          : Promise.resolve({groups: []}),
-      ]);
-      if (ticket === sequence) {
-        const lastPage = Math.max(0, Math.ceil(result.total / pageSize) - 1);
-        if (page.value > lastPage) {
-          page.value = lastPage;
-          return;
-        }
+      const result = await action(props.snapshot, `datasets/${id}/browse`,
+        {query: query.value.trim(), split: filter.value, page: page.value}, request.signal);
+      if (request.signal.aborted) return;
+      const lastPage = Math.max(0, Math.ceil(result.total / pageSize) - 1);
+      if (page.value > lastPage) {
+        page.value = lastPage;
+      } else {
         data.value = result;
-        toolGroups.value = tools.groups;
       }
     } catch (cause) {
-      if (ticket === sequence) {
+      if (!request.signal.aborted) {
         data.value = undefined;
         error.value = (cause as Error).message;
       }
     } finally {
-      if (ticket === sequence) loading.value = false;
+      if (!request.signal.aborted) loading.value = false;
     }
   }
 
   watch(selected, () => {
     data.value = undefined;
-    toolGroups.value = [];
-    definitions.showIndex(0);
+    definitions.reset();
     recordRow.value = undefined;
     recordPage.value = undefined;
   }, {flush: 'sync'});
   watch([selected, query, filter, page], ([id, text, split], [priorId, priorText, priorSplit], cleanup) => {
     if (id && id === priorId && split === priorSplit && text !== priorText) {
-      sequence++;
+      fileRequest?.abort();
       loading.value = true;
       const timer = window.setTimeout(load, 180);
       cleanup(() => window.clearTimeout(timer));
@@ -167,7 +185,7 @@ export default defineComponent((props: Props) => {
 
   onMounted(() => window.addEventListener('beforeunload', warn));
   onUnmounted(() => {
-    sequence++;
+    fileRequest?.abort();
     window.removeEventListener('beforeunload', warn);
   });
 
@@ -307,7 +325,7 @@ export default defineComponent((props: Props) => {
         archived.value = false;
         await selectDataset(result.id);
       } else if (operation === 'archive' || operation === 'restore_dataset') {
-        selected.value = '';
+        await selectDataset('');
       } else {
         await load();
       }
@@ -325,7 +343,7 @@ export default defineComponent((props: Props) => {
       case 'create': return void mutate(view, {name: name.value, format: format.value});
       case 'rename': return void mutate(view, {name: name.value});
       case 'import': return void mutate(view, {path: path.value, split: split.value});
-      case 'edit': return void mutate('save', {record: draft.value, split: split.value});
+      case 'edit': return void mutate('save', {record: draft.value, split: split.value, ...(useAllTools.value && {useAllTools: true})});
       case 'record': return void mutate('update_record', {sample: sample.value, index: recordPage.value?.index, record: draft.value});
       case 'delete': return void mutate(view, {sample: sample.value});
       case 'purge': return void purge();
@@ -367,13 +385,13 @@ export default defineComponent((props: Props) => {
     draft.value = value;
     draftValid.value = valid;
     dirty.value = !valid || JSON.stringify(value) !== JSON.stringify(originalDraft.value)
-      || (dialog.value === 'edit' && split.value !== 'train');
+      || (dialog.value === 'edit' && (split.value !== 'train' || (dataset.value?.format === 'native_tools' && !useAllTools.value)));
   }
 
   function newSample() {
-    draft.value = dataset.value?.format === 'native_tools'
-      ? {messages: [{role: 'user', content: ''}, {role: 'assistant', content: ''}],
-        tool_refs: availableTools.value.map(tool => String(tool.name || '')).filter(Boolean)}
+    useAllTools.value = dataset.value?.format === 'native_tools';
+    draft.value = useAllTools.value
+      ? {messages: [{role: 'user', content: ''}, {role: 'assistant', content: ''}], tool_refs: []}
       : {instruction: '', output: ''};
     originalDraft.value = draft.value;
     draftValid.value = true;
@@ -384,26 +402,27 @@ export default defineComponent((props: Props) => {
   async function refreshBulk() {
     await props.onRefresh();
     await load();
-    if (bulkMode.value === 'edit' && recordRow.value && recordPage.value) {
-      const refreshed = await action(props.snapshot, `datasets/${selected.value}/record`,
-        {sample: recordRow.value.id, index: recordPage.value.index});
-      setRecord(refreshed);
-    }
   }
 
   const changeName = (value: string) => { name.value = value; dirty.value = true; };
-  const changePath = (value: string) => { path.value = value; dirty.value = true; };
+  function changePath(value: string) {
+    if (value === path.value) return;
+    path.value = value;
+    importPaths.query.value = value;
+    dirty.value = true;
+  }
   const takeFile = (event: Event) => {
     upload.value = (event.currentTarget as HTMLInputElement).files?.[0];
-    path.value = '';
+    changePath('');
     dirty.value = true;
   };
 
   return () => {
     const current = dataset.value;
     const browse = data.value;
-    const list = (archived.value ? archivedList : activeList).view(datasets.value);
-    const tools = definitions.view(toolGroups.value);
+    const list = catalog.value.view(archived.value ? '搜索归档数据集名称或编号' : '搜索数据集名称或编号');
+    const tools = definitions.data.value as ToolGroupPage | undefined;
+    const paths = importPaths.data.value;
     const record = recordPage.value;
     const row = recordRow.value;
     const view = dialog.value;
@@ -416,7 +435,7 @@ export default defineComponent((props: Props) => {
         <div class="section-head page-head">
           <h2>数据集</h2>
           <div class="row">
-            <FButton variant="secondary" disabled={pending.value} onClick={() => { archived.value = !archived.value; selected.value = ''; }}>
+            <FButton variant="secondary" disabled={pending.value} onClick={() => void toggleArchive()}>
               {archived.value ? '返回数据集' : '查看归档'}
             </FButton>
             <FButton variant="primary" disabled={blocked.value} onClick={() => { name.value = ''; format.value = 'instruction'; open('create'); }}>
@@ -427,7 +446,7 @@ export default defineComponent((props: Props) => {
         {cleanupNotice.value && <FAlert tone="warning">{cleanupNotice.value}</FAlert>}
         {error.value && !view && <FAlert tone="danger" v-slots={{actions: () => current && !browse &&
           <FButton size="sm" variant="secondary" disabled={busy.value} onClick={() => void load()}>重试</FButton>}}>{error.value}</FAlert>}
-        {!current && <section class="panel flush dataset-overview">
+        {!current && <section class="panel flush dataset-overview" aria-busy={catalog.value.loading.value}>
           <h3 ref={overview} tabindex={-1}>{archived.value ? '已归档数据集' : '可用数据集'}</h3>
           {list.toolbar}
           {list.shown.length ? <ul class="dataset-catalog">
@@ -436,13 +455,13 @@ export default defineComponent((props: Props) => {
                 aria-describedby={`dataset-info-${item.id}`} onClick={() => void selectDataset(item.id)}>
                 <strong translate="no">{item.name}</strong>
                 <span class="muted" id={`dataset-info-${item.id}`}>
-                  {datasets.value.some(other => other.id !== item.id && other.name === item.name) &&
+                  {item.duplicateName &&
                     <small class="dataset-id" translate="no">{item.id}</small>}
                   {formatOptions.find(option => option.value === item.format)?.label ?? item.format}
                 </span>
               </FButton>
             </li>)}
-          </ul> : <p class="empty">{list.empty}</p>}
+          </ul> : list.empty && <p class="empty" role="status">{list.empty}</p>}
         </section>}
         {current && <>
           <div class="panel stack">
@@ -464,7 +483,7 @@ export default defineComponent((props: Props) => {
             </div> : <div class="row">
               <FButton variant="primary" disabled={blocked.value || !browse} onClick={newSample}>新增样本</FButton>
               <FButton variant="secondary" disabled={blocked.value || !browse}
-                onClick={() => { upload.value = undefined; path.value = ''; split.value = 'train'; open('import'); }}>导入 JSONL</FButton>
+                onClick={() => { upload.value = undefined; changePath(''); importPaths.reset(); split.value = 'train'; open('import'); }}>导入 JSONL</FButton>
               {current.format === 'native_tools' && !archived.value && !current.archived && <FButton variant="secondary"
                 disabled={blocked.value || !browse} onClick={event => {
                   deriveSource.value = {id: current.id, name: current.name,
@@ -478,16 +497,16 @@ export default defineComponent((props: Props) => {
             <div class="row">
               <div class="grow">
                 <h3>工具定义</h3>
-                <div class="muted inline-facts"><span>{toolGroups.value.length.toLocaleString('zh-CN')} 个定义</span>
-                  <span>{toolGroups.value.reduce((sum, group) => sum + group.count, 0).toLocaleString('zh-CN')} 条引用</span></div>
+                {tools && <div class="muted inline-facts"><span>{count.format(tools.count)} 个定义</span>
+                  <span>{count.format(tools.referenceCount)} 条引用</span></div>}
               </div>
               <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'create'; }}>添加定义</FButton>
-              {toolGroups.value.length > 0 && <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'edit'; }}>编辑定义</FButton>}
+              {!!tools?.count && <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'edit'; }}>编辑定义</FButton>}
             </div>
-            {tools.toolbar}
-            <div class="dataset-definitions">
-              {!tools.shown.length && !!toolGroups.value.length && <p class="empty">{tools.empty}</p>}
-              {tools.shown.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
+            {definitions.toolbar('搜索工具名称')}
+            <div class="dataset-definitions" aria-busy={definitions.loading.value}>
+              {tools?.total === 0 && <p class="empty" role="status">{definitions.query.value.trim() ? '没有匹配的工具定义' : '暂无工具定义'}</p>}
+              {tools?.items.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
                 <pre translate="no">{JSON.stringify(group.function, null, 2)}</pre>
               </TrainerDisclosure>)}
             </div>
@@ -568,7 +587,8 @@ export default defineComponent((props: Props) => {
                 </div>
                 {saved.value && <FAlert tone="success">已保存到 {record.name}</FAlert>}
                 {editing.value
-                  ? <RecordEditor key={`${row.id}-${record.index}`} record={draft.value} format={datasetFormat} availableTools={availableTools.value} onChange={changeDraft}/>
+                  ? <RecordEditor key={`${row.id}-${record.index}`} record={draft.value} format={datasetFormat}
+                    toolSource={toolReferenceSource.value} loadToolReferences={loadToolReferences} onChange={changeDraft}/>
                   : <RecordView record={record.record} format={datasetFormat}/>}
               </>}
               {(view === 'rename' || view === 'create') && <FInput label="名称" modelValue={name.value} onUpdate:modelValue={changeName} disabled={pending.value || props.disabled}/>}
@@ -578,10 +598,15 @@ export default defineComponent((props: Props) => {
                 <input type="file" accept=".jsonl,.json" disabled={pending.value || props.disabled} onChange={takeFile}/>
               </label>}
               {view === 'import' && !upload.value && <FCombobox label="JSONL 文件路径" visibleLabel modelValue={path.value}
-                options={props.snapshot.assets.filter(asset => asset.kind === 'dataset' &&
-                  asset.path.toLowerCase().includes(path.value.trim().toLowerCase())).map(asset => asset.path)}
+                options={importPaths.loading.value ? noPaths : paths?.items ?? noPaths}
                 optionText={value => value} optionKey={value => value} onSelect={changePath} onUpdate:modelValue={changePath}
                 clearLabel="清除文件路径" emptyLabel="没有匹配的文件" loadingLabel="正在读取文件…" disabled={pending.value || props.disabled}
+                v-slots={{
+                  empty: () => <p class="muted" role="status">{importPaths.loading.value ? '正在读取文件…'
+                    : importPaths.error.value || '没有匹配的文件'}</p>,
+                  footer: () => paths && <RecordPager label="已登记的文件路径" page={paths.page} size={paths.size}
+                    total={paths.total} onPage={value => { importPaths.page.value = value; }}/>,
+                }}
               />}
               {(view === 'edit' || view === 'import') && <FSelect label="数据划分" modelValue={split.value} options={splitOptions} disabled={pending.value || props.disabled}
                 onUpdate:modelValue={value => {
@@ -589,7 +614,15 @@ export default defineComponent((props: Props) => {
                   if (view === 'edit') changeDraft(draft.value, draftValid.value);
                   else dirty.value = true;
                 }}/>}
-              {view === 'edit' && <RecordEditor record={draft.value} format={datasetFormat} availableTools={availableTools.value} onChange={changeDraft}/>}
+              {view === 'edit' && <>
+                {datasetFormat === 'native_tools' && <FCheckbox label="引用数据集中的所有工具" modelValue={useAllTools.value}
+                  disabled={blocked.value} onUpdate:modelValue={value => {
+                    useAllTools.value = value;
+                    changeDraft(draft.value, draftValid.value);
+                  }}/>}
+                <RecordEditor record={draft.value} format={datasetFormat} useAllTools={useAllTools.value}
+                  toolSource={toolReferenceSource.value} loadToolReferences={loadToolReferences} onChange={changeDraft}/>
+              </>}
               {view === 'delete' && <>
                 <strong class="dataset-file" translate="no">{fileToDelete.value?.name}</strong>
                 <p>永久删除此文件及其中的样本。已有训练快照会保留。</p>

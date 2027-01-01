@@ -1,16 +1,18 @@
-import CatalogSelect from './CatalogSelect';
+import CatalogSelect, {type Choice} from './CatalogSelect';
 import { computed, defineComponent, ref, useId, type PropType, type VNodeChild } from 'vue';
 import { FButton, FDropdown, FIcon, FInput, FSegmented, FTag } from '@focess/ui';
 import { refractor } from 'refractor';
 import json from 'refractor/json';
 import type { RootContent } from 'hast';
 import MarkdownText from './MarkdownText';
+import type {Loader, PageQuery, RecordPage} from './browse';
 import './sample-record.css';
 
 refractor.register(json);
 
 export type Sample = Record<string, unknown>;
 type Change = (value: Sample, valid: boolean) => void;
+type LoadToolReferences = (request: PageQuery, signal: AbortSignal, exclude: readonly string[]) => Promise<RecordPage<Choice>>;
 const roles = ['system', 'user', 'assistant', 'tool'].map((role) => ({ value: role, label: role }));
 const recordProps = {
   record: { type: Object as PropType<Sample>, required: true },
@@ -111,23 +113,28 @@ const ToolCall = defineComponent({
   },
 });
 
-function ToolReferences({ record, availableTools = [], onChange }: {
+function toolReferenceNames(record: Sample) {
+  return Array.isArray(record.tool_refs) ? record.tool_refs.filter((name): name is string => typeof name === 'string') : [];
+}
+
+function ToolReferences({ record, source, loader, onChange }: {
   record: Sample;
-  availableTools?: Sample[];
+  source?: PageQuery;
+  loader?: Loader<Choice>;
   onChange?: (references: string[]) => void;
 }) {
-  const references = Array.isArray(record.tool_refs) ? record.tool_refs.filter((name): name is string => typeof name === 'string') : [];
+  const references = toolReferenceNames(record);
   if (!references.length && !onChange) return null;
-  const options = availableTools
-    .map(tool => String(tool.name || ''))
-    .filter(name => name && !references.includes(name))
-    .map(name => ({ label: name, value: name }));
   return <div class="row">
     <strong class="muted">工具引用</strong>
     {references.map((name, index) => onChange
       ? <FButton key={index} size="sm" variant="secondary" aria-label={`移除工具引用 ${name}`} onClick={() => onChange(references.filter(value => value !== name))}>{name} ×</FButton>
       : <FTag key={index} color="primary">{name}</FTag>)}
-    {!!options.length && onChange && <CatalogSelect label="添加工具引用" placeholder="添加引用" modelValue="" options={options} onUpdate:modelValue={name => onChange([...references, name])} />}
+    {source && loader && onChange && <CatalogSelect label="添加工具引用" placeholder="添加引用" modelValue=""
+      source={source} reloadKey={JSON.stringify(references)} loader={loader}
+      onUpdate:modelValue={name => {
+        if (name && !references.includes(name)) onChange([...references, name]);
+      }} />}
   </div>;
 }
 
@@ -190,11 +197,16 @@ type ArgumentDraft = { text: string; invalid: boolean };
 export const RecordEditor = defineComponent({
   props: {
     ...recordProps,
-    availableTools: { type: Array as PropType<Sample[]>, default: () => [] },
+    toolSource: Object as PropType<PageQuery>,
+    loadToolReferences: Function as PropType<LoadToolReferences>,
+    useAllTools: Boolean,
     onChange: { type: Function as PropType<Change>, required: true },
   },
   setup(props) {
     const drafts = ref<(ArgumentDraft | undefined)[][]>([]);
+    const loadReferences = props.loadToolReferences;
+    const loadOptions: Loader<Choice> | undefined = loadReferences && ((request, signal) =>
+      loadReferences(request, signal, toolReferenceNames(props.record)));
     const valid = () => !drafts.value.some(row => row?.some(draft => draft?.invalid));
     const messages = computed(() => entries(props.record.messages));
     const updateMessages = (next: Sample[]) => props.onChange({ ...props.record, messages: next }, valid());
@@ -226,8 +238,8 @@ export const RecordEditor = defineComponent({
           autocomplete="off" modelValue={String(props.record[field.key] ?? '')}
           onUpdate:modelValue={value => props.onChange({ ...props.record, [field.key]: value }, true)} />)}
     </div> : <div class="sample-stack">
-      <ToolReferences record={props.record} availableTools={props.availableTools}
-        onChange={references => props.onChange({ ...props.record, tool_refs: references }, valid())} />
+      {!props.useAllTools && <ToolReferences record={props.record} source={props.toolSource} loader={loadOptions}
+        onChange={references => props.onChange({ ...props.record, tool_refs: references }, valid())} />}
       <div class="row sample-head sample-list-head">
         <strong>消息</strong>
         <FButton variant="secondary" type="button" onClick={() => updateMessages([...messages.value, { role: 'assistant', content: '' }])}>添加消息</FButton>

@@ -2,24 +2,24 @@ import { FButton, FIcon } from '@focess/ui';
 import { defineComponent, ref, type PropType, type VNode } from 'vue';
 import { active, status, type Run } from './api';
 
-import { useRecordList } from './recordList';
+import { usePage } from './browse';
 const time = new Intl.DateTimeFormat('zh-CN', {
   year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
 });
 
 export default defineComponent({
   props: {
-    runs: { type: Array as PropType<Run[]>, required: true },
+    owner: String, archived: Boolean,
     detail: { type: Function as PropType<(run: Run) => VNode>, required: true },
     expandFirst: Boolean,
   },
   setup(props) {
-    const list = useRecordList<Run>('运行记录', '搜索任务、状态或运行编号', (run, needle) =>
-      [run.name, run.profile, run.id, run.status, status[run.status]].some(value => value?.toLowerCase().includes(needle)));
+    const list = usePage<Run>('运行记录', () => props.owner
+      ? {kind:'modelRuns', owner:props.owner} : {kind:'runs', archived:props.archived});
     const selected = ref<string | null>();
 
     return () => {
-      const { shown, toolbar, empty } = list.view(props.runs);
+      const { shown, toolbar, empty } = list.view('搜索任务、状态或运行编号');
       const opened = selected.value === undefined && props.expandFirst ? shown[0]?.id : selected.value;
       return <div class="history">
         {toolbar}

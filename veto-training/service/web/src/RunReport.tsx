@@ -1,11 +1,10 @@
 import { FAlert, FLink, FTag } from '@focess/ui';
-import { recordCollection } from './recordList';
-import type { QualityMetric, Run, TrainingReport } from './api';
+import { recordCollection } from './browse';
+import type { QualityMetric, Run } from './api';
 
-const Validations = recordCollection<TrainingReport['validations'][number]>('验证记录', '搜索轮次或训练步',
-  (row, term) => [row.epoch, row.step].some(value => String(value).includes(term)));
-const Metrics = recordCollection<QualityMetric>('评估指标', '搜索指标名称',
-  (metric, term) => metric.label.toLowerCase().includes(term));
+const Validations = recordCollection<{step:number;epoch:number;loss:number}>('validations', '验证记录', '搜索轮次或训练步');
+const Metrics = recordCollection<QualityMetric & {baseline?:QualityMetric}>('metrics', '评估指标', '搜索指标名称');
+const Unavailable = recordCollection<string>('unavailableArtifacts', '不可用文件', '搜索文件名');
 
 const decimal = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
@@ -18,14 +17,14 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
   const training = run.trainingReport;
   const report = run.qualityReport;
   const quality = report && 'model' in report ? report : null;
-  const { exported, baseline } = quality ?? {};
-  const comparison = new Map(baseline?.map(metric => [metric.label, metric]));
+  const exported = !!quality?.metricCount;
+  const baseline = quality?.hasBaseline;
   return (
     <>
       <section class="stack report"><h4>训练报告</h4>
         {training?.earlyStopped && <p>验证损失连续未改善，训练已提前结束。</p>}
-        {training?.validations.length ? (
-          <Validations items={training.validations} render={shown => <div class="table-scroll" role="region" aria-label="各轮验证" tabindex={0}>
+        {training?.validationCount ? (
+          <Validations owner={run.id} render={shown => <div class="table-scroll" role="region" aria-label="各轮验证" tabindex={0}>
             <table aria-label="各轮验证损失">
               <thead><tr>
                 <th scope="col">轮次</th>
@@ -53,9 +52,9 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
         <h4>模型评测</h4>
         <FLink href="/?page=evaluations" variant="ghost" size="sm" onClick={onOpenEvaluations}>查看评测报告</FLink>
       </div>
-        {run.unavailableArtifacts?.length ? (
+        {run.unavailableArtifactsCount ? (
           <FAlert tone="warning">
-            无法读取这些导出文件：{run.unavailableArtifacts.join('、')}。
+            无法读取这些导出文件：<Unavailable owner={run.id} render={names => names.join('、')}/>
           </FAlert>
         ) : null}
         {quality && <p>
@@ -71,7 +70,7 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
                 '本次运行没有可用的独立评估报告。'}
         </p>
         {exported && (
-          <Metrics items={exported} render={shown => <div class="table-scroll" role="region" aria-label="模型效果对比" tabindex={0}>
+          <Metrics owner={run.id} render={shown => <div class="table-scroll" role="region" aria-label="模型效果对比" tabindex={0}>
             <table aria-label="独立样本评估指标">
               <thead><tr>
                 <th scope="col">指标</th>
@@ -79,7 +78,7 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
                 {baseline && <th scope="col">基座模型</th>}
               </tr></thead>
               <tbody>{shown.map(item => {
-                const other = comparison.get(item.label);
+                const other = item.baseline;
                 return (
                 <tr key={item.label}>
                   <th scope="row">{item.label}</th>

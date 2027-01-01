@@ -361,7 +361,7 @@ class DatasetTests(unittest.TestCase):
         result = self.store.add_tool(identifier, dict(datasetRevision=0, function=function))
         self.assertEqual(1, result["revision"])
         self.assertEqual(function, self.store.metadata(identifier)[1]["tools"][0]["function"])
-        self.assertEqual(0, self.store.tool_groups(identifier)["groups"][0]["count"])
+        self.assertEqual(0, self.store.tool_groups(identifier, {})["items"][0]["count"])
         with self.assertRaises(ValueError):
             self.store.add_tool(identifier, dict(datasetRevision=1, function=function))
         record = {"messages": [{"role": "user", "content": "read"},
@@ -370,6 +370,45 @@ class DatasetTests(unittest.TestCase):
         export = self.store.export(identifier, dict(datasetRevision=2))
         snapshot = json.loads(Path(export["train"]).read_text(encoding="utf-8"))
         self.assertEqual(function, snapshot["tools"][0]["function"])
+
+    def test_tool_definitions_page_separates_selected_group_from_search_and_reference_totals(self):
+        identifier = self.store.create("Tools to search", "native_tools")
+        functions = [{"name": name, "description": "Shared schema"} for name in
+                     ["select-Z", "select-A", "search-a", "search-b", "search-c", "search-d", "search-e", "search-f", "search-g"]]
+        record = {"messages": [{"role": "assistant", "content": ""}],
+                  "tools": [{"type": "function", "function": function} for function in functions]}
+        self.store.mutate(identifier, "save", dict(datasetRevision=0, split="train", record=record))
+        selected = self.store.signature(functions[0])
+        page = self.store.tool_groups(identifier, dict(q="  SEARCH- ", page=2, selected=selected))
+        self.assertEqual((2, 6, 7, 9, 9), tuple(page[key] for key in ("page", "size", "total", "count", "referenceCount")))
+        self.assertEqual(["search-g"], [group["function"]["name"] for group in page["items"]])
+        self.assertEqual({"signature": selected, "function": functions[0], "count": 1}, page["selected"])
+        self.assertEqual(2, page["selectedPage"])
+
+        with patch.object(self.store, "tool_reference_counts", side_effect=AssertionError("reference picker scans samples")):
+            choices = self.store.tool_groups(identifier, dict(mode="references", q="SELECT", exclude=["select-A"]))
+        self.assertEqual((1, 1), (choices["total"], len(choices["items"])))
+        self.assertEqual({"value": "select-Z", "label": "select-Z"}, choices["items"][0])
+
+        self.store.mutate(identifier, "save", dict(datasetRevision=1, split="train", useAllTools=True,
+                          record={"messages": [{"role": "assistant", "content": ""}], "tool_refs": []}))
+        current = self.store.tool_groups(identifier, dict(q="SELECT", selected=selected))
+        self.assertEqual(18, current["referenceCount"])
+        self.assertEqual(2, current["selected"]["count"])
+        self.assertEqual([2, 2], [group["count"] for group in current["items"]])
+        file = self.store.browse(identifier, {})["rows"][-1]["id"]
+        saved = self.store.record(identifier, file, 0)["record"]
+        self.assertEqual([function["name"] for function in functions], saved["tool_refs"])
+
+    def test_references_are_explicit_when_the_all_tools_default_is_disabled(self):
+        identifier = self.store.create("Only selected tools", "native_tools")
+        for revision, name in enumerate(("Read", "read")):
+            self.store.add_tool(identifier, dict(datasetRevision=revision, function={"name": name}))
+        record = {"messages": [{"role": "assistant", "content": ""}], "tool_refs": ["read"]}
+        self.store.mutate(identifier, "save", dict(datasetRevision=2, split="train", useAllTools=False, record=record))
+        page = self.store.tool_groups(identifier, dict(q="READ"))
+        self.assertEqual([("Read", 0), ("read", 1)], [(group["function"]["name"], group["count"]) for group in page["items"]])
+        self.assertEqual(1, page["referenceCount"])
 
     def test_bulk_definition_updates_in_background(self):
         identifier = self.store.create("Bulk", "native_tools")

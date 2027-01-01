@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'vitest';
 import RunDiagnostics from './RunDiagnostics';
 import type { Run } from './api';
 
-const run: Run = { id: 'run', profile: 'tiny', status: 'paused', updated: '', output: '', progress: {}, checkpoints: [] };
+const run: Run = { id: 'run', profile: 'tiny', status: 'paused', updated: '', output: '', progress: {}, checkpointsCount: 0, artifactsCount: 0, unavailableArtifactsCount: 0 };
 afterEach(cleanup);
 test('missing monitoring evidence never claims no errors', () => {
  render(<RunDiagnostics run={run}/>);

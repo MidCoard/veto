@@ -87,19 +87,18 @@ class EvaluationPlans:
         self.datasets = datasets
         self.reserve = reserve
 
-    def list(self):
+    def plans(self):
+        return read_config(self.path, [])
+
+    def choices(self):
         config = catalog(self.root)
-        choices = []
-        for item in self.datasets.catalog():
-            if not item["archived"]:
-                counts = self.datasets.browse(item["id"], {})["counts"]
-                choices.append(dict(item, counts=counts))
+        choices = [item for item in self.datasets.catalog(with_counts=True) if not item["archived"]]
         for spec in config["datasets"]:
             counts = dict.fromkeys(SPLITS, 0)
             counts[spec["split"]] = spec["rows"]
             choices.append(dict(id=spec["id"], name=spec["name"], revision=spec["revision"],
                                 format=spec["format"], counts=counts))
-        return dict(plans=read_config(self.path, []), datasets=choices)
+        return choices
 
     def selection(self, plan, *, preview):
         validate_plan(plan, preview=preview)

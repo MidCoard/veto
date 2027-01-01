@@ -1,7 +1,6 @@
 import { FInput, FPageControls } from '@focess/ui';
-import { defineComponent, ref, watch, type PropType, type VNodeChild } from 'vue';
+import { defineComponent, ref, watch, type PropType } from 'vue';
 
-export const pageSize = 6;
 const count = new Intl.NumberFormat('zh-CN');
 
 export const RecordPager = defineComponent({
@@ -49,60 +48,3 @@ export const RecordPager = defineComponent({
     };
   },
 });
-
-export function useRecordList<T>(label: string, placeholder: string, matches: (item: T, needle: string) => boolean) {
-  const query = ref('');
-  const page = ref(0);
-
-  function showIndex(index: number) {
-    query.value = '';
-    page.value = Math.max(0, Math.floor(index / pageSize));
-  }
-
-  function showLast(items: T[]) {
-    showIndex(items.length - 1);
-  }
-
-  function view(items: readonly T[]) {
-    const needle = query.value.trim().toLowerCase();
-    const filtered = needle ? items.filter(item => matches(item, needle)) : items;
-    const current = Math.min(page.value, Math.max(0, Math.ceil(filtered.length / pageSize) - 1));
-    const start = current * pageSize;
-    const shown = filtered.slice(start, start + pageSize);
-    const toolbar = (items.length > pageSize || query.value) && <div class="list-bar section-head">
-      <FInput type="search" label={'查找' + label} srOnlyLabel placeholder={placeholder} size="sm" modelValue={query.value}
-        onKeydown={event => { if (event.key === 'Enter' && !event.isComposing) event.preventDefault(); }}
-        onUpdate:modelValue={value => {query.value = value; page.value = 0;}}/>
-      {filtered.length > pageSize
-        ? <RecordPager label={label} page={current + 1} size={pageSize} total={filtered.length} onPage={value => {page.value = value - 1;}}/>
-        : filtered.length > 0 && <span class="muted" role="status">{filtered.length} 项</span>}
-    </div>;
-    return { shown, toolbar, empty: needle ? '没有匹配的' + label : '暂无' + label };
-  }
-  return {view, showLast, showIndex};
-}
-
-export function recordCollection<T>(label: string, placeholder: string, matches: (item: T, term: string) => boolean) {
-  return defineComponent({
-    props: {
-      items: {type: Array as PropType<readonly T[]>, required: true},
-      render: {type: Function as PropType<(items: readonly T[]) => VNodeChild>, required: true},
-    },
-    setup(props) {
-      const list = useRecordList(label, placeholder, matches);
-      return () => {
-        const {toolbar, shown, empty} = list.view(props.items);
-        return <>{toolbar}{shown.length ? props.render(shown) : <p class="empty">{empty}</p>}</>;
-      };
-    },
-  });
-}
-
-const names = new Intl.Collator('zh-CN', {numeric: true});
-type NamedEntry = {name: string; id: string};
-
-export function byName(a: NamedEntry, b: NamedEntry) {
-  return names.compare(a.name, b.name) || a.id.localeCompare(b.id);
-}
-
-export const textMatches = (value: string, term: string) => value.toLowerCase().includes(term);

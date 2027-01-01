@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from report_pages import report_page
 from selection_report import digest, selection_report, verified_targets
 from selection_review import SelectionReview, review_for
 from test_eval_engine import plan, tool
@@ -199,3 +200,86 @@ class SelectionReviewTest(unittest.TestCase):
         self.assertEqual({"status": "no-calls", "turns": [], "truncated": False}, result["actual"])
         self.write_report([case(0), case(1)], datasetSha256="9" * 64, evidenceVersion=1)
         self.assertEqual("invalid", selection_report(self.root)["status"])
+
+    def test_report_pages_keep_global_scores_and_refetch_after_review(self):
+        rows = [case(0)] * 12 + [case(1), case(2, calls=3, hit=2, extra=1)]
+        report_id = digest(self.write_report(rows))
+        default = report_page(self.review)
+        self.assertEqual((14, 14, 1, 10), (default["rows"], default["total"], default["page"], default["size"]))
+        self.assertEqual(list(range(1, 11)), [row["number"] for row in default["cases"]])
+        self.assertEqual((12, 2, 3, 3), tuple(default["summary"][field] for field in ("matched", "hit", "calls", "expected")))
+
+        args = dict(report_id=report_id, filter_name="failed", size=1, page=50)
+        last = report_page(self.review, **args)
+        self.assertEqual((2, 2, 14), (last["page"], last["total"], last["cases"][0]["number"]))
+        self.assertEqual(default["summary"], last["summary"])
+        self.assertEqual(default["filters"], last["filters"])
+        exact = report_page(self.review, **args, row_text=" 0012 ")
+        self.assertEqual((1, 1, 12), (exact["page"], exact["total"], exact["cases"][0]["number"]))
+        for value in ("1x", "0", "15", "４", "9" * 5000):
+            with self.subTest(value=value[:12]):
+                self.assertEqual([], report_page(self.review, **args, row_text=value)["cases"])
+
+        self.review.save_review(dict(reportId=report_id, row=14, revision=0, note="test", disposition="pass"))
+        updated = report_page(self.review, **args)
+        self.assertEqual((1, 1, 13), (updated["page"], updated["total"], updated["cases"][0]["number"]))
+        self.assertEqual(1, updated["summary"]["overridden"])
+        self.assertEqual(1, updated["filters"]["failed"])
+        self.assertEqual(default["summary"]["matched"], updated["summary"]["matched"])
+        self.assertTrue(self.review.case(report_id, 14)["review"]["passed"])
+
+    def test_comparison_uses_report_identity_and_effective_settings_across_pages(self):
+        def save(settings, cases, **changes):
+            configured = dict(settings, id="demo", revision=1, name="Fixture", dataset="example",
+                              datasetRevision=1, split="test", saveDetails=False)
+            rows = [dict(item, checkErrors=0) for item in cases]
+            report = dict(judge="evaluation-v4", model="same.gguf", modelSha256="a" * 64, datasetSha256=self.data_hash,
+                          runId="1" * 32, plan=configured, rows=len(rows), cases=rows)
+            data = json.dumps(dict(report, **changes)).encode()
+            identity = digest(data)
+            (self.path.parent / f"evaluation-{identity}.json").write_bytes(data)
+            return identity
+
+        good, bad = case(1, calls=1, hit=1), case(1, calls=1, extra=1)
+        old = [bad, good, good, bad, good, bad, good, bad, good, bad, good, bad]
+        new = [good, bad, *old[2:-1], good]
+        settings = plan("exact")
+        other_name = dict(settings, judge=dict(settings["judge"], ordered=True, receiptPrefix="unused_"))
+        baseline = save(settings, old)
+        current = save(other_name, new, model="renamed.gguf")
+        changed = report_page(self.review, report_id=current, baseline_id=baseline, filter_name="gained", size=1, page=2)
+        self.assertEqual((2, 1), (changed["filters"]["gained"], changed["filters"]["lost"]))
+        self.assertEqual([12], [row["number"] for row in changed["cases"]])
+        self.assertEqual(6, changed["comparison"]["summary"]["matched"])
+        self.assertEqual(7, changed["summary"]["matched"])
+        self.assertNotIn("missed", changed["filters"])
+
+        incompatible = (
+            (save(settings, new, datasetSha256="b" * 64), "测试数据或标注不同"),
+            (save(plan("exact", renderer={"numberLines": True}), new), "输入格式不同"),
+            (save(plan("exact", [tool("read")]), new), "工具定义不同"),
+            (save(plan("exact", judge={"trim": True}), new), "判题规则不同"),
+            (self.report_id, "历史报告缺少评测方案"),
+            ("e" * 64, "无法读取基准报告"),
+        )
+        for identity, issue in incompatible:
+            with self.subTest(issue=issue):
+                result = report_page(self.review, report_id=current, baseline_id=identity)
+                self.assertEqual("completed", result["status"])
+                self.assertIn(issue, result["comparison"]["issue"])
+                self.assertNotIn("gained", result["filters"])
+                self.assertNotIn("summary", result["comparison"])
+
+        python_rows = [dict(item, pythonMatched=True, compared=True) for item in old]
+        original = plan("python")
+        base_id = save(original, python_rows)
+        for suffix in ("", "\n"):
+            changed = plan("python", judge={"source": original["judge"]["source"] + suffix})
+            renamed = save(changed, python_rows, model="second.gguf")
+            result = report_page(self.review, report_id=renamed, baseline_id=base_id)
+            self.assertEqual("判题规则不同，无法对比。" if suffix else "", result["comparison"]["issue"])
+
+        tools = [tool("read")]
+        first = save(plan("exact", tools, judge={"receiptPrefix": "first_"}), old)
+        second = save(plan("exact", tools, judge={"receiptPrefix": "second_"}), new)
+        self.assertIn("模拟回执前缀不同", report_page(self.review, report_id=second, baseline_id=first)["comparison"]["issue"])

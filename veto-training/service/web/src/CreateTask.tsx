@@ -1,9 +1,9 @@
-import { byName } from './recordList';
+import { usePage } from './browse';
 import CatalogSelect from './CatalogSelect';
 import { FAlert, FButton, FDialog, FInput, FSelect } from '@focess/ui';
 import TrainerDisclosure from './TrainerDisclosure';
-import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, type PropType } from 'vue';
-import { action, ApiError, fields, formats, type Profile, type Settings, type Snapshot } from './api';
+import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, watch, type PropType } from 'vue';
+import { action, ApiError, fields, formats, type Asset, type Dataset, type Template, type Profile, type Settings, type Snapshot } from './api';
 
 export const Parameters = defineComponent({
   props: { settings: { type: Object as PropType<Settings>, required: true } },
@@ -29,30 +29,37 @@ export const Parameters = defineComponent({
   },
 });
 
-function defaultDataset(settings: Settings, datasets: Snapshot['datasets']) {
-  const matches = datasets?.filter(dataset => !dataset.archived && dataset.format === settings['prompt.format']);
-  return matches?.length === 1 ? matches[0].id : '';
-}
-
 export default defineComponent({
   props: {
     profile: Object as PropType<Profile>,
-    defaults: { type: Object as PropType<Settings>, required: true },
     snapshot: { type: Object as PropType<Snapshot>, required: true },
     onSaved: { type: Function as PropType<() => Promise<void>>, required: true },
     onClose: { type: Function as PropType<() => void>, required: true },
   },
   setup(props) {
     const name = ref(props.profile?.name || '');
-    const values = ref<Settings>({ ...props.defaults, ...(props.profile ? {} : { 'output.directory': '' }) });
-    const template = ref(props.snapshot.templates[0]?.id || '');
+    const values = ref<Settings>({ ...props.profile?.settings, ...(props.profile ? {} : { 'output.directory': '' }) });
+    const template = ref('');
+    const templates = usePage<Template>('训练模板', () => !props.profile
+      ? {kind:'templates', selected:template.value} : undefined);
     const errors = ref<Record<string, string>>({});
     const error = ref('');
     const pending = ref(false);
-    const originalDataset = computed(() => props.snapshot.datasets?.find(item => item.id === props.profile?.datasetId));
-    const dataset = ref(props.profile
-      ? !originalDataset.value?.archived && originalDataset.value?.id || ''
-      : defaultDataset(props.defaults, props.snapshot.datasets));
+    const originalDataset = computed(() => props.profile?.datasetId
+      ? {id:props.profile.datasetId, archived:props.profile.datasetArchived} : undefined);
+    const dataset = ref(!originalDataset.value?.archived && originalDataset.value?.id || '');
+    const datasets = usePage<Dataset>('训练数据集', () => ({kind:'datasets', selected:dataset.value}));
+    const availableDatasets = computed(() => {
+      const page = datasets.data.value;
+      return page?.selected ? [...page.items, page.selected] : page?.items ?? [];
+    });
+    watch(templates.data, result => {
+      const first = result?.items[0];
+      if (template.value || !first) return;
+      template.value = first.id;
+      values.value = {...first.settings, 'output.directory':''};
+      dataset.value = first.defaultDataset?.id ?? '';
+    });
     const rebind = ref(!props.profile);
     const advanced = ref(false);
     const dirty = ref(false);
@@ -61,15 +68,8 @@ export default defineComponent({
     const opener = document.activeElement;
     const dynamic = computed(() => Number(values.value['early.stopping.patience'] || 0) > 0);
     const effectiveBatch = computed(() => Number(values.value['batch.size']) * Number(values.value['accumulation.steps']));
-    const availableDatasets = computed(() => props.snapshot.datasets?.filter(item => !item.archived).sort(byName) || []);
-    const models = computed(() => props.snapshot.assets.filter(asset => asset.kind === 'model' && asset.trainable));
     const modelPath = computed(() => values.value['base.model'] || '');
-    const matchingModel = computed(() => models.value.find(asset =>
-      asset.path.replaceAll('\\', '/') === modelPath.value.replaceAll('\\', '/')));
-    const modelOptions = computed(() => [
-      ...(modelPath.value && !matchingModel.value ? [{ value: modelPath.value, label: '当前模型（未登记）' }] : []),
-      ...models.value.map(asset => ({ value: asset.path, label: asset.name, path: asset.path })),
-    ]);
+    const models = usePage<Asset>('训练模型', () => ({kind:'trainingModels', selected:modelPath.value}));
     const fieldId = (key: string) => `${formId}-${key}`;
 
     function warn(event: BeforeUnloadEvent) {
@@ -100,10 +100,10 @@ export default defineComponent({
     }
 
     function selectTemplate(id: string) {
-      const next = props.snapshot.templates.find(item => item.id === id);
+      const next = templates.data.value?.items.find(item => item.id === id);
       if (!next) return;
       template.value = next.id;
-      dataset.value = defaultDataset(next.settings, props.snapshot.datasets);
+      dataset.value = next.defaultDataset?.id ?? '';
       values.value = { ...next.settings, 'output.directory': '' };
       if (!name.value.trim()) name.value = next.name;
       dirty.value = true;
@@ -201,15 +201,16 @@ export default defineComponent({
             {error.value && <FAlert tone="danger">{error.value}</FAlert>}
             <section class="stack">
               {!props.profile && <CatalogSelect label="训练模板" modelValue={template.value} disabled={pending.value}
-                options={props.snapshot.templates.map(item => ({ value: item.id, label: item.name }))}
+                list={templates} format={(item:Template) => ({value:item.id, label:item.name, duplicateName:item.duplicateName})}
                 onUpdate:modelValue={selectTemplate} />}
               <FInput id={fieldId('name')} name="name" label="任务名称" maxlength={80} autocomplete="off"
                 modelValue={name.value} disabled={pending.value} error={errors.value.name}
                 onUpdate:modelValue={value => { name.value = value; dirty.value = true; delete errors.value.name; }} />
               <div>
-                <CatalogSelect id={fieldId('base.model')} label="训练模型" name="base.model" options={modelOptions.value}
-                  placeholder={modelOptions.value.length ? '请选择模型' : '暂无已登记模型'}
-                  modelValue={matchingModel.value?.path || modelPath.value} disabled={pending.value}
+                <CatalogSelect id={fieldId('base.model')} label="训练模型" name="base.model" list={models}
+                  format={(item:Asset) => ({value:item.path, label:item.name, path:item.path, duplicateName:item.duplicateName})}
+                  placeholder={modelPath.value ? '当前模型（未登记）' : models.data.value?.count ? '请选择模型' : '暂无已登记模型'}
+                  modelValue={models.data.value?.selected?.path ?? modelPath.value} disabled={pending.value}
                   aria-invalid={!!errors.value['base.model']}
                   aria-describedby={errors.value['base.model'] ? `${fieldId('base.model')}-error` : undefined}
                   onUpdate:modelValue={value => update('base.model', value)} />
@@ -217,7 +218,7 @@ export default defineComponent({
               </div>
               <div>
                 <CatalogSelect id={fieldId('dataset')} label="训练数据集" name="dataset" placeholder={props.profile && !rebind.value ? '保留原任务数据' : '请选择数据集'}
-                  options={availableDatasets.value.map(item => ({ value: item.id, label: item.name }))}
+                  list={datasets} format={(item:Dataset) => ({value:item.id, label:item.name, duplicateName:item.duplicateName})}
                   modelValue={dataset.value} disabled={pending.value} aria-invalid={!!errors.value.dataset}
                   aria-describedby={errors.value.dataset ? `${fieldId('dataset')}-error` : undefined}
                   onUpdate:modelValue={selectDataset} />

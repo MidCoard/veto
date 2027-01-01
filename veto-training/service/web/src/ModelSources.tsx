@@ -2,7 +2,7 @@ import { FAlert, FButton, FDialog, FInput, FProgress, FSelect, FTag } from '@foc
 import TrainerDisclosure from './TrainerDisclosure';
 import { computed, defineComponent, ref, useId, type PropType } from 'vue';
 import { action, type Download, type Snapshot } from './api';
-import { useRecordList } from './recordList';
+import { usePage } from './browse';
 import { storageSize } from './storageSize';
 
 const labels: Record<string, string> = {
@@ -16,8 +16,7 @@ export default defineComponent({
     onRefresh: { type: Function as PropType<() => Promise<void>>, required: true },
   },
   setup(props, {slots}) {
-    const history = useRecordList<Download>('下载记录', '搜索仓库、状态或下载编号', (item, term) =>
-      [item.repo, item.id, item.status, labels[item.status]].some(field => field?.toLowerCase().includes(term)));
+    const history = usePage<Download>('下载记录', () => ({kind:'downloads'}));
     const activeDownload = (item: Download) => item.status === 'discovering' || item.status === 'downloading';
     const open = ref(false);
     const source = ref('hub');
@@ -128,13 +127,11 @@ export default defineComponent({
     }
 
     function downloads() {
-      const all = props.snapshot.downloads ?? [];
-      const past = all.filter(item => !activeDownload(item));
-      const {shown, toolbar, empty} = history.view(past);
+      const {shown, toolbar, empty} = history.view('搜索仓库、状态或下载编号');
       return <>
-        {all.filter(activeDownload).map(downloadRow)}
+        {props.snapshot.activeDownload && downloadRow(props.snapshot.activeDownload)}
         {slots.default?.()}
-        {!!past.length && <>
+        {(!!history.data.value?.count || !!history.error.value) && <>
           <h3>下载记录</h3>
           <div class="panel flush">
             {toolbar}
@@ -151,7 +148,7 @@ export default defineComponent({
           <FButton variant="primary" disabled={props.disabled || props.snapshot.busy || pending.value} onClick={add}>添加模型</FButton>
         </div>
         {downloads()}
-        {error.value && !open.value && !props.snapshot.downloads?.some(download => download.id === pausedDownload.value) &&
+        {error.value && !open.value && props.snapshot.activeDownload?.id !== pausedDownload.value && !history.data.value?.items.some(download => download.id === pausedDownload.value) &&
           <FAlert tone="danger">{error.value}</FAlert>}
         <FDialog title={resume.value ? '继续下载' : '添加模型'} closeLabel="关闭" modelValue={open.value}
           dismissible={!pending.value} onUpdate:modelValue={value => { if (!value) close(); }}

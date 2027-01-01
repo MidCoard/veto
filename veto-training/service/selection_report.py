@@ -183,20 +183,36 @@ def report_paths(root):
         raise ValueError("评测报告目录不可用。")
     paths = [path for path in directory.glob("evaluation-*.json")
              if re.fullmatch("evaluation-[a-f0-9]{64}[.]json", path.name)]
-    paths.sort(key=lambda path: path.stat(follow_symlinks=False).st_mtime_ns, reverse=True)
+    paths.sort(key=lambda path: (path.stat(follow_symlinks=False).st_mtime_ns, path.name), reverse=True)
     previous = archive_path(root)
     if previous and previous.is_file():
         paths.append(previous)
     return paths
 
 
-def report_list(root):
-    results = []
+def report_list(root, summaries=None):
+    """Cache menu fields only. Opening a report always checks the actual file and digest."""
+    results, current = [], {}
+    policy = catalog(root).get("archive")
     for path in report_paths(root):
-        report = selection_report(root, path=path)
-        if report["status"] == "completed":
-            results.append(dict(reportId=report["reportId"], model=report["model"], rows=len(report["cases"]),
-                                name=report.get("plan", {}).get("name", "历史评测")))
+        if path.is_symlink() or path.resolve() != path:
+            continue
+        info = path.stat()
+        stamp = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, policy)
+        prior = summaries.get(path) if summaries is not None else None
+        if prior and prior[0] == stamp:
+            entry = prior[1]
+        else:
+            report = selection_report(root, path=path)
+            if report["status"] != "completed":
+                continue
+            entry = dict(reportId=report["reportId"], model=report["model"], rows=len(report["cases"]),
+                         name=report.get("plan", {}).get("name", "历史评测"))
+        current[path] = (stamp, entry)
+        results.append(entry.copy())
+    if summaries is not None:
+        summaries.clear()
+        summaries.update(current)
     return results
 
 

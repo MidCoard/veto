@@ -1,4 +1,4 @@
-import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watchEffect } from 'vue';
+import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watchEffect } from 'vue';
 import SampleCounts from './SampleCounts';
 import TrainerDisclosure from './TrainerDisclosure';
 import { FAlert, FButton, FDialog, FIcon, FLink, FNav, FProgress, FSpinner } from '@focess/ui';
@@ -10,13 +10,13 @@ import ServicePage from './ServicePage';
 import { storageSize } from './storageSize';
 import EvaluationPage from './EvaluationPage';
 import RunDiagnostics from './RunDiagnostics';
-import { recordCollection, textMatches, useRecordList } from './recordList';
+import { recordCollection, refreshPages, usePage } from './browse';
 import RunHistory from './RunHistory';
 import RunReport from './RunReport';
 
 const pages = {tasks:'任务',models:'模型',datasets:'数据集',evaluations:'评测',service:'服务'};
-const Artifacts = recordCollection('模型产物', '搜索文件名或路径', textMatches);
-const Checkpoints = recordCollection('保存点', '搜索保存点', textMatches);
+const Artifacts = recordCollection<string>('artifacts', '模型产物', '搜索文件名或路径');
+const Checkpoints = recordCollection<string>('checkpoints', '保存点', '搜索保存点');
 type Page = keyof typeof pages;
 const pageFromLocation = () => {
   const page = new URLSearchParams(location.search).get('page');
@@ -62,10 +62,11 @@ export default defineComponent({
     const checked=shallowRef<{name:string;result:Check}>();
     const online=ref(true),loading=ref(true),pending=ref(false),error=ref(''),dialogError=ref('');
     const creating=ref(false),editing=shallowRef<Profile>(),confirmation=shallowRef<Confirmation>();
-    const taskList=useRecordList<Profile>('任务','搜索任务名称或编号', (profile,needle)=>
-      [profile.name, profile.id].some(value=>value.toLowerCase().includes(needle)));
     const archived=ref(false),logs=ref<string>(),logsPending=ref(false);
     const page=ref<Page>(pageFromLocation());
+    const revision=ref(0);
+    provide(refreshPages,revision);
+    const taskList=usePage<Profile>('任务',()=>snapshot.value && page.value==='tasks' ? {kind:'profiles'} : undefined, undefined, revision);
     const main=ref<HTMLElement>();
     const dark=ref(false);
     try {dark.value=localStorage.getItem('veto-trainer-theme')==='dark';}
@@ -82,11 +83,14 @@ export default defineComponent({
       inFlight?.abort();
       const controller=new AbortController();
       inFlight=controller;loading.value=true;
-      // Cold snapshots also count records in each configured dataset.
       const timeout=setTimeout(()=>controller.abort(),snapshot.value ? 10000 : 45000);
       try {
         const next=await getSnapshot(controller.signal);
         if(inFlight!==controller)return;
+        const current=snapshot.value;
+        if(current && (replace || current.revision!==next.revision || current.busy!==next.busy ||
+          (next.activeRun && (page.value==='tasks' || page.value==='models')) ||
+          current.activeDownload?.id!==next.activeDownload?.id)) revision.value++;
         if(JSON.stringify(snapshot.value)!==JSON.stringify(next))snapshot.value=next;
         online.value=true;
       } catch { if(inFlight===controller)online.value=false; }
@@ -178,7 +182,7 @@ export default defineComponent({
             <FButton size="sm" variant="ghost" disabled={disabled.value||!!checking.value}
               onClick={event=>checkTask(profile,event.currentTarget)}>{checking.value===profile.id?'检查中…':'训练前检查'}</FButton>
             <FButton size="sm" variant="ghost" disabled={disabled.value||state.busy} onClick={()=>{editing.value=profile;creating.value=true;}}>编辑</FButton>
-            <FButton size="sm" variant="ghost" class="danger-text" disabled={disabled.value||state.runs.some(r=>r.profile===profile.id && active.has(r.status))} onClick={()=>confirm({path:path+'remove',title:'删除任务？',name:profile.name,remove:true})}>删除</FButton>
+            <FButton size="sm" variant="ghost" class="danger-text" disabled={disabled.value||profile.active} onClick={()=>confirm({path:path+'remove',title:'删除任务？',name:profile.name,remove:true})}>删除</FButton>
             <FButton size="sm" variant="secondary" disabled={disabled.value||state.busy} onClick={()=>confirm({path:path+'start',title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</FButton>
           </div>
         </div>
@@ -197,7 +201,7 @@ export default defineComponent({
         {running && <Progress run={run}/>}
         {run.message && run.status!=='completed' && <p>{run.message}</p>}
         {run.status!=='completed' && <dl class="row">{Object.entries(run.progress).filter(([key])=>Object.hasOwn(metricLabels,key) && (!running || key==='loss' || key==='eval_loss')).map(([key,v])=><div key={key}><dt>{metricLabels[key]}</dt><dd>{number.format(v)}</dd></div>)}</dl>}
-        {!!run.artifacts?.length && <div><h4>模型产物</h4><Artifacts items={run.artifacts} render={files => files.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}/>{page.value !== 'models' && <FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink>}</div>}
+        {!!run.artifactsCount && <div><h4>模型产物</h4><Artifacts owner={run.id} render={files => files.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}/>{page.value !== 'models' && <FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink>}</div>}
         <div class="row">
           {running && run.status!=='exporting' && <FButton disabled={disabled.value||pauseRequested} onClick={()=>execute(path+'pause')}>{pauseRequested?'等待保存…':'暂停并保存'}</FButton>}
           {running && <FButton variant="danger" disabled={disabled.value} onClick={()=>confirm({path:path+'stop',title:run.status==='exporting'?'立即停止导出？':'立即停止训练？',name,stop:true})}>立即停止</FButton>}
@@ -205,14 +209,13 @@ export default defineComponent({
           <FButton size="sm" variant="secondary" disabled={disabled.value||logsPending.value} onClick={event=>showLog(run,event.currentTarget)}>查看日志</FButton>
           {!running && <FButton size="sm" variant="ghost" disabled={disabled.value} onClick={()=>execute(path+(run.archived?'restore':'archive'))}>{run.archived?'恢复记录':'归档记录'}</FButton>}
         </div>
-        {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4><Checkpoints items={run.checkpoints} render={points => points.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}/></div>}
+        {!!run.checkpointsCount && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4><Checkpoints owner={run.id} render={points => points.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}/></div>}
         {run.status==='completed' && <RunReport run={run} onOpenEvaluations={event=>void followRoute(event,'evaluations',true)}/>}
         <RunDiagnostics run={run}/>
       </div>;
     }
     function tasks(state:Snapshot) {
-      const {shown,toolbar,empty}=taskList.view(state.profiles.filter(p=>p.enabled));
-      const runs=state.runs.filter(r=>!!r.archived===archived.value);
+      const {shown,toolbar,empty}=taskList.view('搜索任务名称或编号');
       return <>
         <div class="section-head page-head"><h2>任务</h2><div class="row">
           <FButton variant="secondary" disabled={loading.value} onClick={reload}>刷新</FButton>
@@ -226,7 +229,7 @@ export default defineComponent({
           <FButton size="sm" variant="secondary" onClick={()=>{archived.value=!archived.value;}}>{archived.value?'返回运行记录':'查看归档'}</FButton>
         </div>
         <div class="panel flush">
-          <RunHistory key={String(archived.value)} runs={runs} detail={run=>detail(run,state)} expandFirst/>
+          <RunHistory key={String(archived.value)} archived={archived.value} detail={run=>detail(run,state)} expandFirst/>
         </div>
       </>;
     }
@@ -249,9 +252,9 @@ export default defineComponent({
               <span class="muted">可用 {storageSize(check.result.freeBytes)}</span></p><code>{check.result.destination}</code></div>}
           </div>
         </FDialog>}
-        {creating.value && <CreateTask profile={editing.value} defaults={editing.value?.settings||state.templates[0]?.settings||{}} snapshot={state} onSaved={async()=>{
+        {creating.value && <CreateTask profile={editing.value} snapshot={state} onSaved={async()=>{
           await reload();
-          if(!editing.value)taskList.showLast(snapshot.value?.profiles.filter(p=>p.enabled)??[]);
+          if(!editing.value)taskList.reset(Math.ceil(((taskList.data.value?.count ?? 0)+1)/(taskList.data.value?.size ?? 1)));
         }} onClose={()=>{creating.value=false;}}/>}
         {logs.value!==undefined && <FDialog modelValue title="运行日志" closeLabel="关闭" onUpdate:modelValue={v=>{if(!v)logs.value=undefined;}}><pre>{logs.value}</pre></FDialog>}
         {c && <FDialog modelValue title={c.title} closeLabel="关闭" dismissible={!pending.value} onUpdate:modelValue={v=>{if(!v&&!pending.value)confirmation.value=undefined;}}

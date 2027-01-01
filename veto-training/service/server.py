@@ -26,11 +26,13 @@ from evaluation_plans import EvaluationPlans, catalog as evaluation_catalog
 from datasets import Datasets
 from downloads import Downloads
 from profiles import DEFAULTS, InvalidProfile, validate
-from assets import describe_assets, entry, identity, include_references, local_path, model_available, register, record_count
+from assets import entry, identity, include_references, local_path, model_available, register, record_count
 from atomic import replace_with_retry
 from readiness import architecture_issue, check
-from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES, report_list
+from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES
 from selection_review import SelectionReview
+from report_pages import report_page
+from records import records
 
 ASSETS = Path(__file__).parent / "web" / "dist"
 ACTIVE = {"starting", "running", "pause_pending", "pausing", "exporting"}
@@ -317,41 +319,37 @@ class Manager:
         self.state["revision"] += 1
         self.save()
 
+    def describe_run(self, run):
+        row = dict(run)
+        row["name"] = run.get("name", self.profiles.get(run["profile"], {}).get("name", run["profile"]))
+        row.pop("properties", None)
+        row["checkpoints"] = checkpoints(Path(run["output"]))
+        row["exportReady"] = run["status"] in ("failed", "interrupted") and export_ready(Path(run["output"]))
+        row["artifacts"] = []
+        row["unavailableArtifacts"] = []
+        for artifact in run.get("artifacts", []):
+            path = Path(artifact)
+            if model_available(path, "gguf" if path.suffix.lower() == ".gguf" else "huggingface"):
+                row["artifacts"].append(artifact)
+            else:
+                row["unavailableArtifacts"].append(path.name)
+        if run["status"] == "completed":
+            output = Path(run["output"])
+            row["trainingReport"] = training_report(output, run["progress"].get("completed_step"))
+            row["qualityReport"] = quality_report(output, row["artifacts"])
+        if run["status"] in ("failed", "interrupted") and not row["checkpoints"] and not row["exportReady"] and not run.get("diagnostic"):
+            row["message"] = "没有可恢复的保存点或模型，请查看日志。"
+        return row
+
     def snapshot(self):
         with self.lock:
-            references = self.asset_references()
-            runs = []
-            for run in reversed(self.state["runs"]):
-                row = dict(run)
-                row["name"] = run.get("name", self.profiles.get(run["profile"], {}).get("name", run["profile"]))
-                row.pop("properties", None)
-                row["checkpoints"] = checkpoints(Path(run["output"]))
-                row["exportReady"] = run["status"] in ("failed", "interrupted") and export_ready(Path(run["output"]))
-                row["artifacts"] = []
-                row["unavailableArtifacts"] = []
-                for artifact in run.get("artifacts", []):
-                    path = Path(artifact)
-                    if model_available(path, "gguf" if path.suffix.lower() == ".gguf" else "huggingface"):
-                        row["artifacts"].append(artifact)
-                    else:
-                        row["unavailableArtifacts"].append(path.name)
-                if run["status"] == "completed":
-                    output = Path(run["output"])
-                    row["trainingReport"] = training_report(output, run["progress"].get("completed_step"))
-                    row["qualityReport"] = quality_report(output, row["artifacts"])
-                if run["status"] in ("failed", "interrupted") and not row["checkpoints"] and not row["exportReady"] and not run.get("diagnostic"):
-                    row["message"] = "没有可恢复的保存点或模型，请查看日志。"
-                runs.append(row)
             return {"revision": self.state["revision"], "csrf": self.token,
                 "capacity": self.storage.snapshot(),
                 "evaluation": dict(self.evaluation.snapshot(), revision=self.evaluation_revision),
                 "backend": self.backend_status, "frontend": self.frontend_status, "stopping": self.stopping,
-                "busy": self.busy(), "runs": runs,
-                "downloads": self.downloads.snapshot(),
-                "assets": describe_assets(self.state["assets"], references),
-                "templates": self.templates(),
-                "datasets": self.datasets.catalog(),
-                "profiles": [self.describe_profile(profile) for profile in self.profiles.values()],
+                "busy": self.busy(), "runCount": len(self.state["runs"]),
+                "activeDownload": self.downloads.active(),
+                "activeRun": self.worker_run["id"] if self.worker_run else None,
                 "storage": self.storage.volumes(),
                 "reserveBytes": self.config["reserveBytes"],
                 "backendUrl": self.config["backendUrl"]}
@@ -464,7 +462,7 @@ class Manager:
         if any(asset["kind"] != "dataset" and points_to_dataset(asset["path"])
                for asset in self.state["assets"]):
             raise ValueError("已登记的模型引用了此数据集，不能永久删除。")
-        if any(plan["dataset"] == target.name for plan in self.evaluation_plans.list()["plans"]):
+        if any(plan["dataset"] == target.name for plan in self.evaluation_plans.plans()):
             raise ValueError("已保存的评测方案引用了此数据集，请先将方案改用其他数据集。")
         if any(points_to_dataset(spec["path"]) for spec in evaluation_catalog(self.root)["datasets"]):
             raise ValueError("配置的评测数据源引用了此数据集，不能永久删除。")
@@ -834,7 +832,7 @@ class Manager:
                 if operation == "record":
                     return self.datasets.record(identifier, payload.get("sample"), payload.get("index"))
                 if operation == "tool_groups":
-                    return self.datasets.tool_groups(identifier)
+                    return self.datasets.tool_groups(identifier, payload)
                 if operation == "bulk_status":
                     return self.datasets.bulk_status(payload)
             if parts == ["datasets", "create"]:
@@ -1222,20 +1220,26 @@ def handler(manager):
             if route == "/api/state":
                 self.reply(200, manager.snapshot())
                 return
-            if route in ("/api/evaluation-plans", "/api/selection-report", "/api/selection-case"):
+            if route in ("/api/records", "/api/selection-report", "/api/selection-case"):
                 try:
                     with manager.lock:
-                        if route == "/api/evaluation-plans":
-                            result = dict(manager.evaluation_plans.list(), reports=report_list(manager.root))
+                        params = parse_qs(target.query, max_num_fields=8, keep_blank_values=True, strict_parsing=True)
+                        if any(len(values) != 1 for values in params.values()):
+                            raise ValueError("查询参数重复。")
+                        query = {key: values[0] for key, values in params.items()}
+                        if route == "/api/records":
+                            result = records(manager, query)
                         elif route == "/api/selection-report":
-                            query = parse_qs(target.query, max_num_fields=1, keep_blank_values=True)
-                            result = manager.selection_review.report(query.get("report", [None])[0])
+                            if query.keys() - {"report", "baseline", "filter", "row", "page", "size"}:
+                                raise ValueError("评测查询参数无效。")
+                            result = report_page(manager.selection_review, report_id=query.get("report"),
+                                baseline_id=query.get("baseline"), filter_name=query.get("filter", "all"),
+                                row_text=query.get("row", ""), page=query.get("page", "1"), size=query.get("size", "10"))
                         else:
-                            query = parse_qs(target.query, max_num_fields=2)
                             if query.keys() != {"report", "row"}:
                                 raise ValueError("需要评测报告和行号。")
-                            report_id, = query["report"]
-                            row, = query["row"]
+                            report_id = query["report"]
+                            row = query["row"]
                             if not re.fullmatch(r"[1-9][0-9]*", row):
                                 raise ValueError("评测行号无效。")
                             result = manager.selection_review.case(report_id, int(row))

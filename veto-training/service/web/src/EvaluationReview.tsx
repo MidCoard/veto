@@ -224,7 +224,7 @@ export default defineComponent({
     snapshot: { type: Object as PropType<Snapshot>, required: true },
     disabled: { type: Boolean, required: true },
     onClose: { type: Function as PropType<() => void>, required: true },
-    onReviewSaved: { type: Function as PropType<(reportId: string, row: number, review: Review) => void>, required: true },
+    onReviewSaved: { type: Function as PropType<(reportId: string, row: number, review: Review) => Promise<void>>, required: true },
   },
   setup(props) {
     const opener = props.opener;
@@ -294,7 +294,7 @@ export default defineComponent({
       request = undefined;
       controller?.abort();
       void nextTick(() => {
-        if (opener?.isConnected) opener.focus();
+        if (opener?.isConnected && !opener.matches(':disabled')) opener.focus();
         else document.getElementById('evaluation-rows')?.focus();
       });
     });
@@ -321,7 +321,7 @@ export default defineComponent({
         const current = loaded.value;
         if (current) loaded.value = { ...current, review: updated };
         draft.value = { disposition: updated.disposition, note: updated.note };
-        props.onReviewSaved(reportId, row, updated);
+        await props.onReviewSaved(reportId, row, updated);
         saved.value = draft.value;
         feedback.value = '已保存复核结果。';
       } catch (cause) {

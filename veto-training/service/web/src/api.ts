@@ -1,5 +1,5 @@
 export type Settings = Record<string, string>;
-export type Profile = {id:string;name:string;enabled:boolean;purpose?:string;datasetId?:string|null;counts?:Record<string,number|null>;settings:Settings};
+export type Profile = {active?:boolean;datasetArchived?:boolean;id:string;name:string;enabled:boolean;purpose?:string;datasetId?:string|null;counts?:Record<string,number|null>;settings:Settings};
 export type Download = {id:string;repo:string;status:string;downloaded:number;total:number;message?:string};
 export type RuntimeDiagnostic = {
  kind:string; native_process_exit_code?:number|null; message?:string|null; attribution?:string; exception_type?:string; phase?:string;
@@ -10,7 +10,7 @@ export type RuntimeDiagnostic = {
  provider?:string; event_id?:number; incomplete?:boolean;
 };
 export type TrainingReport = {
- readonly validations: readonly {step:number;epoch:number;loss:number}[];
+ readonly validationCount: number;
  readonly bestCheckpoint: string|null;
  readonly earlyStopped: boolean;
 };
@@ -20,12 +20,12 @@ export type QualityReport = {
  readonly status: 'running'|'completed'|'failed';
  readonly completed: number;
  readonly total: number;
- readonly exported?: readonly QualityMetric[];
- readonly baseline?: readonly QualityMetric[];
+ readonly metricCount: number;
+ readonly hasBaseline: boolean;
 };
-export type Run = {diagnostic?:RuntimeDiagnostic;monitorStatus?:RuntimeDiagnostic;name?:string;archived?:boolean;id:string;profile:string;status:string;updated:string;message?:string;output:string;progress:Record<string,number>;checkpoints:string[];artifacts?:string[];unavailableArtifacts?:string[];exportReady?:boolean;trainingReport?:TrainingReport|null;qualityReport?:QualityReport|{status:'invalid'|'unavailable'}|null};
-export type Asset = {id:string;kind:'model'|'dataset';name:string;path:string;format:string;available:boolean;trainable:boolean;bytes:number|null;tasks:string[];runs:string[]};
-export type Dataset = {archived?:boolean;id:string;name:string;format:string;revision:number};
+export type Run = {diagnostic?:RuntimeDiagnostic;monitorStatus?:RuntimeDiagnostic;name?:string;archived?:boolean;id:string;profile:string;status:string;updated:string;message?:string;output:string;progress:Record<string,number>;checkpointsCount:number;artifactsCount:number;unavailableArtifactsCount:number;exportReady?:boolean;trainingReport?:TrainingReport|null;qualityReport?:QualityReport|{status:'invalid'|'unavailable'}|null};
+export type Asset = {id:string;kind:'model'|'dataset';name:string;path:string;format:string;available:boolean;trainable:boolean;bytes:number|null;taskCount:number;runCount:number;duplicateName?:boolean};
+export type Dataset = {duplicateName?:boolean;archived?:boolean;id:string;name:string;format:string;revision:number};
 export type Capacity = {error:string} | {
   usedBytes:number; limitBytes:number|null; stateBytes:number; datasetBytes:number;
   reportBytes:number; stateLimitBytes:number; modelLimitBytes:number; headroomBytes:number; warning?:string;
@@ -34,7 +34,8 @@ export type Snapshot = {
   capacity?:Capacity; storage?:Record<string,number|null>; reserveBytes?:number;
   backend?:string; frontend?:string;
   evaluation?:{status:'idle'|'running'|'failed'|'cancelled'|'completed';model?:string;processed?:number;total?:number;message?:string;revision?:number};
-  downloads?:Download[];datasets?:Dataset[];revision:number;csrf:string;busy:boolean;stopping:boolean;backendUrl:string;profiles:Profile[];runs:Run[];assets:Asset[];templates:{id:string;name:string;settings:Settings}[]};
+  activeRun?:string|null;activeDownload?:Download|null;runCount:number;revision:number;csrf:string;busy:boolean;stopping:boolean;backendUrl:string};
+export type Template = {id:string;name:string;settings:Settings;defaultDataset?:Dataset|null;duplicateName?:boolean};
 export const active = new Set(['starting','running','pause_pending','pausing','exporting']);
 export const status:Record<string,string> = {starting:'加载中',running:'训练中',pause_pending:'等待暂停',pausing:'正在保存',paused:'已暂停',completed:'已导出',failed:'失败',interrupted:'已中断',exporting:'导出中'};
 export const formats = {native_tools:'工具调用',instruction:'指令与回答',raw:'原始提示词与回答'};
@@ -62,7 +63,8 @@ export async function getSnapshot(signal?:AbortSignal):Promise<Snapshot> {
  if(!response.ok) throw new Error('无法读取训练状态');
  return response.json();
 }
-export async function action(snapshot:Snapshot,path:string,values:Record<string,unknown>={}) {
- const response=await fetch(`/api/${path}`,{method:'POST',headers:{'Content-Type':'application/json','X-Veto-CSRF':snapshot.csrf},body:JSON.stringify({revision:snapshot.revision,...values}),signal:AbortSignal.timeout(path.startsWith('datasets/') || path.startsWith('downloads/') || path.startsWith('profiles/') ? 180000 : 15000)});
+export async function action(snapshot:Snapshot,path:string,values:Record<string,unknown>={},signal?:AbortSignal) {
+ const timeout=AbortSignal.timeout(path.startsWith('datasets/') || path.startsWith('downloads/') || path.startsWith('profiles/') ? 180000 : 15000);
+ const response=await fetch(`/api/${path}`,{method:'POST',headers:{'Content-Type':'application/json','X-Veto-CSRF':snapshot.csrf},body:JSON.stringify({revision:snapshot.revision,...values}),signal:signal ? AbortSignal.any([signal,timeout]) : timeout});
  return readActionResponse(response);
 }

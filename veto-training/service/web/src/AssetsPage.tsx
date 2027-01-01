@@ -1,12 +1,12 @@
 import { FAlert, FButton, FDialog, FIcon } from '@focess/ui';
 import { defineComponent, shallowRef, ref, type PropType, type VNode } from 'vue';
-import { recordCollection, textMatches, useRecordList } from './recordList';
+import { recordCollection, usePage } from './browse';
 import RunHistory from './RunHistory';
 import ModelSources from './ModelSources';
 import { action, type Asset, type Run, type Snapshot } from './api';
 import { storageSize } from './storageSize';
 
-const Tasks = recordCollection('关联任务', '搜索任务名称', textMatches);
+const Tasks = recordCollection<string>('modelTasks', '关联任务', '搜索任务名称');
 const formatLabels: Record<string, string> = {
   huggingface: 'Hugging Face', gguf: 'GGUF', unknown: '未识别',
 };
@@ -19,8 +19,7 @@ export default defineComponent({
     onRefresh: { type: Function as PropType<() => Promise<void>>, required: true },
   },
   setup(props) {
-    const list = useRecordList<Asset>('模型', '搜索模型名称或路径', (asset, needle) =>
-      asset.name.toLowerCase().includes(needle) || asset.path.toLowerCase().includes(needle));
+    const list = usePage<Asset>('模型', () => ({kind:'models'}));
     const error = ref('');
     const pending = ref(false);
     const expanded = ref<{id:string; section:'path'|'tasks'|'runs'}>();
@@ -47,8 +46,6 @@ export default defineComponent({
     }
 
     function modelRow(asset: Asset) {
-      const associated = new Set(asset.runs);
-      const runs = props.snapshot.runs.filter(run => associated.has(run.id));
       const current = expanded.value?.id === asset.id ? expanded.value.section : undefined;
       const toggle = (section: 'path'|'tasks'|'runs', label: string, count?: number) =>
         <FButton size="sm" variant={current === section ? 'secondary' : 'ghost'}
@@ -77,27 +74,26 @@ export default defineComponent({
           </div>
           <div class="row model-actions">
             {toggle('path','模型路径')}
-            {!!asset.tasks.length && toggle('tasks','关联任务',asset.tasks.length)}
-            {!!runs.length && toggle('runs','运行记录',runs.length)}
+            {!!asset.taskCount && toggle('tasks','关联任务',asset.taskCount)}
+            {!!asset.runCount && toggle('runs','运行记录',asset.runCount)}
           </div>
           {current === 'path' && <code class="resource-path" translate="no">{asset.path}</code>}
-          {current === 'tasks' && <Tasks items={asset.tasks} render={names =>
+          {current === 'tasks' && <Tasks owner={asset.id} render={names =>
             <ul class="task-names">{names.map((name, index) => <li key={index} translate="no">{name}</li>)}</ul>}/>}
-          {current === 'runs' && <RunHistory runs={runs} detail={props.detail}/>}
+          {current === 'runs' && <RunHistory owner={asset.id} detail={props.detail}/>}
         </section>
       );
     }
 
     return () => {
-      const entries = props.snapshot.assets.filter(asset => asset.kind === 'model');
-      const {shown, toolbar, empty} = list.view(entries);
+      const {shown, toolbar, empty} = list.view('搜索模型名称或路径');
       const selected = removal.value?.asset;
       return (
         <>
           <ModelSources snapshot={props.snapshot} disabled={props.disabled} onRefresh={props.onRefresh}>
             <div class="panel flush record-list">
               {toolbar}
-              {shown.length ? shown.map(modelRow) : <p class="empty">{entries.length ? empty : '暂无已登记模型'}</p>}
+              {shown.length ? shown.map(modelRow) : <p class="empty">{list.data.value?.count === 0 ? '暂无已登记模型' : empty}</p>}
             </div>
           </ModelSources>
           <FDialog title="永久移除模型？" closeLabel="关闭" modelValue={!!selected} dismissible={!pending.value}
@@ -112,7 +108,7 @@ export default defineComponent({
               <strong>{selected?.name}</strong>
               <small class="resource-path" translate="no">{selected?.path}</small>
               <FAlert tone="warning">永久删除本地模型文件。已有运行记录会保留。</FAlert>
-              {!!selected?.tasks.length && <p>以下任务需要重新选择模型：{selected.tasks.join('、')}。</p>}
+              {!!selected?.taskCount && <div>以下任务需要重新选择模型：<Tasks owner={selected.id} render={names => names.join('、')}/></div>}
               {error.value && <FAlert tone="danger">{error.value}</FAlert>}
             </div>
           </FDialog>

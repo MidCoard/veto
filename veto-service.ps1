@@ -40,7 +40,7 @@ switch ($Action) {
             Write-Output "Service start requested (supervisor PID $($process.Id)). Training page: $url"
         }
     }
-    'Status' { Read-State | Select-Object backend, frontend, busy, stopping, runs | ConvertTo-Json -Depth 5 }
+    'Status' { Read-State | Select-Object backend, frontend, busy, stopping, runCount | ConvertTo-Json -Depth 5 }
     'Stop' {
         $state = Read-State
         Invoke-RestMethod -Uri "$url/api/service/stop" -Method Post -ContentType 'application/json' `

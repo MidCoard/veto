@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 
 from atomic import replace_with_retry
+from paging import paginate
 
 SPLITS = ("train", "validation", "test")
 MAX_BYTES = 300_000_000
@@ -218,6 +219,8 @@ class Datasets:
         self.jobs = {}
         self.job_lock = threading.Lock()
         self.stopping = False
+        self.tool_usage = None
+        self.summaries = {}
 
     def shard(self, records, name, split, enabled):
         chunks, data, count = [], bytearray(), 0
@@ -367,8 +370,27 @@ class Datasets:
     def metadata_files(self):
         return (path for path in sorted(self.root.glob("*/dataset.json")) if DATASET_ID.fullmatch(path.parent.name))
 
-    def catalog(self):
-        return [dict(id=p.parent.name, name=(meta := read(p))["name"], format=meta["format"], revision=meta["revision"], archived=meta.get("archived", False)) for p in self.metadata_files()]
+    def catalog(self, *, with_counts=False):
+        # Managed metadata is atomically replaced. Retain only the menu fields, never files or tools.
+        current, rows = {}, []
+        for path in self.metadata_files():
+            info = path.stat()
+            stamp = (path, info.st_ino, info.st_mtime_ns, info.st_size)
+            entry = self.summaries.get(stamp)
+            if entry is None:
+                meta = read(path)
+                summary = dict(id=path.parent.name, name=meta["name"], format=meta["format"],
+                               revision=meta["revision"], archived=meta.get("archived", False))
+                counts = dict.fromkeys(SPLITS, 0)
+                for item in meta["files"].values():
+                    if item["enabled"]:
+                        counts[item["split"]] += item["records"]
+                entry = summary, counts
+            current[stamp] = entry
+            summary, counts = entry
+            rows.append(dict(summary, counts=counts.copy()) if with_counts else summary.copy())
+        self.summaries = current
+        return rows
 
     def create(self, name, format):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or format not in ("instruction", "native_tools"):
@@ -578,24 +600,51 @@ class Datasets:
     def active_job(self, identifier):
         return next((job for job in self.jobs.values() if job["dataset"] == identifier and job["status"] == "running"), None)
 
-    def tool_groups(self, identifier):
-        path, meta = self.metadata(identifier)
-        definitions = {tool["function"]["name"]: tool for tool in meta.get("tools", [])}
-        groups = {self.signature(tool["function"]): {"signature": self.signature(tool["function"]),
-                  "function": tool["function"], "count": 0} for tool in meta.get("tools", [])}
-        with self.job_lock:
+    def tool_reference_counts(self, path, meta, definitions):
+        key = (path, meta["revision"])
+        if self.tool_usage is None or self.tool_usage[0] != key:
+            counts = dict.fromkeys(definitions, 0)
             for item in meta["files"].values():
                 with (path / "files" / item["file"]).open(encoding="utf-8") as stream:
                     for line in stream:
                         if not line.strip():
                             continue
                         for name in json.loads(line).get("tool_refs", []):
-                            tool = definitions.get(name)
-                            if tool is None:
+                            if name not in counts:
                                 raise ValueError(f"样本引用了不存在的工具 {name}。")
-                            groups[self.signature(tool["function"])]["count"] += 1
+                            counts[name] += 1
+            self.tool_usage = (key, counts)
+        return self.tool_usage[1]
+
+    def tool_groups(self, identifier, payload):
+        with self.job_lock:
+            path, meta = self.metadata(identifier)
+            definitions = {tool["function"]["name"]: tool["function"] for tool in meta.get("tools", [])}
+            names = sorted(definitions, key=lambda name: (name.casefold(), name))
+            mode = payload.get("mode", "definitions")
+            if mode == "references":
+                exclude = payload.get("exclude", [])
+                if not isinstance(exclude, list) or any(not isinstance(name, str) for name in exclude):
+                    raise ValueError("已选引用必须是工具名称数组。")
+                excluded = set(exclude)
+                return paginate([name for name in names if name not in excluded], payload,
+                                key=lambda name: name, search=lambda name: [name],
+                                project=lambda name: {"value": name, "label": name})
+            if mode != "definitions":
+                raise ValueError("工具列表类型无效。")
+
+            counts = self.tool_reference_counts(path, meta, definitions)
             active = self.active_job(identifier)
-            return {"groups": sorted(groups.values(), key=lambda group: group["function"].get("name", "")),
+            if active and payload.get("selected", "") == "":
+                payload = {**payload, "selected": active["signature"]}
+
+            def signature(name):
+                return self.signature(definitions[name])
+
+            page = paginate(names, payload, key=signature, search=lambda name: [name],
+                            project=lambda name: {"signature": signature(name), "function": definitions[name],
+                                                  "count": counts[name]})
+            return {**page, "referenceCount": sum(counts.values()),
                     "activeJob": self.job_view(active) if active else None, "revision": meta["revision"]}
 
     def add_tool(self, identifier, payload):
@@ -631,12 +680,12 @@ class Datasets:
             raise ValueError("工具定义需要函数名称。")
         if not isinstance(function.get("parameters", {}), dict):
             raise ValueError("工具参数结构必须是 JSON 对象。")
-        groups = self.tool_groups(identifier)["groups"]
         signature = payload.get("signature")
-        original = next((group for group in groups if group["signature"] == signature), None)
+        original = next((tool["function"] for tool in meta["tools"]
+                         if self.signature(tool["function"]) == signature), None)
         if original is None:
             raise ValueError("工具定义分组不存在或已变化。")
-        if function["name"] != original["function"]["name"]:
+        if function["name"] != original["name"]:
             raise ValueError("共享定义的工具名称不能修改，以免样本引用失效。")
         with self.job_lock:
             if self.stopping:
@@ -645,6 +694,7 @@ class Datasets:
                 raise ValueError("已有批量定义任务正在执行。")
             self.reserve(64_000_000)
             job = {"id": secrets.token_hex(8), "dataset": identifier, "signature": signature, "function": function,
+                   "resultSignature": self.signature(function),
                    "status": "running", "processed": 0, "total": 1, "updated": 0,
                    "revision": meta["revision"], "error": None, "thread": None}
             self.jobs[job["id"]] = job
@@ -803,6 +853,11 @@ class Datasets:
                     raise ValueError("数据划分无效。")
                 if operation == "save":
                     record = payload.get("record")
+                    use_all_tools = payload.get("useAllTools", False)
+                    if not isinstance(use_all_tools, bool):
+                        raise ValueError("全部工具引用选项无效。")
+                    if use_all_tools and meta["format"] == "native_tools" and isinstance(record, dict):
+                        record = {**record, "tool_refs": [tool["function"]["name"] for tool in meta["tools"]]}
                     prepare_record(meta, record)
                     data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                     if len(data) > MAX_RECORD + 1:

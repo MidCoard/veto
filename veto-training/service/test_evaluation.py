@@ -249,7 +249,7 @@ class EvaluationTest(unittest.TestCase):
         (self.root / "config").mkdir()
         (self.root / "config/evaluation-catalog.json").write_text(
             json.dumps(dict(datasets=[spec])), encoding="utf8")
-        self.assertNotIn("synthetic", next(item for item in self.store.list()["datasets"] if item["id"] == spec["id"]))
+        self.assertNotIn("synthetic", next(item for item in self.store.choices() if item["id"] == spec["id"]))
         settings = dict(plan("calls", [tool("forecast")]), name="Forecast", id="", revision=0,
                         dataset=spec["id"], datasetRevision=2, split="test", saveDetails=True)
         saved = self.store.save(settings)
@@ -314,7 +314,7 @@ class EvaluationTest(unittest.TestCase):
         saved = self.store.save(settings)
         snapshot = self.store.snapshot(saved["id"], saved["revision"])
         self.store.save(dict(saved, judge=dict(saved["judge"], source="def judge(case): return False")))
-        changed = self.store.read(self.store.list()["plans"][0], 1, trial=json.dumps(choices))["trial"]
+        changed = self.store.read(self.store.plans()[0], 1, trial=json.dumps(choices))["trial"]
         self.assertFalse(changed["matched"])
         self.assertEqual(trial["hit"], changed["hit"])
         reference.reset_mock()

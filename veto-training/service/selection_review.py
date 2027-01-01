@@ -70,6 +70,7 @@ class SelectionReview:
     """The manager lock serializes reads and writes with report publication."""
 
     def __init__(self, root, state_dir, reserve, temporary_case=None):
+        self.summaries = {}
         self.temporary_case = temporary_case
         self.root = root
         self.path = state_dir / "selection-review.json"

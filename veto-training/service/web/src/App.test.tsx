@@ -2,9 +2,15 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from './test-util
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import App from './App';
 import {RecordEditor, RecordView} from './SampleRecord';
-import { fields, type Snapshot } from './api';
+import { fields } from './api';
+import { fixtureState, mockRecords, type FixtureSnapshot } from './recordFixtures';
+import { selectionReportResponse } from './selectionReportFixture';
 const settings=Object.fromEntries(fields.map(f=>[f.key,f.min===undefined?'local/path':String(f.min || 1)]));settings['prompt.format']='native_tools';settings['learning.rate']='0.0001';settings['lora.dropout']='0.05';
-let state:Snapshot;
+let state:FixtureSnapshot;
+async function openSelect(name: string) {
+  await waitFor(()=>expect(screen.getByRole('combobox',{name})).toBeEnabled());
+  await fireEvent.keyDown(screen.getByRole('combobox',{name}),{key:'ArrowDown'});
+}
 async function chooseOption(name:string) {
   await fireEvent.click(await screen.findByRole('option',{name}));
   await waitFor(()=>expect(screen.queryByRole('listbox')).not.toBeInTheDocument());
@@ -12,10 +18,31 @@ async function chooseOption(name:string) {
 const openDataset = async (name: string) => fireEvent.click(await screen.findByRole('button', {name}));
 
 const response=(body:unknown,ok=true)=>Promise.resolve({ok,json:async()=>body} as Response);
-const emptyEvaluationCatalog={plans:[],datasets:[],reports:[]};
+const stateResponse=()=>response(fixtureState(state));
+type ToolFixture = {signature: string; function: {name: string; description?: string}; count: number};
+function toolGroupsResponse(groups: readonly ToolFixture[], revision: number, options: RequestInit) {
+  const {mode, q = '', page = 1, selected, exclude = []} = JSON.parse(String(options.body)) as {
+    mode?: string; q?: string; page?: number; selected?: string; exclude?: string[];
+  };
+  const size = 6;
+  const query = q.trim().toLowerCase();
+  if (mode === 'references') {
+    const choices = groups.map(group => group.function.name).filter(name => !exclude.includes(name))
+      .map(name => ({label: name, value: name}));
+    const matches = choices.filter(choice => choice.label.toLowerCase().includes(query));
+    const item = choices.find(choice => choice.value === selected) ?? null;
+    return response({items: matches.slice((page - 1) * size, page * size), count: choices.length, total: matches.length,
+      page, size, selected: item, selectedPage: item ? 1 : null});
+  }
+  const matches = groups.filter(group => group.function.name.toLowerCase().includes(query));
+  const item = groups.find(group => group.signature === selected) ?? null;
+  return response({items: matches.slice((page - 1) * size, page * size), count: groups.length, total: matches.length,
+    page, size, selected: item, selectedPage: item ? 1 : null, revision,
+    referenceCount: groups.reduce((sum, group) => sum + group.count, 0), activeJob: null});
+}
 const setOutput=async()=>await fireEvent.input(screen.getByRole('textbox',{name:'输出目录'}),{target:{value:'D:/test-output'}});
-beforeEach(()=>{vi.stubGlobal('scrollTo', vi.fn());window.history.replaceState(null,'','/');state={revision:1,csrf:'token',busy:false,stopping:false,backendUrl:'http://localhost:5177',profiles:[{id:'secret',name:'Secret',enabled:true,settings},{id:'core',name:'Core',enabled:false,settings}],runs:[],assets:[],datasets:[{id:'secret-data',name:'Secret samples',format:'native_tools',revision:2},{id:'core-data',name:'Core samples',format:'instruction',revision:3}],templates:[{id:'secret',name:'Secret',settings},{id:'screening',name:'Core 意图识别模型',settings:{...settings,'prompt.format':'instruction','sequence.length':'1024'}}]};vi.stubGlobal('fetch',vi.fn(()=>response(state)));});
-afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+beforeEach(()=>{vi.stubGlobal('scrollTo', vi.fn());window.history.replaceState(null,'','/');state={revision:1,csrf:'token',busy:false,stopping:false,backendUrl:'http://localhost:5177',profiles:[{id:'secret',name:'Secret',enabled:true,settings},{id:'core',name:'Core',enabled:false,settings}],runs:[],assets:[],datasets:[{id:'secret-data',name:'Secret samples',format:'native_tools',revision:2},{id:'core-data',name:'Core samples',format:'instruction',revision:3}],templates:[{id:'secret',name:'Secret',settings},{id:'screening',name:'Core 意图识别模型',settings:{...settings,'prompt.format':'instruction','sequence.length':'1024'}}]};mockRecords(()=>state);vi.stubGlobal('fetch',vi.fn(()=>stateResponse()));});
+afterEach(()=>{cleanup();vi.restoreAllMocks();vi.unstubAllGlobals();});
 const archiveRules = {kind: 'archive', requireCompletion: false};
 const accepted = {matched: true, automaticPassed: true, passed: true, unmet: []};
 
@@ -24,7 +51,8 @@ test('selection judge separates incorrect calls from completion', async()=>{
  const report={status:'completed',judge:'secret-selection-v1',archiveRules,judgeRevision:0,reportId:'2'.repeat(64),model:'renamed.gguf',modelSha256:'1'.repeat(64),
    datasetSha256:'2'.repeat(64),cases:[good,{...good,hit:0,invalid:1,rangeErrors:1,completed:false,matched:false,automaticPassed:false,passed:false},
      {...good,expected:0,hit:0,calls:0,completed:false}]};
- vi.stubGlobal('fetch',vi.fn((url:string)=>response(url==='/api/selection-report'?report:url==='/api/evaluation-plans'?emptyEvaluationCatalog:state)));
+ vi.stubGlobal('fetch',vi.fn((url:string)=>response(url.split('?')[0]==='/api/selection-report'
+   ? selectionReportResponse(report,url) : fixtureState(state))));
  render(<App/>);
  await fireEvent.click(await screen.findByRole('link',{name:'评测'}));
  expect(await screen.findByText('renamed.gguf')).toBeVisible();
@@ -35,26 +63,28 @@ test('selection judge separates incorrect calls from completion', async()=>{
  expect(screen.getByText(/超出范围 1/)).toBeVisible();
  expect(screen.queryByRole('button',{name:/整行等价命中/})).toBeNull();
  await fireEvent.click(screen.getByRole('button',{name:'无效结果 1'}));
- expect(screen.getByText('#2')).toBeVisible();
- expect(screen.queryByText('#1')).toBeNull();
+ await waitFor(()=>{
+   expect(screen.getByText('#2')).toBeVisible();
+   expect(screen.queryByText('#1')).toBeNull();
+ });
  await fireEvent.click(screen.getByRole('button',{name:'未正常结束 2'}));
- expect(screen.getByText('#3')).toBeVisible();
+ expect(await screen.findByText('#3')).toBeVisible();
  expect(screen.getByText('#2')).toBeVisible();
  const line=screen.getByRole('searchbox',{name:'按行号查找'});
  await fireEvent.input(line,{target:{value:'1'}});
- expect(screen.getByText('#1')).toBeVisible();
+ expect(await screen.findByText('#1')).toBeVisible();
  expect(screen.queryByText('#2')).toBeNull();
  await fireEvent.input(line,{target:{value:'4'}});
- expect(screen.getByText(/请输入 1 至 3/)).toBeVisible();
+ expect(await screen.findByText(/请输入 1 至 3/)).toBeVisible();
 });
 
 test('selection report refresh distinguishes missing, invalid and undefined rates', async()=>{
  window.history.replaceState(null,'','/?page=evaluations');
- let status='missing';
- vi.stubGlobal('fetch',vi.fn((url:string)=>response(url==='/api/selection-report'?
-   {status,model:'demo.gguf',reportId:'3'.repeat(64),archiveRules,judgeRevision:0,modelSha256:'1'.repeat(64),datasetSha256:'2'.repeat(64),cases:[
-     {expected:0,calls:0,hit:0,extra:0,invalid:0,duplicate:0,rangeErrors:0,checkErrors:0,completed:true,...accepted}]}:
-   url==='/api/evaluation-plans'?emptyEvaluationCatalog:state)));
+ let status:'missing'|'invalid'|'completed'='missing';
+ vi.stubGlobal('fetch',vi.fn((url:string)=>response(url.split('?')[0]==='/api/selection-report'?
+   selectionReportResponse({status,model:'demo.gguf',reportId:'3'.repeat(64),archiveRules,judgeRevision:0,modelSha256:'1'.repeat(64),datasetSha256:'2'.repeat(64),cases:[
+     {expected:0,calls:0,hit:0,extra:0,invalid:0,duplicate:0,rangeErrors:0,checkErrors:0,completed:true,...accepted}]},url):
+   fixtureState(state))));
  render(<App/>);
  expect(await screen.findByText(/还没有评测报告/)).toBeVisible();
  status='invalid';
@@ -74,10 +104,10 @@ test('a real capacity warning does not lock reports or unrelated controls', asyn
  expect(await screen.findByText(warning)).toBeVisible();
  expect(screen.getByRole('link',{name:'查看存储'})).toHaveAttribute('href','/?page=service');
  expect(screen.getByRole('button',{name:'创建任务'})).toBeEnabled();
- expect(screen.getByRole('button',{name:'归档记录'})).toBeEnabled();
- expect(screen.getByRole('button',{name:'查看日志'})).toBeEnabled();
+ expect(await screen.findByRole('button',{name:'归档记录'})).toBeEnabled();
+ expect(await screen.findByRole('button',{name:'查看日志'})).toBeEnabled();
  expect(screen.getByRole('button',{name:'刷新'})).toBeEnabled();
- expect(screen.getByText('训练报告')).toBeVisible();
+ expect(await screen.findByText('训练报告')).toBeVisible();
  await fireEvent.click(screen.getByRole('link',{name:'查看存储'}));
  expect(await screen.findByRole('heading',{name:'服务与存储'})).toBeVisible();
  expect(screen.getAllByText(warning)).toHaveLength(1);
@@ -142,31 +172,31 @@ test('completed export shows the selected checkpoint and independent evaluation 
  await fireEvent.click(screen.getByRole('button',{name:'刷新'}));
  expect(await screen.findByText('训练报告')).toBeVisible();
  expect(screen.getByText('checkpoint-2')).toBeVisible();
- expect(screen.getByRole('row',{name:/1 2 0.179 选中导出/})).toBeVisible();
+ expect(await screen.findByRole('row',{name:/1 2 0.179 选中导出/})).toBeVisible();
  expect(screen.getByText('本次运行没有可用的独立评估报告。')).toBeVisible();
  expect(screen.queryByText('100%')).not.toBeInTheDocument();
 });
 
 test('cancel start never sends a mutation',async()=>{render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'开始训练'}));const dialog=screen.getByRole('dialog');expect(within(dialog).getByText('Secret')).toBeVisible();await fireEvent.click(within(dialog).getByRole('button',{name:'取消'}));expect(vi.mocked(fetch).mock.calls.every(([,options])=>!options?.method)).toBe(true);});
-test('confirmed removal calls the task endpoint and refreshes',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>{if(options?.method==='POST'){state={...state,revision:2,profiles:[]};return response({accepted:true});}return response(state);});render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'删除'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'删除'}));await screen.findByText('暂无任务');const call=vi.mocked(fetch).mock.calls.find(([,options])=>options?.method==='POST');expect(call?.[0]).toBe('/api/profiles/secret/remove');expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({revision:1,confirmed:true});});
+test('confirmed removal calls the task endpoint and refreshes',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>{if(options?.method==='POST'){state={...state,revision:2,profiles:[]};return response({accepted:true});}return stateResponse();});render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'删除'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'删除'}));await screen.findByText('暂无任务');const call=vi.mocked(fetch).mock.calls.find(([,options])=>options?.method==='POST');expect(call?.[0]).toBe('/api/profiles/secret/remove');expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({revision:1,confirmed:true});});
 test('empty name is validated without posting or losing form input',async()=>{render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));expect(await screen.findByText('请输入任务名称')).toBeVisible();expect(vi.mocked(fetch).mock.calls.every(([,options])=>!options?.method)).toBe(true);});
-test('failed operation stays in the confirmation dialog',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({error:'状态已变化'},false):response(state));render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'删除'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'删除'}));expect(await screen.findByText('状态已变化')).toBeVisible();expect(screen.getByRole('dialog')).toBeVisible();});
+test('failed operation stays in the confirmation dialog',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({error:'状态已变化'},false):stateResponse());render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'删除'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'删除'}));expect(await screen.findByText('状态已变化')).toBeVisible();expect(screen.getByRole('dialog')).toBeVisible();});
 
 test('a non-JSON action failure keeps the confirmation open and reports an operation error',async()=>{
  vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'
    ? Promise.resolve(new Response('<html>Bad gateway</html>', {status:502}))
-   : response(state));
+   : stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'删除'}));
  await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'删除'}));
  expect(await screen.findByText('操作失败')).toBeVisible();
  expect(screen.getByRole('dialog')).toBeVisible();
 });
 
-test('create saves a recipe without starting training',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>{if(options?.method==='POST'){const body=JSON.parse(options.body as string);state={...state,revision:2,profiles:[...state.profiles,{id:'custom-new',name:body.name,enabled:true,settings:body.settings}]};return response({accepted:true});}return response(state);});render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'New task'}});await setOutput();await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));await screen.findByText('New task');expect(vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST').map(([url])=>url)).toEqual(['/api/profiles/create']);});
+test('create saves a recipe without starting training',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>{if(options?.method==='POST'){const body=JSON.parse(options.body as string);state={...state,revision:2,profiles:[...state.profiles,{id:'custom-new',name:body.name,enabled:true,settings:body.settings}]};return response({accepted:true});}return stateResponse();});render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'New task'}});await setOutput();await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));await screen.findByText('New task');expect(vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST').map(([url])=>url)).toEqual(['/api/profiles/create']);});
 
-test('Add Model registers existing local content through the shared source dialog',async()=>{window.history.replaceState(null,'','/?page=models');vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'添加模型'}));await fireEvent.keyDown(screen.getByRole('combobox',{name:'来源'}),{key:'ArrowDown'});await chooseOption('本地已有模型');await fireEvent.input(screen.getByRole('textbox',{name:'名称'}),{target:{value:'Base'}});await fireEvent.input(screen.getByRole('textbox',{name:'模型目录或 GGUF 文件'}),{target:{value:'D:/models/base'}});await fireEvent.click(screen.getByRole('button',{name:'登记模型'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());expect(vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST').map(([url])=>url)).toEqual(['/api/assets/create']);});
+test('Add Model registers existing local content through the shared source dialog',async()=>{window.history.replaceState(null,'','/?page=models');vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'添加模型'}));await fireEvent.keyDown(screen.getByRole('combobox',{name:'来源'}),{key:'ArrowDown'});await chooseOption('本地已有模型');await fireEvent.input(screen.getByRole('textbox',{name:'名称'}),{target:{value:'Base'}});await fireEvent.input(screen.getByRole('textbox',{name:'模型目录或 GGUF 文件'}),{target:{value:'D:/models/base'}});await fireEvent.click(screen.getByRole('button',{name:'登记模型'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());expect(vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST').map(([url])=>url)).toEqual(['/api/assets/create']);});
 
-test('Core template changes the recipe and saves without training',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练模板'}),{key:'ArrowDown'});await chooseOption('Core 意图识别模型');expect(screen.getByRole('textbox',{name:'任务名称'})).toHaveValue('Core 意图识别模型');await setOutput();await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());const posts=vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST');expect(posts).toHaveLength(1);expect(JSON.parse(posts[0][1]?.body as string)).toMatchObject({template:'screening',settings:{'prompt.format':'instruction','sequence.length':'1024'}});});
+test('Core template changes the recipe and saves without training',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());render(<App/>);await screen.findByText('Secret');await fireEvent.click(screen.getByRole('button',{name:'创建任务'}));await openSelect('训练模板');await chooseOption('Core 意图识别模型');expect(screen.getByRole('textbox',{name:'任务名称'})).toHaveValue('Core 意图识别模型');await setOutput();await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());const posts=vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST');expect(posts).toHaveLength(1);expect(JSON.parse(posts[0][1]?.body as string)).toMatchObject({template:'screening',settings:{'prompt.format':'instruction','sequence.length':'1024'}});});
 
 test('all task types show counts before a configuration check', async () => {
  state.profiles[0].counts = {'training.data':10000, 'validation.data':899};
@@ -184,7 +214,7 @@ test('all task types show counts before a configuration check', async () => {
 test('a dataset name never replaces a local source filename after creation',async()=>{
  window.history.replaceState(null,'','/?page=datasets');
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST') return response(state);
+  if(options?.method!=='POST') return stateResponse();
   if(String(url).endsWith('/create')){
    state.datasets=[{id:'fresh',name:'New samples',format:'instruction',revision:0}];
    return response({id:'fresh'});
@@ -213,7 +243,7 @@ test('a dataset name never replaces a local source filename after creation',asyn
 test('manual dataset creates a sample only after save',async()=>{
  window.history.replaceState(null,'','/?page=datasets');
  state.datasets=[{id:'core',name:'Core samples',format:'instruction',revision:0}];
- vi.mocked(fetch).mockImplementation((url,options)=>options?.method==='POST'?response(String(url).endsWith('/browse')?{rows:[],total:0,counts:{train:0,validation:0,test:0},revision:0}:{accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((url,options)=>options?.method==='POST'?response(String(url).endsWith('/browse')?{rows:[],total:0,counts:{train:0,validation:0,test:0},revision:0}:{accepted:true}):stateResponse());
  render(<App/>);await screen.findByRole('button',{name:'新建数据集'});
  await openDataset('Core samples');
  await waitFor(()=>expect(screen.getByRole('button',{name:'新增样本'})).toBeEnabled());
@@ -227,12 +257,12 @@ test('manual dataset creates a sample only after save',async()=>{
  expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({datasetRevision:0,split:'train',record:{instruction:'manual',output:'safe'}});
 });
 
-test('start validates automatically and keeps failure in the dialog',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({error:'模型缺少权重文件'},false):response(state));render(<App/>);await screen.findByText('Secret');expect(screen.queryByRole('button',{name:'检查配置'})).not.toBeInTheDocument();await fireEvent.click(screen.getByRole('button',{name:'开始训练'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'开始训练'}));expect(await screen.findByText('模型缺少权重文件')).toBeVisible();});
-test('Add Model submits a Hugging Face source through the same dialog',async()=>{window.history.replaceState(null,'','/?page=models');vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'添加模型'}));expect(screen.getByRole('combobox',{name:'来源'})).toHaveTextContent('Hugging Face');await fireEvent.input(screen.getByRole('textbox',{name:'模型仓库'}),{target:{value:'org/model'}});await fireEvent.click(screen.getByRole('button',{name:'下载模型'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());const call=vi.mocked(fetch).mock.calls.find(([url])=>String(url)==='/api/downloads/create');expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({repo:'org/model',revisionName:'main'});});
+test('start validates automatically and keeps failure in the dialog',async()=>{vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({error:'模型缺少权重文件'},false):stateResponse());render(<App/>);await screen.findByText('Secret');expect(screen.queryByRole('button',{name:'检查配置'})).not.toBeInTheDocument();await fireEvent.click(screen.getByRole('button',{name:'开始训练'}));await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'开始训练'}));expect(await screen.findByText('模型缺少权重文件')).toBeVisible();});
+test('Add Model submits a Hugging Face source through the same dialog',async()=>{window.history.replaceState(null,'','/?page=models');vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'添加模型'}));expect(screen.getByRole('combobox',{name:'来源'})).toHaveTextContent('Hugging Face');await fireEvent.input(screen.getByRole('textbox',{name:'模型仓库'}),{target:{value:'org/model'}});await fireEvent.click(screen.getByRole('button',{name:'下载模型'}));await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());const call=vi.mocked(fetch).mock.calls.find(([url])=>String(url)==='/api/downloads/create');expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({repo:'org/model',revisionName:'main'});});
 
 test('failed export retries without showing an empty checkpoint section or internal run id',async()=>{
  state.runs=[{id:'internal-run-id',name:'Export task',profile:'secret',status:'failed',updated:new Date().toISOString(),output:'D:/output',progress:{},checkpoints:[],exportReady:true}];
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'重试导出'}));
  const dialog=screen.getByRole('dialog');expect(within(dialog).getByText('Export task')).toBeVisible();expect(within(dialog).queryByText(/internal-run-id/)).not.toBeInTheDocument();
  await fireEvent.click(within(dialog).getByRole('button',{name:'重试导出'}));
@@ -244,11 +274,11 @@ test('failed export retries without showing an empty checkpoint section or inter
 
 test('create selects a registered model by name instead of entering its directory',async()=>{
  state.assets=[{id:'tiny',kind:'model',name:'Tiny model',path:'D:/models/tiny',format:'huggingface',available:true,trainable:true,bytes:null,tasks:[],runs:[]},{id:'gguf',kind:'model',name:'Inference only',path:'D:/models/output.gguf',format:'gguf',available:true,trainable:false,bytes:10,tasks:[],runs:[]}];
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'创建任务'}));
  expect(screen.queryByRole('textbox',{name:'模型目录'})).not.toBeInTheDocument();
  await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'Registered model task'}});
- await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练模型'}),{key:'ArrowDown'});
+ await openSelect('训练模型');
  await chooseOption('Tiny model');
  expect(screen.queryByRole('option',{name:'Inference only'})).not.toBeInTheDocument();
  await setOutput();
@@ -261,7 +291,7 @@ test('create selects a registered model by name instead of entering its director
 test('changing templates preserves a user-entered task name',async()=>{
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'创建任务'}));
  await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'My own task'}});
- await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练模板'}),{key:'ArrowDown'});
+ await openSelect('训练模板');
  await chooseOption('Core 意图识别模型');
  expect(screen.getByRole('textbox',{name:'任务名称'})).toHaveValue('My own task');
 });
@@ -272,7 +302,7 @@ test('editing restores the managed dataset that owns the frozen snapshots',async
  state.profiles[0].settings={...settings,'training.data':'D:/work/training-datasets/managed/exports/4-abcd/train.jsonl','validation.data':'D:/work/training-datasets/managed/exports/4-abcd/validation.jsonl'};
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'编辑'}));
  const dialog=screen.getByRole('dialog');
- expect(within(dialog).getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Managed samples');
+ await waitFor(()=>expect(within(dialog).getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Managed samples'));
  expect(within(dialog).queryByRole('textbox',{name:'训练集（JSONL）'})).not.toBeInTheDocument();
  expect(within(dialog).queryByRole('textbox',{name:'验证集（JSONL）'})).not.toBeInTheDocument();
 });
@@ -280,12 +310,12 @@ test('editing restores the managed dataset that owns the frozen snapshots',async
 test('new tasks default to a compatible managed dataset and hide redundant paths and format',async()=>{
  state.datasets=[{id:'secret-data',name:'Secret samples',format:'native_tools',revision:2},{id:'core-data',name:'Core samples',format:'instruction',revision:3}];
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'创建任务'}));
- expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Secret samples');
+ await waitFor(()=>expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Secret samples'));
  expect(screen.queryByRole('textbox',{name:'训练集（JSONL）'})).not.toBeInTheDocument();
  expect(screen.queryByRole('combobox',{name:'数据格式'})).not.toBeInTheDocument();
- await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练模板'}),{key:'ArrowDown'});await chooseOption('Core 意图识别模型');
- expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Core samples');
- await fireEvent.keyDown(screen.getByRole('combobox',{name:'训练数据集'}),{key:'ArrowDown'});
+ await openSelect('训练模板');await chooseOption('Core 意图识别模型');
+ await waitFor(()=>expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Core samples'));
+ await openSelect('训练数据集');
  expect(screen.queryByRole('option',{name:'使用 JSONL 文件'})).not.toBeInTheDocument();
  expect(screen.queryByRole('combobox',{name:'训练集（JSONL）'})).not.toBeInTheDocument();
  expect(screen.queryByRole('combobox',{name:'验证集（JSONL）'})).not.toBeInTheDocument();
@@ -295,10 +325,10 @@ test('explicit snapshot refresh uses the managed dataset format and revision',as
  state.datasets=[{id:'managed',name:'Managed samples',format:'instruction',revision:4}];
  state.profiles[0].datasetId='managed';
  state.profiles[0].settings={...settings,'prompt.format':'native_tools','training.data':'D:/work/training-datasets/managed/exports/4-abcd/train.jsonl','validation.data':'D:/work/training-datasets/managed/exports/4-abcd/validation.jsonl'};
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'编辑'}));
  expect(screen.queryByRole('combobox',{name:'数据格式'})).not.toBeInTheDocument();
- await fireEvent.click(screen.getByRole('button',{name:'使用当前版本'}));
+ await fireEvent.click(await screen.findByRole('button',{name:'使用当前版本'}));
  await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));
  await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
  const call=vi.mocked(fetch).mock.calls.find(([url])=>String(url)==='/api/profiles/secret/update');
@@ -310,9 +340,9 @@ test('unchanged task data stays frozen even when the managed source has a newer 
  state.datasets=[{id:'managed',name:'Renamed samples',format:'native_tools',revision:7}];
  state.profiles[0].datasetId='managed';
  state.profiles[0].settings={...settings,'training.data':trainingPath};
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'编辑'}));
- expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Renamed samples');
+ await waitFor(()=>expect(screen.getByRole('combobox',{name:'训练数据集'})).toHaveTextContent('Renamed samples'));
  await fireEvent.click(screen.getByRole('button',{name:'保存任务'}));
  await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
  const call=vi.mocked(fetch).mock.calls.find(([url])=>String(url)==='/api/profiles/secret/update');
@@ -352,7 +382,7 @@ test('removing the last file on a dataset page returns to the last populated pag
      total=20;
      return response({accepted:true});
    }
-   return response(state);
+   return stateResponse();
  });
  render(<App/>);await openDataset('Core samples');
  await fireEvent.click(await screen.findByRole('button',{name:'下一页'}));
@@ -367,7 +397,7 @@ test('dataset records navigate, edit and retain file-level enable/disable',async
  window.history.replaceState(null,'','/?page=datasets');
  state.datasets=[{id:'core',name:'Core samples',format:'instruction',revision:1}];
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST')return response(state);
+  if(options?.method!=='POST')return stateResponse();
   if(String(url).endsWith('/browse'))return response({rows:[{id:'file',name:'input.jsonl',split:'train',enabled:true,records:12}],total:1,counts:{train:12,validation:0,test:0},disabled:0,revision:1});
   if(String(url).endsWith('/record')){const index=JSON.parse(options.body as string).index;return response({name:'input.jsonl',index,total:12,record:{instruction:index?'second':'hello',output:'safe'}});}
   return response({accepted:true});
@@ -399,9 +429,9 @@ test('dataset records navigate, edit and retain file-level enable/disable',async
 test('bound tasks warn but do not block permanent model removal',async()=>{
  window.history.replaceState(null,'','/?page=models');
  state.assets=[{id:'bound',kind:'model',name:'Bound model',path:'D:/models/bound',format:'huggingface',available:true,trainable:true,bytes:null,tasks:['Bound task'],runs:[]}];
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'移除模型'}));
- const dialog=screen.getByRole('dialog');expect(within(dialog).getByText(/Bound task/)).toBeVisible();
+ const dialog=screen.getByRole('dialog');expect(await within(dialog).findByText(/Bound task/)).toBeVisible();
  await fireEvent.click(within(dialog).getByRole('button',{name:'永久移除模型'}));
  await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
  const call=vi.mocked(fetch).mock.calls.find(([url])=>String(url)==='/api/assets/bound/remove');
@@ -413,10 +443,12 @@ test('native tool arguments use syntax preview and structured JSON editing',asyn
  state.datasets=[{id:'secret',name:'Tool samples',format:'native_tools',revision:1}];
  const record={messages:[{role:'assistant',content:'### Working\n\n**done**',tool_calls:[{id:'call',type:'function',function:{name:'view_file',arguments:{path:'README.md'}}}]}],tool_refs:['view_file']};
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST')return response(state);
+  if(options?.method!=='POST')return stateResponse();
   if(String(url).endsWith('/browse'))return response({rows:[{id:'file',name:'tools.jsonl',split:'train',enabled:true,records:1}],total:1,counts:{train:1,validation:0,test:0},disabled:0,revision:1});
   if(String(url).endsWith('/record'))return response({name:'tools.jsonl',index:0,total:1,record});
-  if(String(url).endsWith('/tool_groups'))return response({groups:[{signature:'view',function:{name:'view_file'},count:1},{signature:'import',function:{name:'import_credential'},count:0}],activeJob:null});
+  if(String(url).endsWith('/tool_groups'))return toolGroupsResponse([
+    {signature:'view',function:{name:'view_file'},count:1},{signature:'import',function:{name:'import_credential'},count:0},
+  ],1,options);
   return response({accepted:true});
  });
  render(<App/>);await openDataset('Tool samples');
@@ -435,7 +467,7 @@ test('native tool arguments use syntax preview and structured JSON editing',asyn
  await waitFor(()=>expect(screen.getByRole('button',{name:'编辑'})).toBeEnabled());
  await fireEvent.click(screen.getByRole('button',{name:'编辑'}));
  await fireEvent.input(screen.getByRole('textbox',{name:'工具参数（JSON 对象）'}),{target:{value:'{"path":"DESIGN.md"}'}});
- await fireEvent.keyDown(screen.getByRole('combobox',{name:'添加工具引用'}),{key:'ArrowDown'});await chooseOption('import_credential');
+ await openSelect('添加工具引用');await chooseOption('import_credential');
  await fireEvent.click(screen.getByRole('button',{name:'添加工具调用'}));
  const callNames=screen.getAllByRole('textbox',{name:'工具调用名称'});await fireEvent.input(callNames[1],{target:{value:'import_credential'}});
  await fireEvent.click(screen.getByRole('button',{name:'保存'}));
@@ -460,7 +492,7 @@ test('editor role badge uses the reader badge and opens role choices',async()=>{
 });
 
 test('task configures effective batch and fixed or dynamic training policy',async()=>{
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'创建任务'}));
  await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'Policy'}});await setOutput();
  await fireEvent.click(screen.getByText('训练参数'));
@@ -479,7 +511,7 @@ test('task configures effective batch and fixed or dynamic training policy',asyn
 });
 
 test('task saves the user-configured output directory in its recipe',async()=>{
- vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):response(state));
+ vi.mocked(fetch).mockImplementation((_,options)=>options?.method==='POST'?response({accepted:true}):stateResponse());
  render(<App/>);await fireEvent.click(await screen.findByRole('button',{name:'创建任务'}));
  await fireEvent.input(screen.getByRole('textbox',{name:'任务名称'}),{target:{value:'Custom output'}});
  await fireEvent.input(screen.getByRole('textbox',{name:'输出目录'}),{target:{value:'D:/chosen/training-output'}});
@@ -531,9 +563,9 @@ test('users can add a dataset-level tool definition for later references',async(
  state.datasets=[{id:'secret',name:'Tool samples',format:'native_tools',revision:1}];
  let groups:{signature:string;function:{name:string;description?:string};count:number}[]=[];let datasetRevision=1;
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST')return response(state);
+  if(options?.method!=='POST')return stateResponse();
   if(String(url).endsWith('/browse'))return response({rows:[],total:0,counts:{train:0,validation:0,test:0},disabled:0,revision:datasetRevision});
-  if(String(url).endsWith('/tool_groups'))return response({groups,activeJob:null});
+  if(String(url).endsWith('/tool_groups'))return toolGroupsResponse(groups,datasetRevision,options);
   if(String(url).endsWith('/add_tool')){const body=JSON.parse(options.body as string);datasetRevision=2;groups=[{signature:'new',function:body.function,count:0}];return response({revision:2});}
   return response({accepted:true});
  });
@@ -555,9 +587,9 @@ test('shared tool definitions stay at dataset level and update asynchronously',a
  const fn={name:'import_credential',description:'old',parameters:{type:'object'}};
  let datasetRevision=1;
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST')return response(state);
+  if(options?.method!=='POST')return stateResponse();
   if(String(url).endsWith('/browse'))return response({rows:[{id:'file',name:'tools.jsonl',split:'train',enabled:true,records:2}],total:1,counts:{train:2,validation:0,test:0},disabled:0,revision:datasetRevision});
-  if(String(url).endsWith('/tool_groups'))return response({groups:[{signature:'same',function:fn,count:2}],activeJob:null});
+  if(String(url).endsWith('/tool_groups'))return toolGroupsResponse([{signature:'same',function:fn,count:2}],datasetRevision,options);
   if(String(url).endsWith('/record'))return response({name:'tools.jsonl',index:0,total:2,record:{messages:[{role:'assistant',content:''}],tool_refs:['import_credential']}});
   if(String(url).endsWith('/bulk_tools')){datasetRevision=2;return response({id:'job',status:'running',processed:0,total:1,updated:0});}
   if(String(url).endsWith('/bulk_status'))return response({id:'job',status:'completed',processed:1,total:1,updated:1});
@@ -571,7 +603,7 @@ test('shared tool definitions stay at dataset level and update asynchronously',a
  await fireEvent.click(screen.getByRole('button',{name:'编辑'}));expect(screen.getByRole('button',{name:'返回'})).toBeVisible();expect(within(screen.getByRole('group',{name:'修改消息 1 角色'})).getByRole('button')).toBeVisible();
  await fireEvent.click(screen.getByRole('button',{name:'返回'}));await fireEvent.click(screen.getByRole('button',{name:'关闭'}));
  await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
- await fireEvent.click(screen.getByRole('button',{name:'编辑定义'}));
+ await fireEvent.click(await screen.findByRole('button',{name:'编辑定义'}));
  expect(await screen.findByRole('dialog',{name:'编辑共享工具定义'})).toBeVisible();expect(screen.queryByRole('combobox',{name:'相同定义分组'})).not.toBeInTheDocument();
  await fireEvent.input(screen.getByRole('textbox',{name:'工具说明'}),{target:{value:'concise'}});
  await fireEvent.click(screen.getByRole('button',{name:'保存定义'}));
@@ -612,7 +644,7 @@ test('service view refreshes live usage and capacity without restarting', async(
  expect(screen.getByText('1 MB / 8 GB')).toBeVisible();
  await fireEvent.click(refresh);
  expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
- completeRefresh(await response(state));
+ completeRefresh(await stateResponse());
  expect(await screen.findByText('250,000 B / 8 GB')).toBeVisible();
  expect(refresh).toBeEnabled();
  await fireEvent.click(screen.getByRole('button',{name:'停止训练服务'}));
@@ -624,7 +656,7 @@ test('task preflight shows errors then a ready destination without training',asy
  let ready=false;
  vi.mocked(fetch).mockImplementation((_,init)=>init?.method==='POST'
   ?response({ready,issues:ready?[]:['模型文件不可用'],counts:{'training.data':5000},destination:'E:/out',freeBytes:5430000000})
-  :response(state));
+  :stateResponse());
  render(<App/>);
  await fireEvent.click(await screen.findByRole('button',{name:'训练前检查'}));
  expect(await screen.findByText('模型文件不可用')).toBeVisible();
@@ -641,9 +673,11 @@ test('datasets allow inspecting definitions and records without any write reques
  window.history.replaceState(null,'','/?page=datasets');
  state.datasets=[{id:'renamed',name:'Audit set',format:'native_tools',revision:6}];
  vi.mocked(fetch).mockImplementation((url,options)=>{
-  if(options?.method!=='POST')return response(state);
+  if(options?.method!=='POST')return stateResponse();
   if(String(url).endsWith('/browse'))return response({rows:[{id:'part',name:'audit.jsonl',split:'validation',enabled:true,records:1}],total:1,counts:{train:0,validation:1,test:0},disabled:0,revision:6});
-  if(String(url).endsWith('/tool_groups'))return response({groups:[{signature:'tool',function:{name:'locate',description:'Find the range'},count:1}]});
+  if(String(url).endsWith('/tool_groups'))return toolGroupsResponse([
+    {signature:'tool',function:{name:'locate',description:'Find the range'},count:1},
+  ],6,options);
   if(String(url).endsWith('/record'))return response({name:'audit.jsonl',index:0,total:1,record:{messages:[{role:'assistant',content:''}],tool_refs:['locate']}});
   throw Error('Unexpected request');
  });
@@ -658,7 +692,7 @@ test('datasets allow inspecting definitions and records without any write reques
  expect(within(dialog).getByText('locate')).toBeVisible();
  expect(within(dialog).getByRole('button',{name:'编辑'})).toBeEnabled();
  const posts=vi.mocked(fetch).mock.calls.filter(([,options])=>options?.method==='POST');
- expect(posts.map(([url])=>url)).toEqual(['browse','tool_groups','record'].map(op=>'/api/datasets/renamed/'+op));
+ expect([...new Set(posts.map(([url])=>url))].sort()).toEqual(['browse','record','tool_groups'].map(op=>'/api/datasets/renamed/'+op));
  await fireEvent.click(within(dialog).getByRole('button',{name:'关闭'}));
  await fireEvent.click(screen.getByRole('button',{name:'返回列表'}));
  expect(await screen.findByRole('heading',{name:'可用数据集'})).toHaveFocus();
@@ -687,7 +721,7 @@ test('dataset row actions identify the exact long file before deletion', async (
  const second={id:'second',name:`${prefix}february.jsonl`,split:'validation',enabled:false,records:7};
  vi.mocked(fetch).mockImplementation((url,options)=>options?.method==='POST'
   ? response(String(url).endsWith('/browse') ? {rows:[first,second],total:2,counts:{train:10000,validation:7,test:0},revision:3} : {accepted:true})
-  : response(state));
+  : stateResponse());
  render(<App/>);
  await openDataset('Core samples');
  const table=await screen.findByRole('table',{name:'数据集文件'});
@@ -749,14 +783,14 @@ test('task and run lists remain searchable and actionable past the old limits', 
   updated:'2026-12-20T10:00:00Z',output:'',checkpoints:[],progress:{completed_step:i}}));
  render(<App/>);
  expect(await screen.findByRole('button',{name:'创建任务'})).toBeEnabled();
- await fireEvent.click(screen.getAllByRole('button',{name:'下一页'})[0]);
- expect(screen.getByText('Job 11')).toBeVisible();
+ await fireEvent.click((await screen.findAllByRole('button',{name:'下一页'}))[0]);
+ expect(await screen.findByText('Job 11')).toBeVisible();
  await fireEvent.input(screen.getByRole('searchbox',{name:'查找任务'}),{target:{value:'Job 11'}});
- expect(screen.getByRole('button',{name:'开始训练'})).toBeEnabled();
+ expect(await screen.findByRole('button',{name:'开始训练'})).toBeEnabled();
  await fireEvent.input(screen.getByRole('searchbox',{name:'查找运行记录'}),{target:{value:'run-21'}});
- const run=screen.getByRole('button',{name:/Repeated/});
+ expect(await screen.findByText('run-21')).toBeVisible();
+ const run=await screen.findByRole('button',{name:/Repeated/});
  expect(run).toHaveAttribute('aria-expanded','true');
- expect(screen.getByText('run-21')).toBeVisible();
  await fireEvent.click(run);
  expect(screen.queryByText('run-21')).not.toBeInTheDocument();
 });
@@ -773,8 +807,9 @@ test('a model lists only its linked runs even when task names match',async()=>{
  expect(runs).toHaveAttribute('aria-expanded', 'false');
  await fireEvent.click(runs);
  expect(runs).toHaveAttribute('aria-expanded', 'true');
+ const linkedRun = await screen.findByText('2 步');
  expect(screen.queryByText('1 步')).not.toBeInTheDocument();
- await fireEvent.click(screen.getByText('2 步'));
+ await fireEvent.click(linkedRun);
  expect(screen.getByText('id-b')).toBeVisible();
  expect(screen.queryByRole('link',{name:'查看模型'})).not.toBeInTheDocument();
 });
@@ -791,11 +826,11 @@ test('archived dataset purge binds confirmation to the exact revision and preser
    state={...state,datasets:[]};
    return response({deleted:true});
   }
-  return response(state);
+  return stateResponse();
  });
  render(<App/>);
  await fireEvent.click(await screen.findByRole('button',{name:'查看归档'}));
- await fireEvent.click(screen.getByRole('button',{name:'Archived batch'}));
+ await fireEvent.click(await screen.findByRole('button',{name:'Archived batch'}));
  const remove=await screen.findByRole('button',{name:'永久删除'});
  await waitFor(()=>expect(remove).toBeEnabled());
  await fireEvent.click(remove);
@@ -819,17 +854,17 @@ test('jumps to the final dataset page and finds duplicate names by ID before pag
   })).reverse();
   render(<App/>);
   const page = await screen.findByRole('textbox', {name: '数据集页码'});
-  expect(screen.getByRole('button', {name: 'Batch 2'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: 'Batch 2'})).toBeVisible();
   expect(screen.queryByRole('button', {name: 'Batch 600'})).toBeNull();
   await fireEvent.input(page, {target: {value: '101'}});
   await fireEvent.keyDown(page, {key: 'Enter'});
-  expect(screen.getByRole('button', {name: 'Batch 600'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: 'Batch 600'})).toBeVisible();
   expect(screen.getByRole('button', {name: '下一页'})).toBeDisabled();
   const query = screen.getByRole('searchbox', {name: '查找数据集'});
   await fireEvent.input(query, {target: {value: ' BATCH-0 '}});
-  expect(screen.getByRole('button', {name: 'Batch 1'})).toHaveTextContent('batch-0');
+  expect(await screen.findByRole('button', {name: 'Batch 1'})).toHaveTextContent('batch-0');
   await fireEvent.input(query, {target: {value: ''}});
-  expect(screen.getAllByRole('button', {name: 'Batch 1'})).toHaveLength(2);
+  await waitFor(() => expect(screen.getAllByRole('button', {name: 'Batch 1'})).toHaveLength(2));
   expect(screen.getByRole('textbox', {name: '数据集页码'})).toHaveValue('1');
 });
 
@@ -843,7 +878,7 @@ test('keeps active downloads visible and searches the full download history sepa
   const query = await screen.findByRole('searchbox', {name: '查找下载记录'});
   expect(screen.queryByText('Repository 208')).toBeNull();
   await fireEvent.input(query, {target: {value: 'download-208'}});
-  expect(screen.getByText('Repository 208')).toBeVisible();
+  expect(await screen.findByText('Repository 208')).toBeVisible();
   expect(screen.getByText('Repository 209')).toBeVisible();
   expect(screen.getByRole('button', {name: '暂停下载'})).toBeVisible();
 });
@@ -857,7 +892,7 @@ test('ignores late file searches, removes stale actions on error and retries the
   let fail = true;
   const searches: string[] = [];
   vi.mocked(fetch).mockImplementation((url, options) => {
-    if (!String(url).endsWith('/browse')) return response(state);
+    if (!String(url).endsWith('/browse')) return stateResponse();
     const {query} = JSON.parse(options?.body as string);
     searches.push(query);
     if (query === 'old') return slow;

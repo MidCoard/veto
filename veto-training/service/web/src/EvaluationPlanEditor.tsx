@@ -1,4 +1,4 @@
-import { byName } from './recordList';
+import { usePage } from './browse';
 import CatalogSelect from './CatalogSelect';
 import { callError, callOutcome, completionRule, replayEnabled, rules, toggles } from './evaluationRules';
 import TrainerDisclosure from './TrainerDisclosure';
@@ -34,7 +34,8 @@ const trialExample = JSON.stringify([{message: {role: 'assistant', content: '示
 export default defineComponent({
   props: {
     initial: { type: Object as PropType<EvaluationPlan>, required: true },
-    datasets: { type: Array as PropType<EvaluationDataset[]>, required: true },
+    initialDataset: Object as PropType<EvaluationDataset>,
+    revision: {type: Number, required: true},
     disabled: { type: Boolean, required: true },
     opener: { type: Object as PropType<HTMLElement | null>, default: null },
     onClose: { type: Function as PropType<() => void>, required: true },
@@ -57,7 +58,15 @@ export default defineComponent({
     const formState = () => JSON.stringify([draft.value, toolJson.value, rulesJson.value]);
     const baseline = ref(formState());
     const dirty = computed(() => formState() !== baseline.value);
-    const dataset = computed(() => props.datasets.find(item => item.id === draft.value.dataset));
+    const datasets = usePage<EvaluationDataset & {duplicateName?: boolean}>('评测数据集', () => ({
+      kind: 'evaluationDatasets', selected: draft.value.dataset,
+    }), undefined, computed(() => props.revision));
+    function findDataset(id: string) {
+      const data = datasets.data.value;
+      if (data?.selected?.id === id) return data.selected;
+      return data?.items.find(item => item.id === id) ?? (!data && props.initialDataset?.id === id ? props.initialDataset : undefined);
+    }
+    const dataset = computed(() => findDataset(draft.value.dataset));
     const stale = computed(() => dataset.value && dataset.value.revision !== draft.value.datasetRevision);
     const rows = computed(() => dataset.value?.counts[draft.value.split] ?? 0);
     const request = ref<'save' | 'preview' | 'trial'>();
@@ -93,7 +102,7 @@ export default defineComponent({
     }
 
     function chooseDataset(id: string) {
-      const selected = props.datasets.find(item => item.id === id);
+      const selected = findDataset(id);
       if (!selected) return;
       const split = selected.counts[draft.value.split] ? draft.value.split : defaultPlan(selected).split;
       change({dataset: selected.id, datasetRevision: selected.revision, split});
@@ -306,7 +315,9 @@ export default defineComponent({
                 onUpdate:modelValue={name => { invalidName.value = ''; change({name}); }}/>
               <div class="grid-2">
                 <CatalogSelect label="评测数据集" name="evaluationDataset" placeholder="选择数据集…" modelValue={plan.dataset} disabled={disabled}
-                  options={[...props.datasets].sort(byName).map(item => ({value: item.id, label: item.name}))} onUpdate:modelValue={chooseDataset}/>
+                  list={datasets} format={(item: EvaluationDataset & {duplicateName?: boolean}) => ({
+                    value: item.id, label: item.name, duplicateName: item.duplicateName,
+                  })} onUpdate:modelValue={chooseDataset}/>
                 <FSelect label="数据划分" name="evaluationSplit" modelValue={plan.split} disabled={disabled || !dataset.value}
                   options={splitOptions.map(option => {
                     const total = dataset.value?.counts[option.value] ?? 0;
@@ -317,8 +328,10 @@ export default defineComponent({
                       if (option) { change({split: option.value}); row.value = '1'; }
                     }}/>
               </div>
-              {!props.datasets.length && <p>请先在<a href="/?page=datasets">数据集</a>中准备评测样本。</p>}
-              {plan.dataset && !dataset.value && <FAlert tone="warning">此方案的数据集已不可用，请重新选择。</FAlert>}
+              {datasets.error.value && <FAlert tone="danger" v-slots={{actions: () =>
+                <FButton variant="secondary" onClick={datasets.reload}>重试</FButton>}}>{datasets.error.value}</FAlert>}
+              {datasets.data.value?.count === 0 && <p>请先在<a href="/?page=datasets">数据集</a>中准备评测样本。</p>}
+              {plan.dataset && datasets.data.value && !dataset.value && <FAlert tone="warning">此方案的数据集已不可用，请重新选择。</FAlert>}
               {dataset.value && <p class="muted">数据集版本 {plan.datasetRevision}</p>}
               {stale.value && dataset.value && <FAlert tone="warning" v-slots={{actions: () =>
                 <FButton variant="secondary" size="sm" disabled={disabled} onClick={() => chooseDataset(plan.dataset)}>更新数据集版本</FButton>}}>

@@ -2,14 +2,17 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick, ref, shallowRef } from 'vue';
 import { cleanup, fireEvent, render, screen, waitFor, within } from './test-utils';
 import EvaluationPage from './EvaluationPage';
-import type { Asset, Snapshot } from './api';
-import { defaultPlan, type EvaluationCatalog, type EvaluationDataset, type EvaluationPlan, type PythonJudge } from './evaluationApi';
+import type { EvaluationCatalog } from './recordFixtures';
+import { defaultPlan, type EvaluationDataset, type EvaluationPlan, type PythonJudge } from './evaluationApi';
+import { selectionReportResponse } from './selectionReportFixture';
+import { fixtureState, mockRecords, type FixtureSnapshot } from './recordFixtures';
 
+type Asset = FixtureSnapshot['assets'][number];
 const candidate: Asset = {
   id: 'registered-local', kind: 'model', name: 'Registered Model', path: 'D:/models/candidate.gguf',
   format: 'gguf', available: true, trainable: false, bytes: null, tasks: [], runs: [],
 };
-const initialSnapshot: Snapshot = {
+const initialSnapshot: FixtureSnapshot = {
   revision: 7, csrf: 'test-csrf', busy: false, stopping: false, backendUrl: '', profiles: [], runs: [],
   assets: [], templates: [],
 };
@@ -31,22 +34,23 @@ function report(model: string, hash = '1') {
   };
 }
 
-function renderEvaluation(initial: Partial<Snapshot> = {}, savedReport: object = {status: 'missing'},
+function renderEvaluation(initial: Partial<FixtureSnapshot> = {}, savedReport: object = {status: 'missing'},
   configuration: Partial<EvaluationCatalog> = {}) {
   const snapshot = shallowRef({...initialSnapshot, ...initial});
   const disabled = ref(false);
   const onRefresh = vi.fn(async () => {});
   const latestReport = shallowRef(savedReport);
   const catalog = shallowRef<EvaluationCatalog>({plans: [plan], datasets: [dataset], reports: [], ...configuration});
+  mockRecords(() => snapshot.value, () => ({...catalog.value,
+    latestReportId: (latestReport.value as {reportId?: string}).reportId}));
   const request = vi.fn(async (url: string, options?: RequestInit) => {
     if (options?.method === 'POST') return Response.json({accepted: true});
-    if (url === '/api/selection-report') return Response.json(latestReport.value);
-    if (url === '/api/evaluation-plans') return Response.json(catalog.value);
+    if (url.split('?')[0] === '/api/selection-report') return Response.json(selectionReportResponse(latestReport.value, url));
     throw new Error(`Unexpected request ${url}`);
   });
   vi.stubGlobal('fetch', request);
   const Page = defineComponent(() => () =>
-    <EvaluationPage snapshot={snapshot.value} disabled={disabled.value} onRefresh={onRefresh}/>);
+    <EvaluationPage snapshot={fixtureState(snapshot.value)} disabled={disabled.value} onRefresh={onRefresh}/>);
   render(<Page/>);
   return {snapshot, disabled, onRefresh, latestReport, request, catalog};
 }
@@ -74,6 +78,7 @@ async function expandJson(dialog: ReturnType<typeof within>, title: string) {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -87,9 +92,8 @@ it('links to model registration until a GGUF is available, independent of its di
   expect(await screen.findByRole('link', {name: '模型'})).toHaveAttribute('href', '/?page=models');
   expect(screen.queryByRole('combobox', {name: '评测模型'})).not.toBeInTheDocument();
 
-  snapshot.value = {...snapshot.value, assets: [{...candidate, name: 'Renamed Model'}, ...assets.slice(1)]};
-  await nextTick();
-  expect(screen.getByRole('button', {name: '开始评测'})).toBeDisabled();
+  snapshot.value = {...snapshot.value, revision: 8, assets: [{...candidate, name: 'Renamed Model'}, ...assets.slice(1)]};
+  expect(await screen.findByRole('button', {name: '开始评测'})).toBeDisabled();
   await selectModel('Renamed Model');
   expect(screen.getByRole('button', {name: '开始评测'})).toBeEnabled();
   expect(request.mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
@@ -215,7 +219,7 @@ it('omits launch controls before a plan exists and avoids offering the only repo
   expect(screen.queryByRole('button', {name: /未命中|多余结果|无效结果|重复结果|整行等价命中|未正常结束/})).toBeNull();
 });
 
-async function pinAndCompare(other: EvaluationPlan, otherDigest = '3'.repeat(64), basePlan: EvaluationPlan = plan) {
+async function pinAndCompare(other: EvaluationPlan, otherDigest = '3'.repeat(64), basePlan: EvaluationPlan = plan, issue = '') {
   const hit = {...report('fixture').cases[0], expected: 1, calls: 1, hit: 1, passed: false};
   const miss = {...hit, extra: 1, hit: 0, matched: false, automaticPassed: false, passed: true};
   const current = {...report('same.gguf', '6'), judge: 'evaluation-v3', plan: other, cases: [hit, miss, hit], datasetSha256: otherDigest};
@@ -223,8 +227,12 @@ async function pinAndCompare(other: EvaluationPlan, otherDigest = '3'.repeat(64)
   const items = [baseline, current].map(r => ({reportId: r.reportId, name: r.plan.name, model: r.model, rows: r.cases.length}));
   const {request} = renderEvaluation({}, baseline, {reports: items});
   const original = request.getMockImplementation()!;
-  request.mockImplementation((url, options) => url === `/api/selection-report?report=${current.reportId}`
-    ? Promise.resolve(Response.json(current)) : original(url, options));
+  request.mockImplementation((url, options) => {
+    const path = new URL(url, 'http://localhost');
+    if (path.pathname !== '/api/selection-report' || path.searchParams.get('report') !== current.reportId) return original(url, options);
+    const comparison = path.searchParams.get('baseline') === baseline.reportId ? {baseline: baseline.cases, issue} : undefined;
+    return Promise.resolve(Response.json(selectionReportResponse(current, url, comparison)));
+  });
   await fireEvent.click(await screen.findByRole('button', {name: '设为基准'}));
   await selectOption('查看报告', /66666666/);
   return request;
@@ -243,7 +251,7 @@ it('only compares a Python receipt prefix when tools are active', async () => {
 
 it('keeps receipt differences visible when Python can replay tools', async () => {
   const original = {...plan, judge: pythonJudge, tools: {mode: 'dataset' as const, definitions: []}};
-  await pinAndCompare({...original, judge: {...pythonJudge, receiptPrefix: 'changed_'}}, undefined, original);
+  await pinAndCompare({...original, judge: {...pythonJudge, receiptPrefix: 'changed_'}}, undefined, original, '模拟回执前缀不同，无法对比。');
   expect(await screen.findByText('模拟回执前缀不同，无法对比。')).toBeVisible();
 });
 
@@ -299,7 +307,8 @@ it('keeps tool replay visible across answer judges and omits irrelevant options'
 it.each([false, true])('compares exact Python source after renaming a plan (changed = %s)', async changed => {
   const reference = {...plan, judge: pythonJudge};
   const source = changed ? pythonJudge.source + '\n' : pythonJudge.source;
-  await pinAndCompare({...reference, name: 'Renamed comparator', judge: {...pythonJudge, source}}, undefined, reference);
+  await pinAndCompare({...reference, name: 'Renamed comparator', judge: {...pythonJudge, source}}, undefined, reference,
+    changed ? '判题规则不同，无法对比。' : '');
   if (changed) {
     expect(await screen.findByText('判题规则不同，无法对比。')).toBeVisible();
   } else {
@@ -426,13 +435,13 @@ it('compares renamed plans by raw scores, keeps row numbers and clears the chang
   expect(await screen.findByText('基准 33.33%（1 / 3）')).toBeVisible();
   expect(screen.getByText('66.67%')).toBeVisible();
   await fireEvent.click(screen.getByRole('button', {name: '新增匹配 2'}));
+  await waitFor(() => expect(screen.queryByRole('button', {name: '复核第 2 行'})).toBeNull());
   expect(screen.getByRole('button', {name: '复核第 3 行'})).toBeVisible();
-  expect(screen.queryByRole('button', {name: '复核第 2 行'})).toBeNull();
   await fireEvent.click(screen.getByRole('button', {name: '不再匹配 1'}));
-  expect(screen.getByRole('button', {name: '复核第 2 行'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: '复核第 2 行'})).toBeVisible();
   expect(screen.queryByRole('button', {name: '复核第 1 行'})).toBeNull();
   await fireEvent.click(screen.getByRole('button', {name: '取消对比'}));
-  expect(screen.getByRole('button', {name: '复核第 1 行'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: '复核第 1 行'})).toBeVisible();
   expect(screen.queryByRole('button', {name: /新增匹配/})).toBeNull();
   expect(request.mock.calls.some(([url]) => url.includes('selection-case'))).toBe(false);
 });
@@ -443,7 +452,7 @@ it.each([
   ['判题规则不同', {...plan, judge: {...plan.judge, trim: !plan.judge.trim}}, undefined],
   ['测试数据或标注不同', plan, 'a'.repeat(64)],
 ] as const)('refuses a comparison under the same name when %s', async (reason, other, digest) => {
-  await pinAndCompare(other, digest);
+  await pinAndCompare(other, digest, plan, `${reason}，无法对比。`);
   expect(await screen.findByText(new RegExp(reason))).toBeVisible();
   expect(screen.queryByRole('button', {name: /新增匹配/})).toBeNull();
 });
@@ -455,7 +464,7 @@ it('identifies distinct reports even if their names match and preserves the sele
   const {request, latestReport, snapshot} = renderEvaluation({}, recent, {reports: items});
   const original = request.getMockImplementation()!;
   request.mockImplementation((url, options) => url === `/api/selection-report?report=${prior.reportId}`
-    ? Promise.resolve(Response.json(prior)) : original(url, options));
+    ? Promise.resolve(Response.json(selectionReportResponse(prior, url))) : original(url, options));
   const select = await screen.findByRole('combobox', {name: '查看报告'});
   await waitFor(() => expect(select).toHaveTextContent('A 最新'));
   expect(select).not.toHaveTextContent('same.gguf');
@@ -485,7 +494,7 @@ it('opens a historical generic report after its temporary details expired', asyn
   ]});
   const original = request.getMockImplementation()!;
   request.mockImplementation((url, options) => {
-    if (url === `/api/selection-report?report=${history.reportId}`) return Promise.resolve(Response.json(history));
+    if (url === `/api/selection-report?report=${history.reportId}`) return Promise.resolve(Response.json(selectionReportResponse(history, url)));
     if (url === `/api/selection-case?report=${history.reportId}&row=1`) return Promise.resolve(Response.json({
       reportId: history.reportId, row: 1, source: null, expectedValues: null, messages: null, tools: null,
       retention: 'expired', actual: {status: 'expired', turns: [], truncated: false},
@@ -930,6 +939,7 @@ it('shows the exact expected and recorded output, then applies the manual decisi
     return original(url, options);
   });
   await fireEvent.click(await screen.findByRole('button', { name: '未通过 1' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: '复核第 1 行' })).toBeEnabled());
   await fireEvent.click(screen.getByRole('button', { name: '复核第 1 行' }));
   const dialog = within(screen.getByRole('dialog', { name: '复核第 1 行' }));
   expect(await dialog.findByRole('heading', {name: '数据集参考输出'})).toBeVisible();
@@ -1047,18 +1057,45 @@ it.each([
 it('opens a distant filtered page by original row number and resets after line lookup', async () => {
   const item = report('labels.gguf');
   const cases = Array.from({length: 10001}, (_, i) => ({...item.cases[0], passed: i % 100 !== 0}));
-  renderEvaluation({}, {...item, cases});
+  const {request} = renderEvaluation({}, {...item, cases});
   await fireEvent.click(await screen.findByRole('button', {name: '未通过 101'}));
-  const page = screen.getByRole('textbox', {name: '评测明细页码'});
+  const page = await screen.findByRole('textbox', {name: '评测明细页码'});
+  await waitFor(() => expect(page).toBeEnabled());
   await fireEvent.input(page, {target: {value: '11'}});
   await fireEvent.keyDown(page, {key: 'Enter'});
-  expect(screen.getByRole('button', {name: '复核第 10001 行'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: '复核第 10001 行'})).toBeVisible();
+  expect(request.mock.calls.some(([url]) => url.includes('filter=failed&page=11'))).toBe(true);
   const line = screen.getByRole('searchbox', {name: '按行号查找'});
   await fireEvent.input(line, {target: {value: ' 9999 '}});
-  expect(screen.getByRole('button', {name: '复核第 9999 行'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: '复核第 9999 行'})).toBeVisible();
+  expect(request.mock.calls.some(([url]) => url.includes('filter=failed&row=9999'))).toBe(true);
   await fireEvent.input(line, {target: {value: ''}});
-  expect(screen.getByRole('button', {name: '复核第 1 行'})).toBeVisible();
+  expect(await screen.findByRole('button', {name: '复核第 1 行'})).toBeVisible();
   expect(screen.getByRole('button', {name: '未通过 101'})).toHaveAttribute('aria-pressed', 'true');
+});
+
+it('keeps the newest line lookup when an earlier response arrives late', async () => {
+  const item = report('numbered.gguf');
+  const saved = {...item, cases: Array.from({length: 14}, () => item.cases[0])};
+  const {request} = renderEvaluation({}, saved);
+  const original = request.getMockImplementation()!;
+  let respondToPrevious: (() => void) | undefined;
+  request.mockImplementation((url, options) => {
+    if (!url.endsWith('&row=11')) return original(url, options);
+    return new Promise(resolve => { respondToPrevious = () => resolve(Response.json(selectionReportResponse(saved, url))); });
+  });
+  const line = await screen.findByRole('searchbox', {name: '按行号查找'});
+  line.focus();
+  await fireEvent.input(line, {target: {value: '11'}});
+  await waitFor(() => expect(respondToPrevious).toBeDefined());
+  await fireEvent.input(line, {target: {value: '14'}});
+  expect(await screen.findByRole('button', {name: '复核第 14 行'})).toBeVisible();
+  respondToPrevious?.();
+  await nextTick();
+  expect(line).toHaveFocus();
+  expect(request.mock.calls.find(([url]) => url.endsWith('&row=11'))?.[1]?.signal?.aborted).toBe(true);
+  expect(screen.getByRole('button', {name: '复核第 14 行'})).toBeVisible();
+  expect(screen.queryByRole('button', {name: '复核第 11 行'})).toBeNull();
 });
 
 it('searches model paths and preserves the selected identity for duplicate names', async () => {
@@ -1068,8 +1105,8 @@ it('searches model paths and preserves the selected identity for duplicate names
   await fireEvent.click(picker);
   const search = await screen.findByRole('searchbox', {name: '查找评测模型'});
   await fireEvent.input(search, {target: {value: 'SET-238/'}});
-  await fireEvent.click(screen.getByRole('button', {name: /Classifier.*set-238/}));
-  expect(picker).toHaveTextContent('set-238');
+  await fireEvent.click(await screen.findByRole('button', {name: /Classifier.*set-238/}));
+  await waitFor(() => expect(picker).toHaveTextContent('set-238'));
   await fireEvent.click(screen.getByRole('button', {name: '开始评测'}));
   expect(await screen.findByRole('dialog')).toHaveTextContent('set-238');
 });

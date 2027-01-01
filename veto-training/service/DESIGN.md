@@ -54,8 +54,19 @@ historical growth and shared roots. Never silently raise limits or rewrite the o
 The task check uses the same profile and destination checks as starting. It does not
 start a worker. Confirm training, pause, recovery and export through the task page.
 
-The evaluation page loads plans, dataset metadata and completed report IDs
-from GET /api/evaluation-plans. Under the manager lock, evaluation/preview renders one
+GET /api/state provides service status, revision, run count and active transfer progress.
+GET /api/records takes kind, optional owner, archived, q, selected and a one-based page.
+The server filters and orders each collection before projecting the requested page.
+The response distinguishes count before filtering from total matches. A selected record
+and its unfiltered page keep a picker stable outside the search results. Related tasks,
+runs, validation scores, metrics, checkpoints and outputs load separately by owner.
+The dataset tool_groups read also checks the dataset revision. Reading a sample does
+not send the catalogue of tools. A new sample can bind to all tools at save time.
+
+GET /api/selection-report returns aggregate metrics, filter counts and one case page.
+Comparison and row lookup run before paging. Evidence stays behind /api/selection-case.
+The report menu caches only file summaries. Opening a report rechecks the digest.
+Under the manager lock, evaluation/preview renders one
 row, evaluation/save verifies the split and plan revision and evaluation/start binds a
 registered GGUF to the saved plan and dataset revision. Each action uses CSRF and the
 current service revision. A bounded local worker reads one temporary immutable input

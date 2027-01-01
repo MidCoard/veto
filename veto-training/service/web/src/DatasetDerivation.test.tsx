@@ -1,43 +1,53 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { defineComponent, nextTick, shallowRef } from 'vue';
+import { computed, defineComponent, nextTick, provide, shallowRef } from 'vue';
 import DatasetPage from './DatasetPage';
-import type { Dataset, Snapshot } from './api';
+import type { Dataset } from './api';
+import { refreshPages } from './browse';
+import { fixtureState, mockRecords, type FixtureSnapshot } from './recordFixtures';
 import { cleanup, fireEvent, render, screen, waitFor, within } from './test-utils';
 
 const source: Dataset = {id: 'existing-tool-data', name: 'Archived-looking name', format: 'native_tools', revision: 3};
 const sample = {system: 'Original system\n\nNew instructions', user: '\nExact payload\n', counts: {train: 12, validation: 3}};
-const initial: Snapshot = {revision: 6, csrf: 'trainer-test', busy: false, stopping: false, backendUrl: '', profiles: [],
+const initial: FixtureSnapshot = {revision: 6, csrf: 'trainer-test', busy: false, stopping: false, backendUrl: '', profiles: [],
   runs: [], assets: [], templates: [], datasets: [source]};
 
 function setup(dataset: Dataset = source, total = 0) {
   const snapshot = shallowRef({...initial, datasets: [dataset]});
+  const records = mockRecords(() => snapshot.value);
   const refresh = vi.fn(async () => {});
   const request = vi.fn(async (url: string, options?: RequestInit) => {
-    if (url.endsWith('/browse')) return Response.json({rows: [], total, counts: {...sample.counts, test: 5}, disabled: 2, revision: dataset.revision});
-    if (url.endsWith('/tool_groups')) return Response.json({groups: []});
+    const managed = snapshot.value.datasets.find(item => url.startsWith(`/api/datasets/${item.id}/`));
+    if (managed && url.endsWith('/browse')) return Response.json({rows: [], total, counts: {...sample.counts, test: 5}, disabled: 2, revision: managed.revision});
+    if (managed && url.endsWith('/tool_groups')) {
+      return Response.json({items: [], count: 0, total: 0, page: 1, size: 6, selected: null, selectedPage: null,
+        revision: managed.revision, referenceCount: 0, activeJob: null});
+    }
     if (url.endsWith('/derive_preview')) return Response.json(sample);
     if (url.endsWith('/derive')) return Response.json({id: 'independent-copy', revision: 0});
     throw new Error(`Unexpected request ${url} ${options?.method}`);
   });
   vi.stubGlobal('fetch', request);
-  const Page = defineComponent(() => () => <DatasetPage snapshot={snapshot.value} onRefresh={refresh} disabled={false}/>);
+  const Page = defineComponent(() => {
+    provide(refreshPages, computed(() => snapshot.value.revision));
+    return () => <DatasetPage snapshot={fixtureState(snapshot.value)} onRefresh={refresh} disabled={false}/>;
+  });
   render(<Page/>);
-  return {snapshot, refresh, request};
+  return {snapshot, refresh, request, records};
 }
 
 async function openDerivation() {
-  await fireEvent.click(screen.getByRole('button', {name: source.name}));
-  const trigger = screen.getByRole('button', {name: '创建训练副本'});
+  await fireEvent.click(await screen.findByRole('button', {name: source.name}));
+  const trigger = await screen.findByRole('button', {name: '创建训练副本'});
   await waitFor(() => expect(trigger).toBeEnabled());
   await fireEvent.click(trigger);
   return within(screen.getByRole('dialog', {name: '创建训练副本'}));
 }
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it.each([0, 20, 21])('shows file pagination only when another page exists (%i files)', async total => {
   setup(source, total);
-  await fireEvent.click(screen.getByRole('button', {name: source.name}));
+  await fireEvent.click(await screen.findByRole('button', {name: source.name}));
   await waitFor(() => expect(screen.getByRole('button', {name: '创建训练副本'})).toBeEnabled());
   const next = screen.queryByRole('button', {name: '下一页'});
   if (total <= 20) expect(next).toBeNull();
@@ -47,8 +57,8 @@ it.each([0, 20, 21])('shows file pagination only when another page exists (%i fi
 it.each([{format: 'instruction', archived: false}, {format: 'native_tools', archived: true}])(
   'only offers derivation for active native tools ($format, $archived)', async properties => {
     setup({...source, ...properties});
-    if (properties.archived) await fireEvent.click(screen.getByRole('button', {name: '查看归档'}));
-    await fireEvent.click(screen.getByRole('button', {name: source.name}));
+    if (properties.archived) await fireEvent.click(await screen.findByRole('button', {name: '查看归档'}));
+    await fireEvent.click(await screen.findByRole('button', {name: source.name}));
     await screen.findByRole('heading', {name: source.name});
     expect(screen.queryByRole('button', {name: '创建训练副本'})).not.toBeInTheDocument();
   },
@@ -100,11 +110,11 @@ it('previews exact template whitespace, invalidates edited settings, and selects
   const endpoint = `/api/datasets/${source.id}`;
   expect(operations).toEqual([[`${endpoint}/derive_preview`, config], [`${endpoint}/derive_preview`, config],
     [`${endpoint}/derive`, {...config, name: copy.name}]]);
-  expect(request.mock.calls.some(([url]) => url === `/api/datasets/${copy.id}/tool_groups`)).toBe(true);
+  await waitFor(() => expect(request.mock.calls.some(([url]) => url === `/api/datasets/${copy.id}/tool_groups`)).toBe(true));
 });
 
 it('rejects a preview that completed after its source revision changed', async () => {
-  const {snapshot, request} = setup();
+  const {snapshot, request, records} = setup();
   const original = request.getMockImplementation()!;
   let resolvePreview: ((result: Response) => void) | undefined;
   request.mockImplementation((url, options) => url.endsWith('/derive_preview') ?
@@ -114,7 +124,10 @@ it('rejects a preview that completed after its source revision changed', async (
   await fireEvent.input(dialog.getByRole('textbox', {name: '追加的系统指令'}), {target: {value: 'New behavior'}});
   await fireEvent.click(dialog.getByRole('button', {name: '预览副本'}));
   expect(resolvePreview).toBeDefined();
+  const readCount = records.mock.calls.length;
   snapshot.value = {...snapshot.value, revision: 7, datasets: [{...source, revision: 4}]};
+  await waitFor(() => expect(records.mock.calls.slice(readCount).some(([query]) =>
+    query.kind === 'datasets' && query.selected === source.id)).toBe(true));
   await nextTick();
   resolvePreview?.(Response.json(sample));
 

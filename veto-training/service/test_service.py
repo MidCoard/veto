@@ -14,6 +14,7 @@ from http.server import ThreadingHTTPServer
 
 from atomic import replace_with_retry
 from budget import Storage
+from records import records
 from server import Manager, atomic_json, checkpoints, handler, main, quality_report, training_report
 from processes import Child
 from selection_report import selection_report
@@ -136,6 +137,17 @@ class ServiceTest(unittest.TestCase):
         self.manager.close()
         self.temporary.cleanup()
 
+    def pages(self, kind, **kwargs):
+        items = []
+        page = 1
+        while True:
+            data = records(self.manager, dict(kind=kind, page=page, **kwargs))
+            self.assertLessEqual(len(data["items"]), data["size"])
+            items.extend(data["items"])
+            if len(items) >= data["total"]:
+                return items
+            page += 1
+
     def action(self, route, **values):
         return self.manager.action(route.split("/"), {"revision": self.manager.state["revision"], **values})
 
@@ -182,7 +194,7 @@ class ServiceTest(unittest.TestCase):
             stream.truncate(2_000_000)
         self.manager.tick()
         state = self.manager.snapshot()
-        self.assertEqual(run["id"], state["runs"][0]["id"])
+        self.assertEqual(run["id"], self.pages("runs")[0]["id"])
         self.assertEqual(self.manager.storage.CAPACITY_WARNING, state["capacity"]["warning"])
         self.assertFalse(self.action("profiles/secret/check")["ready"])
         with self.assertRaisesRegex(ValueError, "上限"):
@@ -265,8 +277,7 @@ class ServiceTest(unittest.TestCase):
         self.action("profiles/create", name="From dataset", settings=settings, dataset=identifier, datasetRevision=2)
         profile = next(p for p in self.manager.profiles.values() if p["name"] == "From dataset")
         self.assertIn("exports", self.manager.profile_settings(profile)["training.data"])
-        state = self.manager.snapshot()
-        rows = {row["id"]: row for row in state["profiles"]}
+        rows = {row["id"]: row for row in self.pages("profiles")}
         self.assertEqual(identifier, rows[profile["id"]]["datasetId"])
         self.assertIsNone(rows["secret"]["datasetId"])
         fake = self.manager.datasets.root / identifier / "exports" / "2-12345678"
@@ -337,7 +348,7 @@ class ServiceTest(unittest.TestCase):
         self.manager.downloads.worker.code = 0
         self.manager.tick()
         self.assertTrue(any(a["path"] == model.as_posix() for a in self.manager.state["assets"]))
-        self.assertEqual([], self.manager.snapshot()["downloads"])
+        self.assertEqual([], self.pages("downloads"))
 
     def test_model_used_by_task_can_be_removed_with_confirmation(self):
         path = self.root / "base-model"
@@ -379,7 +390,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(-1073741819, run["diagnostic"]["native_process_exit_code"])
         self.assertIsNone(run["diagnostic"]["cuda_error_code"])
         self.assertTrue(run["monitorStatus"]["incomplete"])
-        self.assertIn("-1073741819", self.manager.snapshot()["runs"][0]["message"])
+        self.assertIn("-1073741819", self.pages("runs")[0]["message"])
 
     def test_final_reader_exception_keeps_worker_memory_evidence(self):
         run = self.start()
@@ -672,7 +683,7 @@ class ServiceTest(unittest.TestCase):
         from assets import record_count
         settings = self.custom_settings()
         self.action("profiles/create", name="Counted", settings=settings)
-        row = next(p for p in self.manager.snapshot()["profiles"] if p["name"] == "Counted")
+        row = next(p for p in self.pages("profiles") if p["name"] == "Counted")
         self.assertEqual({"training.data":1,"validation.data":1}, row["counts"])
         path = self.root / "train.jsonl"
         path.write_bytes(b'{}\n\n{}')
@@ -758,10 +769,19 @@ class ServiceTest(unittest.TestCase):
         self.manager.close()
         self.manager = Manager(self.config, FakeChild)
         snapshot = self.manager.snapshot()
-        self.assertGreaterEqual(len(snapshot["profiles"]), 12)
-        self.assertEqual(22, len(snapshot["runs"]))
-        model = next(asset for asset in snapshot["assets"] if asset["kind"] == "model")
-        self.assertEqual({run["id"] for run in history}, set(model["runs"]))
+        self.assertTrue({"profiles", "downloads", "assets", "templates", "runs", "datasets"}.isdisjoint(snapshot))
+        self.assertEqual(22, snapshot["runCount"])
+        self.assertGreaterEqual(len(self.pages("profiles")), 12)
+        self.assertEqual(22, len(self.pages("runs")))
+        model = self.pages("models")[0]
+        self.assertEqual(22, model["runCount"])
+        self.assertEqual({r["id"] for r in history}, {r["id"] for r in self.pages("modelRuns", owner=model["id"])})
+        selected = records(self.manager, dict(kind="profiles", selected=task["id"], q="tAsk 0"))
+        self.assertEqual(["Task 0"], [item["name"] for item in selected["items"]])
+        self.assertEqual(task["id"], selected["selected"]["id"])
+        self.assertGreater(selected["selectedPage"], 1)
+        last = records(self.manager, dict(kind="runs", q="REPEAT", page=999))
+        self.assertEqual((21, 4, 3), (last["total"], last["page"], len(last["items"])))
 
     def test_selected_template_owns_runtime_and_edits_preserve_it(self):
         recipe = self.root / "another.properties"
@@ -832,7 +852,8 @@ class ServiceTest(unittest.TestCase):
         self.manager.worker.code = 0
         self.manager.tick()
         self.assertEqual(12, len(run["artifacts"]))
-        linked = [a["path"] for a in self.manager.snapshot()["assets"] if run["id"] in a["runs"]]
+        linked = [a["path"] for a in self.pages("models", q="variant-") if a["runCount"] and
+                  run["id"] in {r["id"] for r in self.pages("modelRuns", owner=a["id"])}]
         self.assertTrue(set(run["artifacts"]) <= set(linked))
 
     def test_all_complete_resumable_checkpoints_are_listed_in_step_order(self):
@@ -857,16 +878,16 @@ class ServiceTest(unittest.TestCase):
                     dict(model=artifact.name, status="running", total=2, completed=0))
         for bad_header in (b"", b"broken"):
             artifact.write_bytes(bad_header)
-            snapshot = self.manager.snapshot()
-            self.assertFalse(next(a for a in snapshot["assets"] if a["path"] == artifact.as_posix())["available"])
-            row = snapshot["runs"][0]
+            self.assertFalse(next(a for a in self.pages("models") if a["path"] == artifact.as_posix())["available"])
+            row = self.pages("runs")[0]
             self.assertEqual("completed", row["status"])
-            self.assertEqual([artifact.name], row["unavailableArtifacts"])
+            self.assertEqual(1, row["unavailableArtifactsCount"])
+            self.assertEqual([artifact.name], self.pages("unavailableArtifacts", owner=run["id"]))
             self.assertEqual({"status": "unavailable"}, row["qualityReport"])
         artifact.write_bytes(b"GGUFfixture")
-        self.assertEqual("running", self.manager.snapshot()["runs"][0]["qualityReport"]["status"])
+        self.assertEqual("running", self.pages("runs")[0]["qualityReport"]["status"])
         artifact.unlink()
-        self.assertEqual([], self.manager.snapshot()["runs"][0]["artifacts"])
+        self.assertEqual([], self.pages("artifacts", owner=run["id"]))
 
     def test_export_retry_uses_completed_adapter_without_training_resume(self):
         run = self.start()
@@ -881,7 +902,7 @@ class ServiceTest(unittest.TestCase):
         self.manager.tick()
         self.assertEqual("failed", run["status"])
         self.assertEqual([], checkpoints(output))
-        self.assertTrue(self.manager.snapshot()["runs"][0]["exportReady"])
+        self.assertTrue(self.pages("runs")[0]["exportReady"])
         self.action(f"runs/{run['id']}/export", confirmed=True)
         command_file = Path(self.manager.worker.args[0][-1])
         command = command_file.read_text()
@@ -907,11 +928,11 @@ class ServiceTest(unittest.TestCase):
         (merged / "part-a.safetensors").write_bytes(b"weights")
         self.manager.worker.code = 1
         self.manager.tick()
-        self.assertFalse(self.manager.snapshot()["runs"][0]["exportReady"])
+        self.assertFalse(self.pages("runs")[0]["exportReady"])
         with self.assertRaisesRegex(ValueError, "没有可用于导出"):
             self.action(f"runs/{run['id']}/export", confirmed=True)
         (merged / "part-b.safetensors").write_bytes(b"weights")
-        self.assertTrue(self.manager.snapshot()["runs"][0]["exportReady"])
+        self.assertTrue(self.pages("runs")[0]["exportReady"])
         self.action(f"runs/{run['id']}/export", confirmed=True)
         self.assertEqual("exporting", run["status"])
 
@@ -1446,6 +1467,15 @@ class ServiceTest(unittest.TestCase):
         try:
             with urlopen(url + "/api/state") as response:
                 state = json.load(response)
+            self.assertNotIn("profiles", state)
+            with urlopen(url + "/api/records?kind=profiles&q=SECRET&page=2") as response:
+                page = json.load(response)
+            self.assertEqual(1, page["page"])
+            self.assertIn("secret", [p["id"] for p in page["items"]])
+            for query in ("kind=runs&page=0", "kind=runs&page=1&page=2", "kind=models&size=999", "kind=unknown"):
+                with self.assertRaises(HTTPError) as failure:
+                    urlopen(url + "/api/records?" + query)
+                self.assertEqual(409, failure.exception.code)
             with urlopen(url + "/api/selection-report") as response:
                 self.assertEqual({"status": "missing"}, json.load(response))
                 self.assertEqual("no-store", response.headers["Cache-Control"])

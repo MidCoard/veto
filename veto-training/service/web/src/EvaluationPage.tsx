@@ -6,13 +6,15 @@ import { computed, defineComponent, ref, shallowRef, onMounted, onBeforeUnmount,
 import { FAlert, FButton, FDialog, FInput, FProgress, FSpinner, FTag } from '@focess/ui';
 import { action, ApiError, type Asset, type Snapshot } from './api';
 import { RecordPager } from './recordList';
+import { usePage } from './browse';
 import { optionFacts } from './optionFacts';
-import EvaluationReview, { type Review, type Editor } from './EvaluationReview';
+import EvaluationReview, { type Editor } from './EvaluationReview';
 import EvaluationPlanEditor from './EvaluationPlanEditor';
-import { defaultPlan, evaluationGet, judgeNames, savedDetailsNote, splitNames, temporaryDetailsNote, toolNames, type EvaluationCatalog,
-  type EvaluationPlan, type EvaluationPreview } from './evaluationApi';
+import { defaultPlan, evaluationGet, judgeNames, savedDetailsNote, splitNames, temporaryDetailsNote, toolNames,
+  type EvaluationDataset, type EvaluationPlan, type EvaluationPreview } from './evaluationApi';
 
 type Case = {
+  number: number;
   expected: number; calls: number; hit: number;
   extra: number; duplicate: number; invalid: number; completed: boolean;
   rangeErrors: number; checkErrors: number; passed: boolean;
@@ -24,6 +26,10 @@ type Report = {
   judge: string; reportId: string; judgeRevision: number; cases: Case[];
   evidence?: boolean;
   historicalJudge?: Record<string, unknown>;
+  rows: number; page: number; size: number; total: number;
+  filters: Partial<Record<FilterId, number>>;
+  summary: ReportSummary;
+  comparison?: {issue: string; summary?: ReportSummary};
 } & ({plan: EvaluationPlan} | {
   plan?: undefined;
   archiveRules?: ArchiveRules;
@@ -32,6 +38,8 @@ type Result = Report | {status: 'missing' | 'invalid' | 'offline'};
 type Confirmation = {revision: number} & ({kind: 'start'; asset: Asset; plan: EvaluationPlan; datasetName: string} | {kind: 'cancel'; model?: string});
 type ModelOption = {value: string; label: string; path: string};
 type ReportOption = {name: string; latest: boolean; model: string; rows: string; shortId: string};
+type Named<T> = T & {duplicateName?: boolean};
+type ReportEntry = {reportId: string; name: string; model: string; rows: number};
 
 function reportLabel(option: ReportOption, compact: boolean) {
   return <span class="option-facts">
@@ -41,58 +49,26 @@ function reportLabel(option: ReportOption, compact: boolean) {
   </span>;
 }
 
-type RowFilter = {name: string; alwaysVisible?: boolean; match: (row: Case, index: number) => boolean};
-const filters: RowFilter[] = [
-  {name: '全部', alwaysVisible: true, match: () => true},
-  {name: '未通过', alwaysVisible: true, match: (row: Case) => !row.passed},
-  {name: '未命中', match: (row: Case) => row.compared !== false && row.hit < row.expected},
-  {name: '多余结果', match: (row: Case) => row.extra > 0},
-  {name: '无效结果', match: (row: Case) => row.invalid > 0},
-  {name: '重复结果', match: (row: Case) => row.duplicate > 0},
-  {name: '未正常结束', match: (row: Case) => !row.completed},
-];
-const pageSize = 10;
+const filters = {
+  all: '全部', failed: '未通过', missed: '未命中', extra: '多余结果', invalid: '无效结果', duplicate: '重复结果',
+  incomplete: '未正常结束', gained: '新增匹配', lost: '不再匹配',
+} as const;
+type FilterId = keyof typeof filters;
+const alwaysVisible = new Set<FilterId>(['all', 'failed', 'gained', 'lost']);
+type ReportSummary = {
+  matched: number; compared: number; hit: number; calls: number; expected: number;
+  passed: number; automaticPassed: number; overridden: number; differentVerdict: boolean;
+};
 
 const percent = new Intl.NumberFormat('zh-CN', {style:'percent',minimumFractionDigits:2,maximumFractionDigits:2});
-function sameSettings(a: Record<string, unknown>, b: Record<string, unknown>) {
-  return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(key => sameSetting(a[key], b[key]));
-}
-
-function sameSetting(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => sameSetting(item, b[i]));
-  }
-  return !!a && !!b && typeof a === 'object' && typeof b === 'object' &&
-    sameSettings(a as Record<string, unknown>, b as Record<string, unknown>);
-}
-
-function comparisonIssue(base: Report, current: Report) {
-  if (!base.plan || !current.plan) return '历史报告缺少评测方案，无法对比。';
-  if (base.datasetSha256 !== current.datasetSha256 || base.cases.length !== current.cases.length ||
-      (base.plan.judge.kind !== 'python' && base.cases.some((item, i) => item.expected !== current.cases[i].expected))) return '测试数据或标注不同，无法逐行对比。';
-  if (!sameSettings(base.plan.renderer, current.plan.renderer)) return '输入格式不同，无法对比。';
-  // Tool property order can change the actual prompt rendered by the model template.
-  if (base.plan.tools.mode !== current.plan.tools.mode ||
-      JSON.stringify(base.plan.tools.definitions) !== JSON.stringify(current.plan.tools.definitions)) return '工具定义不同，无法对比。';
-  if (replayEnabled(base.plan) && base.plan.judge.receiptPrefix !== current.plan.judge.receiptPrefix)
-    return '模拟回执前缀不同，无法对比。';
-  if (!sameSetting(base.historicalJudge, current.historicalJudge) ||
-      !sameSettings(effectiveJudge(base.plan.judge), effectiveJudge(current.plan.judge)))
-    return '判题规则不同，无法对比。';
-  return '';
-}
-
-function scores(rows: Case[], kind: Comparison) {
-  const compared = rows.filter(row => row.compared !== false);
-  const sum = (key: 'hit' | 'expected') => compared.reduce((total, row) => total + row[key], 0);
-  const hit = sum('hit');
+function scores(summary: ReportSummary, rows: number, kind: Comparison) {
+  const {matched, compared, hit, calls, expected} = summary;
   return [
-    {title: '准确率', note: '整条匹配 / 全部输入', value: rows.filter(row => row.matched).length, total: rows.length},
-    ...(kind === 'text' || !compared.length ? [] : [
+    {title: '准确率', note: '整条匹配 / 全部输入', value: matched, total: rows},
+    ...(kind === 'text' || !compared ? [] : [
       {title: '精确率', note: kind === 'python' ? '正确命中 / 实际比较值' : '正确命中 / 全部调用',
-        value: hit, total: compared.reduce((total, row) => total + row.calls, 0)},
-      {title: '召回率', note: kind !== 'calls' ? '正确命中 / 标注值' : '正确命中 / 应调用', value: hit, total: sum('expected')},
+        value: hit, total: calls},
+      {title: '召回率', note: kind !== 'calls' ? '正确命中 / 标注值' : '正确命中 / 应调用', value: hit, total: expected},
     ]),
   ];
 }
@@ -118,33 +94,30 @@ export default defineComponent({
     onRefresh: {type: Function as PropType<() => Promise<void>>, required: true},
   },
   setup(props) {
-    const filter=ref(0), page=ref(1), line=ref(''), loading=ref(false), failed=ref(false);
+    const filter=ref<FilterId>('all'), page=ref(1), line=ref(''), loading=ref(false), failed=ref(false);
     const result=shallowRef<Result>();
-    const baseline = shallowRef<Report>();
+    const baseline = shallowRef<Pick<Report, 'reportId' | 'modelSha256'>>();
     const chosen = ref('');
     const chosenPlan = ref('');
-    const latestReportId = ref('');
+    const pinnedReportId = ref('');
+    const loadedLatestReport = ref('');
+    const catalogRevision = computed(() => props.snapshot.revision);
+    const reportRevision = ref(0);
     const displayedReportId = computed(() => result.value?.status === 'completed' ? result.value.reportId : '');
-    const pinnedReportId = computed(() => displayedReportId.value === latestReportId.value ? '' : displayedReportId.value);
-    const catalog = shallowRef<EvaluationCatalog>();
-    const reportOptions = computed(() => {
-      const reports = new Map(catalog.value?.reports.map(item => [item.reportId, item]));
-      const active = result.value;
-      if (active?.status === 'completed' && !reports.has(active.reportId)) {
-        reports.set(active.reportId, {reportId: active.reportId, name: active.plan?.name ?? '历史评测',
-          model: active.model, rows: active.cases.length});
-      }
-      return Array.from(reports.values(), item => {
-        const latest = item.reportId === latestReportId.value;
-        const rows = `${count.format(item.rows)} 条`;
-        const shortId = item.reportId.slice(0, 8);
-        const label = [item.name, latest ? '最新' : '', item.model, rows, shortId].filter(Boolean).join(' ');
-        return {value: item.reportId, label, name: item.name, latest, model: item.model, rows, shortId};
-      });
+    const reports = usePage<ReportEntry>('评测报告', () => ({kind: 'reports', selected: displayedReportId.value}), undefined, reportRevision);
+    const latestReportId = computed(() => reports.data.value?.latestReportId || loadedLatestReport.value);
+    const showReportPicker = computed(() => {
+      const data = reports.data.value;
+      const shown = data?.selected?.reportId ?? data?.items[0]?.reportId;
+      return !!data && (data.count > 1 || (data.count > 0 && shown !== displayedReportId.value));
     });
-    const showReportPicker = computed(() => reportOptions.value.length > 1 ||
-      (reportOptions.value.length > 0 && !displayedReportId.value));
-    const catalogError = ref('');
+    function reportOption(item: ReportEntry) {
+      const latest = item.reportId === latestReportId.value;
+      const rows = `${count.format(item.rows)} 条`;
+      const shortId = item.reportId.slice(0, 8);
+      const label = [item.name, latest ? '最新' : '', item.model, rows, shortId].filter(Boolean).join(' ');
+      return {value: item.reportId, label, name: item.name, latest, model: item.model, rows, shortId};
+    }
     const confirmation = shallowRef<Confirmation>();
     const editor = shallowRef<Editor>();
     const planEditor = shallowRef<EvaluationPlan>();
@@ -153,58 +126,91 @@ export default defineComponent({
     const actionError = ref('');
     const evaluation = computed(() => props.snapshot.evaluation);
     const running = computed(() => evaluation.value?.status === 'running');
-    const models = computed(() => props.snapshot.assets.filter(asset => asset.kind === 'model' && asset.format === 'gguf' && asset.available));
-    const selected = computed(() => models.value.find(model => model.id === chosen.value));
-    const selectedPlan = computed(() => catalog.value?.plans.find(plan => plan.id === chosenPlan.value));
-    const selectedDataset = computed(() => catalog.value?.datasets.find(dataset => dataset.id === selectedPlan.value?.dataset));
-    const stalePlan = computed(() => !!selectedPlan.value && (!selectedDataset.value ||
+    const plans = usePage<Named<EvaluationPlan>>('评测方案', () => ({kind: 'plans', selected: chosenPlan.value}), undefined, catalogRevision);
+    const selectedPlan = computed(() => {
+      const data = plans.data.value;
+      return data?.selected?.id === chosenPlan.value ? data.selected : data?.items.find(item => item.id === chosenPlan.value);
+    });
+    watch(() => plans.data.value, data => {
+      if (!chosenPlan.value && !plans.query.value) chosenPlan.value = data?.items[0]?.id ?? '';
+    });
+    const models = usePage<Named<Asset>>('评测模型', () => selectedPlan.value && !running.value
+      ? {kind: 'evaluationModels', selected: chosen.value} : undefined, undefined, catalogRevision);
+    const selected = computed(() => {
+      const data = models.data.value;
+      return data?.selected?.id === chosen.value ? data.selected : data?.items.find(item => item.id === chosen.value);
+    });
+    const datasets = usePage<EvaluationDataset>('评测数据集', () => ({kind: 'evaluationDatasets', selected: selectedPlan.value?.dataset}), undefined, catalogRevision);
+    const selectedDataset = computed(() => {
+      const id = selectedPlan.value?.dataset;
+      const data = datasets.data.value;
+      return data?.selected?.id === id ? data?.selected : data?.items.find(item => item.id === id);
+    });
+    const reportDatasetId = computed(() => result.value?.status === 'completed' ? result.value.plan?.dataset : undefined);
+    const reportDataset = usePage<EvaluationDataset>('报告数据集', () => reportDatasetId.value && reportDatasetId.value !== selectedPlan.value?.dataset
+      ? {kind: 'evaluationDatasets', selected: reportDatasetId.value} : undefined, undefined, catalogRevision);
+    const stalePlan = computed(() => !!selectedPlan.value && !!datasets.data.value && (!selectedDataset.value ||
       selectedDataset.value.revision !== selectedPlan.value.datasetRevision || !selectedDataset.value.counts[selectedPlan.value.split]));
-    const options = computed(() => models.value.map(model => ({value: model.id, label: model.name, path: model.path})));
-    const startBlocked = computed(() => props.disabled || pending.value || props.snapshot.busy || running.value || stalePlan.value || !selectedPlan.value);
+    const startBlocked = computed(() => props.disabled || pending.value || props.snapshot.busy || running.value ||
+      stalePlan.value || !selectedPlan.value || !selectedDataset.value);
     const cancelBlocked = computed(() => props.disabled || pending.value || !running.value);
     let request: AbortController | undefined;
-    let catalogRequest: AbortController | undefined;
+    let rowLookup: number | undefined;
 
-    async function loadCatalog() {
-      catalogRequest?.abort();
-      const controller = new AbortController();
-      catalogRequest = controller;
-      const timeout = window.setTimeout(() => controller.abort(), 12000);
-      try {
-        const data = await evaluationGet<EvaluationCatalog>('/api/evaluation-plans', controller.signal);
-        if (catalogRequest !== controller) return;
-        if (![data.plans, data.datasets, data.reports].every(Array.isArray)) throw new ApiError('评测方案列表无效。');
-        catalog.value = data;
-        catalogError.value = '';
-        if (!data.plans.some(plan => plan.id === chosenPlan.value)) chosenPlan.value = data.plans[0]?.id ?? '';
-      } catch {
-        if (catalogRequest === controller) catalogError.value = '无法读取评测方案。';
-      } finally {
-        window.clearTimeout(timeout);
-        if (catalogRequest === controller) catalogRequest = undefined;
-      }
+    function resetRows() {
+      page.value = 1;
+      line.value = '';
+      filter.value = 'all';
     }
 
-    async function load(reportId = pinnedReportId.value, keepSelection = false) {
+    function selectReport(reportId: string) {
+      if (reportId === displayedReportId.value) return;
+      pinnedReportId.value = reportId === latestReportId.value ? '' : reportId;
+      resetRows();
+      void load();
+    }
+
+    function searchRows(value: string) {
+      line.value = value;
+      page.value = 1;
+      window.clearTimeout(rowLookup);
+      request?.abort();
+      request = undefined;
+      loading.value = true;
+      rowLookup = window.setTimeout(() => void load(displayedReportId.value), 160);
+    }
+
+    async function load(reportId = pinnedReportId.value) {
+      window.clearTimeout(rowLookup);
       request?.abort();
       const controller = new AbortController();
       request = controller;
       const timeout = setTimeout(() => controller.abort(), 12000);
       loading.value = true;
       try {
-        const query = reportId ? `?${new URLSearchParams({ report: reportId })}` : '';
-        const report = await evaluationGet<Result>(`/api/selection-report${query}`, controller.signal);
+        const query = new URLSearchParams();
+        if (reportId) query.set('report', reportId);
+        if (baseline.value && baseline.value.reportId !== reportId) query.set('baseline', baseline.value.reportId);
+        if (filter.value !== 'all') query.set('filter', filter.value);
+        if (line.value.trim()) query.set('row', line.value.trim());
+        if (page.value !== 1) query.set('page', String(page.value));
+        const report = await evaluationGet<Result>(`/api/selection-report${query.size ? `?${query}` : ''}`, controller.signal);
         if (request === controller) {
-          if (!reportId) latestReportId.value = report.status === 'completed' ? report.reportId : '';
-          if (keepSelection) return;
-          const previous = result.value;
+          if (report.status === 'completed' && reportId && report.reportId !== reportId)
+            throw new ApiError('评测报告已变化，请刷新后重试。');
+          if (!reportId) {
+            loadedLatestReport.value = report.status === 'completed' ? report.reportId : '';
+            if (report.status === 'completed' && displayedReportId.value && displayedReportId.value !== report.reportId &&
+                (query.has('filter') || query.has('row') || query.has('page'))) {
+              resetRows();
+              void load(report.reportId);
+              return;
+            }
+          }
           result.value = report;
           failed.value = false;
-          if (previous?.status !== 'completed' || report.status !== 'completed' || previous.reportId !== report.reportId) {
-            page.value = 1;
-            line.value = '';
-            filter.value = 0;
-          }
+          if (report.status === 'completed') page.value = report.page;
+          else resetRows();
         }
       } catch {
         if (request === controller) failed.value = true;
@@ -216,23 +222,18 @@ export default defineComponent({
         }
       }
     }
-    onMounted(() => { void loadCatalog(); void load(); });
+    onMounted(() => { void load(); });
     onBeforeUnmount(() => {
+      window.clearTimeout(rowLookup);
       const controller = request;
       request = undefined;
       controller?.abort();
-      const catalogController = catalogRequest;
-      catalogRequest = undefined;
-      catalogController?.abort();
     });
     watch([() => evaluation.value?.status, () => evaluation.value?.revision], ([status]) => {
       if (status === 'completed') {
-        void loadCatalog();
-        void load('', !!pinnedReportId.value);
+        if (!pinnedReportId.value) void load();
+        else reportRevision.value++;
       }
-    });
-    watch(() => props.snapshot.datasets?.map(dataset => `${dataset.id}:${dataset.revision}:${dataset.archived}`).join(','), () => {
-      void loadCatalog();
     });
 
     function openPlan(event: Event, initial: EvaluationPlan) {
@@ -243,12 +244,10 @@ export default defineComponent({
 
     async function savePlan(plan: EvaluationPlan): Promise<EvaluationPlan> {
       const updated: EvaluationPlan = await action(props.snapshot, 'evaluation/save', { plan, confirmed: true });
-      if (catalog.value) {
-        const plans = catalog.value.plans.filter(item => item.id !== updated.id);
-        catalog.value = { ...catalog.value, plans: [updated, ...plans] };
-      }
+      const sameSelection = chosenPlan.value === updated.id && plans.page.value === 1 && !plans.query.value;
       chosenPlan.value = updated.id;
-      void loadCatalog();
+      plans.reset();
+      if (sameSelection) plans.reload();
       return updated;
     }
 
@@ -256,11 +255,8 @@ export default defineComponent({
       return action(props.snapshot, 'evaluation/preview', { plan, row, ...(trial === undefined ? {} : {trial}) });
     }
 
-    function applyReview(reportId: string, row: number, review: Review) {
-      const report = result.value;
-      if (report?.status !== 'completed' || report.reportId !== reportId) return;
-      result.value = { ...report, cases: report.cases.map((item, index) => index === row - 1 ? { ...item, passed: review.passed } : item) };
-      void load();
+    async function applyReview(reportId: string) {
+      if (displayedReportId.value === reportId) await load(reportId);
     }
 
     function confirmStart() {
@@ -308,13 +304,11 @@ export default defineComponent({
     }
 
     function createPlan(event: Event) {
-      const datasets = catalog.value?.datasets;
-      const dataset = datasets?.find(item => Object.values(item.counts).some(total => total > 0)) ?? datasets?.[0];
-      openPlan(event, defaultPlan(dataset));
+      openPlan(event, defaultPlan(datasets.data.value?.defaultDataset ?? undefined));
     }
 
     function plansView() {
-      const data = catalog.value;
+      const data = plans.data.value;
       const plan = selectedPlan.value;
       const dataset = selectedDataset.value;
       return <section class="panel stack">
@@ -322,13 +316,15 @@ export default defineComponent({
           <h3>评测方案</h3>
           {plan && <FButton variant="secondary" disabled={props.disabled} onClick={event => openPlan(event, plan)}>编辑方案</FButton>}
         </div>
-        {catalogError.value && <FAlert tone="danger" v-slots={{actions: () =>
-          <FButton variant="secondary" onClick={loadCatalog}>重试</FButton>}}>{catalogError.value}</FAlert>}
-        {data?.plans.length ? <CatalogSelect label="已保存的方案" srOnlyLabel name="evaluationPlan" modelValue={chosenPlan.value}
-          options={data.plans.map(item => {
+        {plans.error.value && <FAlert tone="danger" v-slots={{actions: () =>
+          <FButton variant="secondary" onClick={plans.reload}>重试</FButton>}}>{plans.error.value}</FAlert>}
+        {datasets.error.value && <FAlert tone="danger" v-slots={{actions: () =>
+          <FButton variant="secondary" onClick={datasets.reload}>重试</FButton>}}>{datasets.error.value}</FAlert>}
+        {data?.count ? <CatalogSelect label="已保存的方案" srOnlyLabel name="evaluationPlan" modelValue={chosenPlan.value}
+          list={plans} format={(item: Named<EvaluationPlan>) => {
             const detail = `第 ${item.revision} 版`;
-            return {value: item.id, label: `${item.name} ${detail}`, title: item.name, detail};
-          })} v-slots={{option: optionFacts, value: optionFacts}}
+            return {value: item.id, label: `${item.name} ${detail}`, title: item.name, detail, duplicateName: item.duplicateName};
+          }} v-slots={{option: optionFacts, value: optionFacts}}
           onUpdate:modelValue={value => { chosenPlan.value = value; }}/> : data && <p>还没有保存的方案。</p>}
         {plan && <p class="muted inline-facts"><span>{dataset?.name ?? '数据集不可用'}</span>
           <span>{dataset && !stalePlan.value &&
@@ -355,16 +351,19 @@ export default defineComponent({
               `已处理 ${count.format(current.processed)}${current.total ? ` / ${count.format(current.total)}` : ''} 条输入`}</p>
             {current.message && <p class="muted">{current.message}</p>}
           </div> :
-          !selectedPlan.value ? null : models.value.length ?
+          !selectedPlan.value ? null : models.data.value?.count ?
             <div class="row evaluation-picker">
               <div class="grow"><CatalogSelect name="evaluationModel" label="评测模型" placeholder="选择已登记的 GGUF 模型…"
-                options={options.value} modelValue={selected.value?.id ?? ''} disabled={props.disabled || pending.value || props.snapshot.busy}
+                list={models} format={(item: Named<Asset>) => ({value: item.id, label: item.name, path: item.path, duplicateName: item.duplicateName})}
+                modelValue={selected.value?.id ?? ''} disabled={props.disabled || pending.value || props.snapshot.busy}
                 onUpdate:modelValue={value => { chosen.value = value; }}
                 v-slots={{option: ({option}: {option: ModelOption}) =>
                   <div class="resource-option"><div>{option.label}</div><small class="resource-path" translate="no">{option.path}</small></div>}}/></div>
               <FButton variant="primary" disabled={startBlocked.value || !selected.value} onClick={confirmStart}>开始评测</FButton>
             </div> :
-            <p>请先前往<a href="/?page=models">模型</a>，登记可用的 GGUF 文件。</p>}
+            models.error.value ? <FAlert tone="danger" v-slots={{actions: () =>
+              <FButton variant="secondary" onClick={models.reload}>重试</FButton>}}>{models.error.value}</FAlert> :
+              models.data.value && <p>请先前往<a href="/?page=models">模型</a>，登记可用的 GGUF 文件。</p>}
         {!running.value && props.snapshot.busy && <p class="muted" role="status">等待当前任务结束后再开始评测。</p>}
         {label && current?.status !== 'running' && <FAlert aria-live="polite" tone={current?.status === 'failed' ? 'danger' : current?.status === 'completed' ? 'success' : 'warning'}>
           <div class="inline-facts"><strong>{label}</strong>{current?.model && <span translate="no">{current.model}</span>}</div>
@@ -402,58 +401,25 @@ export default defineComponent({
         </div>
       </FDialog>;
     }
-    const summary = computed(() => {
+    function reportView() {
       const report = result.value;
       if (report?.status !== 'completed') return null;
-      const rows=report.cases;
-      const plan = report.plan;
+      const {rows, plan, summary, cases} = report;
+      const {passed, automaticPassed, overridden, differentVerdict} = summary;
       const comparison: Comparison = plan ? rules[plan.judge.kind].comparison : 'archive';
       const base = baseline.value;
-      const canCompare = !!base || (!!plan && showReportPicker.value);
-      const passed = rows.filter(row => row.passed).length;
-      const automatic = rows.filter(row => row.automaticPassed).length;
-      const overridden = rows.filter(row => row.passed !== row.automaticPassed).length;
-      const differentVerdict = overridden > 0 || rows.some(row => !row.automaticPassed && row.matched);
       const pinned = base?.reportId === report.reportId;
-      const issue = base && !pinned ? comparisonIssue(base, report) : '';
-      const rowFilters = comparison === 'text' ? filters.slice(0, 2)
-        : [...filters];
-      const metrics = scores(rows, comparison);
-      const reference = base && !pinned && !issue ? scores(base.cases, comparison) : [];
-      if (base && reference.length) {
-        rowFilters.push(
-          {name: '新增匹配', alwaysVisible: true, match: (row, i) => row.matched && !base.cases[i].matched},
-          {name: '不再匹配', alwaysVisible: true, match: (row, i) => !row.matched && base.cases[i].matched},
-        );
-      }
-      const counts = rowFilters.map(({match}) => rows.reduce((total, row, i) => total + Number(match(row, i)), 0));
-      return {report, rows, plan, comparison, base, canCompare, passed, automatic, overridden, differentVerdict,
-        pinned, issue, rowFilters, metrics, reference, counts};
-    });
-
-    const matchingRows = computed(() => {
-      const data = summary.value;
-      if (!data) return [];
-      const active = data.rowFilters[filter.value] ?? data.rowFilters[0];
-      const indices: number[] = [];
-      data.rows.forEach((row, i) => { if (active.match(row, i)) indices.push(i); });
-      return indices;
-    });
-
-    function reportView() {
-      if (!summary.value) return null;
-      const {report, rows, plan, comparison, base, canCompare, passed, automatic, overridden, differentVerdict,
-        pinned, issue, rowFilters, metrics, reference, counts} = summary.value;
-      const datasetName = catalog.value?.datasets.find(item => item.id === plan?.dataset)?.name;
+      const canCompare = !!base || (!!plan && showReportPicker.value);
+      const issue = base && !pinned && report.comparison?.issue;
+      const metrics = scores(summary, rows, comparison);
+      const reference = base && !pinned && report.comparison?.summary ? scores(report.comparison.summary, rows, comparison) : [];
+      const reportedDataset = reportDataset.data.value?.selected;
+      const datasetName = plan?.dataset === selectedDataset.value?.id ? selectedDataset.value?.name :
+        plan?.dataset === reportedDataset?.id ? reportedDataset?.name : undefined;
       const policy = report.plan ? report.plan.judge : report.archiveRules;
       const parameters = report.historicalJudge ?? (policy && effectiveJudge(policy).parameters);
       const python = plan?.judge.kind === 'python' ? plan.judge : undefined;
-      const activeFilter = rowFilters[filter.value] ?? rowFilters[0];
       const query = line.value.trim();
-      const number = /^\d+$/.test(query) ? Number(query) : 0;
-      const entries = query ? (number > 0 && number <= rows.length ? [number - 1] : []) : matchingRows.value;
-      const pages = Math.max(1, Math.ceil(entries.length / pageSize));
-      const currentPage = Math.min(page.value, pages);
       const valueLabel = comparison === 'text' ? '匹配 / 标注' : '命中 / 标注';
       return <>
         <section class="panel stack">
@@ -463,14 +429,13 @@ export default defineComponent({
                 {base && !pinned && <span>基准 {base.modelSha256.slice(0,12)}（报告 {base.reportId.slice(0,8)}）</span>}</span>}
             </div>
             {canCompare && <FButton size="sm" variant="secondary" disabled={loading.value} onClick={() => {
-              baseline.value = base ? undefined : report;
-              filter.value = 0;
-              line.value = '';
-              page.value = 1;
+              baseline.value = base ? undefined : {reportId: report.reportId, modelSha256: report.modelSha256};
+              resetRows();
+              void load(report.reportId);
             }}>{base ? '取消对比' : '设为基准'}</FButton>}
           </div>
-          {differentVerdict && <p role="status" class="inline-facts"><span>按规则通过 {count.format(automatic)} / {count.format(rows.length)}</span>
-            {overridden > 0 && <span>人工改判 {count.format(overridden)} 条，最终通过 {count.format(passed)} / {count.format(rows.length)}</span>}</p>}
+          {differentVerdict && <p role="status" class="inline-facts"><span>按规则通过 {count.format(automaticPassed)} / {count.format(rows)}</span>
+            {overridden > 0 && <span>人工改判 {count.format(overridden)} 条，最终通过 {count.format(passed)} / {count.format(rows)}</span>}</p>}
           {pinned && <p role="status">已设为基准。请在上方切换到另一份报告。</p>}
           {issue && <FAlert tone="warning">{issue}</FAlert>}
           <div class="score-row">{metrics.map(({title,note,value,total}) => {
@@ -511,24 +476,31 @@ export default defineComponent({
             </div>
           </TrainerDisclosure>
         </section>
-        <section class="panel stack">
+        <section class="panel stack" aria-busy={loading.value}>
           <div class="section-head"><h3 id="evaluation-rows" tabindex={-1}>逐行复核</h3>
-            <FInput aria-label="按行号查找" name="evaluationRow" type="search" inputmode="numeric" placeholder="按行号查找…" modelValue={line.value} onUpdate:modelValue={v=>{line.value=v;page.value=1;}}/>
+            <FInput aria-label="按行号查找" name="evaluationRow" type="search" inputmode="numeric" placeholder="按行号查找…" modelValue={line.value} onUpdate:modelValue={searchRows}/>
           </div>
-          <div class="row">{rowFilters.map(({name, alwaysVisible}, index) => {
-            const matches = counts[index];
-            if (!alwaysVisible && !matches && activeFilter !== rowFilters[index]) return null;
-            const active = !query && activeFilter === rowFilters[index];
-            return <FButton key={name} size="sm" aria-pressed={active} variant={active ? 'primary' : 'secondary'}
-              onClick={() => { filter.value = index; line.value = ''; page.value = 1; }}><span>{name}</span>{' '}<span class="fact-count">{count.format(matches)}</span></FButton>;
+          <div class="row">{(Object.keys(filters) as FilterId[]).map(id => {
+            if ((!base || pinned) && (id === 'gained' || id === 'lost')) return null;
+            const matches = report.filters[id];
+            if (matches === undefined || (!alwaysVisible.has(id) && !matches && filter.value !== id)) return null;
+            const active = !query && filter.value === id;
+            return <FButton key={id} size="sm" aria-pressed={active} variant={active ? 'primary' : 'secondary'}
+              onClick={() => {
+                filter.value = id;
+                line.value = '';
+                page.value = 1;
+                void load(report.reportId);
+              }}><span>{filters[id]}</span>{' '}<span class="fact-count">{count.format(matches)}</span></FButton>;
           })}</div>
-          <RecordPager label="评测明细" page={currentPage} size={pageSize} total={entries.length} onPage={value => {page.value=value;}}/>
-          {entries.length===0?<p role="status">{query?'请输入 1 至 '+rows.length+' 的行号。':'没有符合条件的样本。'}</p>:
+          <RecordPager label="评测明细" page={report.page} size={report.size} total={report.total}
+            onPage={value => { page.value = value; void load(report.reportId); }}/>
+          {cases.length === 0 ? !loading.value && !failed.value &&
+            <p role="status">{query ? '请输入 1 至 '+rows+' 的行号。' : '没有符合条件的样本。'}</p> :
             <div class="table-scroll" tabindex={0} role="region" aria-label="评测明细表格"><table class="evaluation-table" role="table" aria-label="评测明细">
               <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">行号</th><th role="columnheader" scope="col">{valueLabel}</th>
                 <th role="columnheader" scope="col">判定</th><th role="columnheader" scope="col">操作</th></tr></thead>
-              <tbody role="rowgroup">{entries.slice((currentPage-1)*pageSize,currentPage*pageSize).map(index=>{
-                const row = {...rows[index], number: index + 1};
+              <tbody role="rowgroup">{cases.map(row => {
                 const notes = comparison === 'text'
                   ? [row.invalid && '输出格式无效', !row.completed && '未正常结束'].filter(note => typeof note === 'string')
                   : selectionNotes(row);
@@ -542,7 +514,7 @@ export default defineComponent({
                     {notes.length > 0 && <div class="muted inline-facts">{notes.map(note => <span key={note}>{note}</span>)}</div>}
                     {row.matched && !row.automaticPassed && <div>匹配但未满足通过条件</div>}
                     {row.passed !== row.automaticPassed && <div>人工改判</div>}</td>
-                  <td role="cell"><FButton size="sm" variant="secondary" aria-label={`复核第 ${row.number} 行`}
+                  <td role="cell"><FButton size="sm" variant="secondary" disabled={loading.value} aria-label={`复核第 ${row.number} 行`}
                     onClick={event => {
                       opener.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
                       editor.value = {kind: 'row', reportId: report.reportId, row: row.number, counts: row, notes: notes.join('，'), comparison};
@@ -556,20 +528,22 @@ export default defineComponent({
     return ()=><>
       <div class="section-head page-head">
         <h2>模型评测</h2>
-        <FButton disabled={props.disabled || !catalog.value} onClick={createPlan}>新建方案</FButton>
+        <FButton disabled={props.disabled || !plans.data.value || !datasets.data.value} onClick={createPlan}>新建方案</FButton>
       </div>
       {plansView()}
       {operationsView()}
       <div class="section-head">
         <h3>评测报告</h3>
-        <FButton variant="secondary" size="sm" disabled={loading.value} onClick={() => { void loadCatalog(); void load(); }}>刷新报告</FButton>
+        <FButton variant="secondary" size="sm" disabled={loading.value} onClick={() => { reports.reload(); void load(); }}>刷新报告</FButton>
       </div>
+      {reports.error.value && <FAlert tone="danger" v-slots={{actions: () =>
+        <FButton variant="secondary" onClick={reports.reload}>重试</FButton>}}>{reports.error.value}</FAlert>}
       {showReportPicker.value &&
         <CatalogSelect label="查看报告" srOnlyLabel name="evaluationReport" modelValue={displayedReportId.value}
-          disabled={loading.value} options={reportOptions.value}
+          disabled={loading.value} list={reports} format={reportOption}
           v-slots={{value: ({option}: {option: ReportOption}) => reportLabel(option, true),
             option: ({option}: {option: ReportOption}) => reportLabel(option, false)}}
-          onUpdate:modelValue={value => { void load(value === latestReportId.value ? '' : value); }}/>}
+          onUpdate:modelValue={selectReport}/>}
       {loading.value && <FSpinner aria-label="加载评测"/>}
       {failed.value && <FAlert tone="danger" aria-live="polite">{result.value?'刷新失败，仍显示上次的报告。':'无法读取评测报告，请重试。'}</FAlert>}
       {result.value?.status==='completed' && reportView()}
@@ -579,7 +553,10 @@ export default defineComponent({
       {confirmation.value && confirmationView(confirmation.value)}
       {editor.value && <EvaluationReview editor={editor.value} opener={opener.value} snapshot={props.snapshot} disabled={props.disabled}
         onClose={() => { editor.value = undefined; }} onReviewSaved={applyReview}/>}
-      {planEditor.value && <EvaluationPlanEditor initial={planEditor.value} datasets={catalog.value?.datasets ?? []} disabled={props.disabled}
+      {planEditor.value && <EvaluationPlanEditor initial={planEditor.value}
+        initialDataset={selectedDataset.value?.id === planEditor.value.dataset ? selectedDataset.value :
+          datasets.data.value?.defaultDataset?.id === planEditor.value.dataset ? datasets.data.value.defaultDataset : undefined}
+        revision={props.snapshot.revision} disabled={props.disabled}
         opener={opener.value} onClose={() => { planEditor.value = undefined; }} onSave={savePlan} onPreview={previewPlan}/>}
     </>;
   }

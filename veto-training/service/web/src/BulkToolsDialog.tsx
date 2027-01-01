@@ -1,12 +1,26 @@
-import CatalogSelect from './CatalogSelect';
+import CatalogSelect, {type Choice} from './CatalogSelect';
 import {FAlert, FButton, FDialog, FInput, FProgress} from '@focess/ui';
 import {computed, defineComponent, onUnmounted, ref, watch} from 'vue';
 import {action, type Snapshot} from './api';
+import type {PageQuery, RecordPage} from './browse';
 import type {Sample} from './SampleRecord';
 import {optionFacts} from './optionFacts';
 
-type Group = {signature: string; function: Sample; count: number};
-type Job = {id: string; status: string; processed: number; total: number; updated: number; error?: string};
+export type ToolGroup = {signature: string; function: Sample; count: number};
+type Job = {id: string; resultSignature?: string; status: string; processed: number; total: number; updated: number; error?: string};
+export type ToolGroupPage = RecordPage<ToolGroup> & {referenceCount: number; activeJob: Job | null; revision: number};
+
+export function loadToolGroups(snapshot: Snapshot, request: PageQuery, signal: AbortSignal): Promise<ToolGroupPage> {
+  const {owner, page, q, selected} = request;
+  return action(snapshot, `datasets/${owner}/tool_groups`, {page, q, selected}, signal);
+}
+
+function groupChoice(group: ToolGroup): Choice & {title: string; detail: string} {
+  const title = String(group.function.name);
+  const detail = `${group.count.toLocaleString('zh-CN')} 条引用`;
+  return {value: group.signature, label: `${title} ${detail}`, title, detail};
+}
+
 type Props = {
   snapshot: Snapshot;
   datasetId: string;
@@ -22,27 +36,42 @@ export default defineComponent((props: Props) => {
   onUnmounted(() => {
     if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
   });
-  const groups = ref<Group[]>([]);
+  const groupCount = ref(0);
+  const groupSource = computed(() => ({kind: 'tool-groups', owner: props.datasetId}));
   const signature = ref('');
   const fn = ref<Sample>({});
   const parameters = ref('{}');
   const job = ref<Job>();
   const pending = ref(false);
+  const choosing = ref(false);
   const error = ref('');
   const saved = ref(false);
   const running = computed(() => job.value?.status === 'running');
   const blocked = computed(() => props.disabled || pending.value || running.value);
+  const editable = computed(() => !blocked.value && !choosing.value && (props.create || !!signature.value));
   let completed = '';
 
-  watch(() => [props.datasetId, props.create] as const, async ([datasetId, create], _, onCleanup) => {
-    let active = true;
-    onCleanup(() => { active = false; });
+  function setGroup(group: ToolGroup) {
+    signature.value = group.signature;
+    fn.value = group.function;
+    parameters.value = JSON.stringify(group.function.parameters ?? {}, null, 2);
+  }
+
+  async function loadChoices(request: PageQuery, signal: AbortSignal): Promise<RecordPage<Choice>> {
+    const page = await loadToolGroups(props.snapshot, request, signal);
+    return {items: page.items.map(groupChoice), selected: page.selected ? groupChoice(page.selected) : null,
+      selectedPage: page.selectedPage, count: page.count, total: page.total, page: page.page, size: page.size};
+  }
+
+  watch(() => [props.datasetId, props.create] as const, async ([, create], _, onCleanup) => {
+    const request = new AbortController();
+    onCleanup(() => request.abort());
     error.value = '';
     saved.value = false;
     job.value = undefined;
     if (create) {
       const schema = {type: 'object', properties: {}, additionalProperties: false};
-      groups.value = [];
+      groupCount.value = 0;
       signature.value = 'new';
       fn.value = {name: '', description: '', parameters: schema};
       parameters.value = JSON.stringify(schema, null, 2);
@@ -51,29 +80,49 @@ export default defineComponent((props: Props) => {
 
     pending.value = true;
     try {
-      const result = await action(props.snapshot, `datasets/${datasetId}/tool_groups`);
-      if (!active) return;
-      groups.value = result.groups;
-      signature.value = result.activeJob?.signature || result.groups[0]?.signature || '';
-      job.value = result.activeJob;
+      const result = await loadToolGroups(props.snapshot, groupSource.value, request.signal);
+      if (request.signal.aborted) return;
+      groupCount.value = result.count;
+      const first = result.selected ?? result.items[0];
+      if (first) setGroup(first);
+      job.value = result.activeJob ?? undefined;
     } catch (cause) {
-      if (active) error.value = (cause as Error).message;
+      if (!request.signal.aborted) error.value = (cause as Error).message;
     } finally {
-      if (active) pending.value = false;
+      if (!request.signal.aborted) pending.value = false;
     }
   }, {immediate: true});
 
-  watch([signature, groups], () => {
-    const group = groups.value.find(item => item.signature === signature.value);
-    if (group) {
-      fn.value = group.function;
-      parameters.value = JSON.stringify(group.function.parameters ?? {}, null, 2);
+  let choiceRequest: AbortController | undefined;
+  onUnmounted(() => choiceRequest?.abort());
+
+  async function chooseGroup(selected: string) {
+    if (!selected || blocked.value) return;
+    choiceRequest?.abort();
+    if (selected === signature.value) {
+      choosing.value = false;
+      return;
     }
-  });
+    const request = new AbortController();
+    choiceRequest = request;
+    error.value = '';
+    choosing.value = true;
+    try {
+      const result = await loadToolGroups(props.snapshot, {...groupSource.value, selected}, request.signal);
+      if (request.signal.aborted) return;
+      if (!result.selected) throw new Error('工具定义已变化，请重新选择。');
+      setGroup(result.selected);
+    } catch (cause) {
+      if (!request.signal.aborted) error.value = (cause as Error).message;
+    } finally {
+      if (!request.signal.aborted) choosing.value = false;
+    }
+  }
 
   async function finish(next: Job) {
     if (next.status === 'completed' && completed !== next.id) {
       completed = next.id;
+      if (next.resultSignature) signature.value = next.resultSignature;
       await props.onComplete();
     }
   }
@@ -85,8 +134,8 @@ export default defineComponent((props: Props) => {
       try {
         const next = await action(props.snapshot, `datasets/${props.datasetId}/bulk_status`, {job: current.id});
         if (active) {
-          job.value = next;
           await finish(next);
+          if (active) job.value = next;
         }
       } catch (cause) {
         if (active) error.value = (cause as Error).message;
@@ -99,7 +148,7 @@ export default defineComponent((props: Props) => {
   });
 
   async function start() {
-    if (blocked.value) return;
+    if (!editable.value) return;
     pending.value = true;
     error.value = '';
     try {
@@ -126,7 +175,7 @@ export default defineComponent((props: Props) => {
 
   return () => (
     <FDialog
-      title={props.create ? '新建工具定义' : groups.value.length === 1 ? '编辑共享工具定义' : '编辑工具定义'}
+      title={props.create ? '新建工具定义' : groupCount.value === 1 ? '编辑共享工具定义' : '编辑工具定义'}
       closeLabel="关闭窗口"
       modelValue={true}
       onUpdate:modelValue={open => { if (!open) props.onClose(); }}
@@ -136,7 +185,7 @@ export default defineComponent((props: Props) => {
           <FButton
             variant="primary"
             loading={pending.value}
-            disabled={blocked.value || (!props.create && !signature.value) || !String(fn.value.name || '').trim()}
+            disabled={!editable.value || !String(fn.value.name || '').trim()}
             onClick={() => void start()}
           >{props.create ? '添加定义' : '保存定义'}</FButton>
         </>,
@@ -147,17 +196,14 @@ export default defineComponent((props: Props) => {
         {saved.value && <FAlert tone="success">已添加工具定义，现在可以在样本中引用。</FAlert>}
         {job.value?.status === 'completed' && <FAlert tone="success">已更新 {job.value.updated} 个工具定义。</FAlert>}
         {job.value?.status === 'failed' && <FAlert tone="danger">{job.value.error || '批量更新失败'}</FAlert>}
-        {!props.create && groups.value.length > 1 && <CatalogSelect
+        {!props.create && groupCount.value > 1 && <CatalogSelect
           label="相同定义分组"
           modelValue={signature.value}
-          options={groups.value.map(group => {
-            const title = String(group.function.name);
-            const detail = `${group.count.toLocaleString('zh-CN')} 个定义`;
-            return {value: group.signature, label: `${title} ${detail}`, title, detail};
-          })}
+          source={groupSource.value}
+          loader={loadChoices}
           v-slots={{option: optionFacts, value: optionFacts}}
           disabled={blocked.value}
-          onUpdate:modelValue={value => { signature.value = value; }}
+          onUpdate:modelValue={value => void chooseGroup(value)}
         />}
         <FInput
           label="工具名称"
@@ -171,7 +217,7 @@ export default defineComponent((props: Props) => {
           type="textarea"
           rows={2}
           modelValue={String(fn.value.description ?? '')}
-          disabled={blocked.value}
+          disabled={!editable.value}
           onUpdate:modelValue={description => { fn.value = {...fn.value, description}; }}
         />
         <FInput
@@ -184,7 +230,7 @@ export default defineComponent((props: Props) => {
           maxRows={16}
           spellcheck={false}
           modelValue={parameters.value}
-          disabled={blocked.value}
+          disabled={!editable.value}
           onUpdate:modelValue={value => { parameters.value = value; }}
         />
         {job.value && <div role="status">

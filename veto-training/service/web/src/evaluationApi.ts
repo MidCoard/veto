@@ -29,10 +29,6 @@ export type EvaluationDataset = {
   id: string; name: string; revision: number; format: 'instruction' | 'native_tools';
   counts: Record<Split, number>;
 };
-export type EvaluationCatalog = {
-  plans: EvaluationPlan[]; datasets: EvaluationDataset[];
-  reports: { reportId: string; model: string; name: string; rows: number }[];
-};
 export type NativeMessage = { role?: string; content?: unknown; [key: string]: unknown };
 export type ReferenceOutput = {
   targetMessages: NativeMessage[] | null;

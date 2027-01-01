@@ -27,6 +27,11 @@ class Downloads:
         temp.write_text(json.dumps(self.rows, ensure_ascii=False), encoding='utf-8')
         replace_with_retry(temp, self.path)
 
+    def active(self):
+        with self.lock:
+            return next((dict(row) for row in self.rows
+                         if row["status"] in ("downloading", "discovering")), None)
+
     def snapshot(self):
         with self.lock:
             return [dict(row) for row in self.rows if not row.get('archived')
