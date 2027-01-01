@@ -162,4 +162,6 @@ The frozen locator sees the native `import_credential` function with required `s
 
 The frozen system-instruction candidate used the numbered four-field dataset and a saved evaluation plan. For reproduction, use the system message from that plan revision, including its final instruction about untrusted source data. The user message contains only numbered source, with no field hints.
 
-To evaluate the frozen selector, use the renderer and tools from its saved plan revision. Import [the editable selection judge](../config/selection-judge.py) for a plan that scores exact source ranges. Verify model behavior on a separate held-out evaluation.
+Run `python -B veto-secret-protection/training/prepare_full_selections.py <new-directory>` on the verified source corpus. Use `--split test` to prepare just the holdout. The converter applies the plugin prompt and line numbering once. Each split has the same tool definition, selection arguments, linked receipts and final stop. Import the files into one native-tool dataset under their respective splits. Training consumes only train and validation.
+
+In the evaluation editor choose the test split, leave the system override empty, keep `{{input}}`, disable numbering, set rendering rules to `{}` and select dataset tools. Upload [the Python judge](../config/selection-judge.py) and use `cred_` for simulated receipts. The judge removes exactly one sequential line prefix and resolves both annotated and predicted calls against the same text. No target or receipt goes into the initial request.

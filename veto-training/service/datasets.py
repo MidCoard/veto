@@ -864,10 +864,10 @@ class Datasets:
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 32_000:
             raise ValueError("请填写追加的系统指令，最多 32,000 字。")
         prefix, suffix = template.split("{{input}}")
-        counts = {"train": 0, "validation": 0}
-        files = [item for item in meta["files"].values() if item["enabled"] and item["split"] in counts]
+        counts = dict.fromkeys(SPLITS, 0)
+        files = [item for item in meta["files"].values() if item["enabled"]]
         if not files:
-            raise ValueError("没有启用的训练或验证文件。")
+            raise ValueError("没有已启用的文件。")
         name = payload.get("name")
         if not preview:
             if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
@@ -913,7 +913,7 @@ class Datasets:
                 shard_bytes = sum(entry["bytes"] for entry in shards.values())
                 total += shard_bytes
                 if total > MAX_BYTES:
-                    raise ValueError("训练副本超过 300 MB。")
+                    raise ValueError("数据集副本超过 300 MB。")
                 if not preview:
                     self.reserve(shard_bytes)
                 for key, entry in shards.items():

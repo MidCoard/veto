@@ -315,7 +315,7 @@ def verdict(row, judge):
 
 
 def reference_output(plan, evidence):
-    """Render reference outputs for display and training. Never include them in inference."""
+    """Render reference outputs for preview. Never include them in inference."""
     judge = plan["judge"]
     return python_judge.reference(judge, evidence) if judge["kind"] == "python" else {}
 

@@ -253,7 +253,7 @@ class DatasetTests(unittest.TestCase):
         for label in ("orders", "arbitrary"):
             source = self.store.create(label, "native_tools")
             for revision, split in enumerate(("train", "validation", "test", "train")):
-                content = f"begin\n{text}\n--- END ---" if revision < 2 else "unmatched"
+                content = f"begin\n{text}\n--- END ---" if revision < 3 else "unmatched"
                 row = {"id": str(revision), "assistant_loss": "all", "messages": [
                     {"role": "system", "content": "trusted"},
                     {"role": "user", "content": content},
@@ -276,12 +276,12 @@ class DatasetTests(unittest.TestCase):
                 self.store.mutate(source, "derive", args)
             args["datasetRevision"] = 5
             preview = self.store.mutate(source, "derive_preview", args)
-            self.assertEqual(dict(system="trusted\ninspect", user=text, counts=dict(train=1, validation=1)), preview)
+            self.assertEqual(dict(system="trusted\ninspect", user=text, counts=dict(train=1, validation=1, test=1)), preview)
             self.assertEqual(len(initial), len(self.all_datasets(self.store)))
             derived = self.store.mutate(source, "derive", args)
             old = self.store.export(source, args)
             new = self.store.export(derived["id"], dict(datasetRevision=derived["revision"]))
-            self.assertEqual({"train", "validation"}, set(new))
+            self.assertEqual({"train", "validation", "test"}, set(new))
             for split, file in new.items():
                 original = json.loads(Path(old[split]).read_bytes())
                 self.assertEqual(f"begin\n{text}\n--- END ---", original["messages"][1]["content"])

@@ -5,7 +5,7 @@ import { action, ApiError, type Snapshot } from './api';
 
 const inputSlot = '{{input}}';
 type Configuration = { datasetRevision: number; name: string; template: string; instruction: string };
-type Preview = { system: string; user: string; counts: { train: number; validation: number } };
+type Preview = { system: string; user: string; counts: { train: number; validation: number; test: number } };
 type Field = 'name' | 'template' | 'instruction';
 
 export default defineComponent({
@@ -123,7 +123,7 @@ export default defineComponent({
 
     return () => {
       const sample = preview.value?.sample;
-      return <FDialog modelValue title="创建训练副本" closeLabel="关闭窗口" dismissible={!request.value} class="dataset-dialog dataset-dialog-wide"
+      return <FDialog modelValue title="创建数据集副本" closeLabel="关闭窗口" dismissible={!request.value} class="dataset-dialog dataset-dialog-wide"
         {...{onCancel: (event: Event) => { event.preventDefault(); dismiss(); }}}
         onUpdate:modelValue={open => { if (!open) dismiss(); }}
         v-slots={{actions: () => discard.value ? <>
@@ -135,7 +135,7 @@ export default defineComponent({
           <FButton disabled={blocked.value || !confirmed.value} loading={request.value === 'create'} onClick={createCopy}>创建副本</FButton>
         </>}}>
         {discard.value ? <FAlert tone="warning">放弃未保存的修改？</FAlert> : <div class="stack">
-          <p>从 <strong translate="no">{props.datasetName}</strong> 复制已启用的训练和验证文件。更改只应用到新副本。</p>
+          <p>从 <strong translate="no">{props.datasetName}</strong> 复制全部已启用的文件，保留训练、验证和测试划分。</p>
           {props.revision === undefined && <FAlert tone="warning">源数据集已不可用。</FAlert>}
           <FInput id={`${id}-name`} name="derivedDatasetName" label="副本名称" maxlength={80} autocomplete="off"
             modelValue={name.value} error={fieldErrors.value.name} disabled={blocked.value} onUpdate:modelValue={value => edit('name', value)}/>
@@ -147,7 +147,7 @@ export default defineComponent({
             maxlength={32000} autocomplete="off" spellcheck={false} modelValue={instruction.value} error={fieldErrors.value.instruction}
             disabled={blocked.value} onUpdate:modelValue={value => edit('instruction', value)}/>
           {requestError.value && <FAlert tone="danger" aria-live="polite">{requestError.value}</FAlert>}
-          {confirmed.value && sample && <section class="stack" aria-label="训练副本预览">
+          {confirmed.value && sample && <section class="stack" aria-label="数据集副本预览">
             <h3>首条派生样本</h3>
             <p role="status" class="inline-facts"><SampleCounts {...sample.counts}/></p>
             <div><h4>系统消息</h4><pre class="sample-json sample-raw" role="region" aria-label="系统消息" translate="no">{sample.system}</pre></div>

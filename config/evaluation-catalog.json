@@ -3,6 +3,7 @@
     {
       "id": "reference-spans",
       "name": "Secret · 独立测试集",
+      "archived": true,
       "revision": 1,
       "format": "native_tools",
       "split": "test",

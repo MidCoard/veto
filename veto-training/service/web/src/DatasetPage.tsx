@@ -494,7 +494,7 @@ export default defineComponent((props: Props) => {
                 disabled={blocked.value || !browse} onClick={event => {
                   deriveSource.value = {id: current.id, name: current.name,
                     trigger: event.currentTarget instanceof HTMLElement ? event.currentTarget : null};
-                }}>创建训练副本</FButton>}
+                }}>创建数据集副本</FButton>}
               <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => { name.value = current.name; open('rename'); }}>重命名</FButton>
               <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => open('archive')}>归档数据集</FButton>
             </div>}

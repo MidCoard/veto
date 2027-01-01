@@ -7,7 +7,7 @@ import { fixtureState, mockRecords, type FixtureSnapshot } from './recordFixture
 import { cleanup, fireEvent, render, screen, waitFor, within } from './test-utils';
 
 const source: Dataset = {id: 'existing-tool-data', name: 'Archived-looking name', format: 'native_tools', revision: 3};
-const sample = {system: 'Original system\n\nNew instructions', user: '\nExact payload\n', counts: {train: 12, validation: 3}};
+const sample = {system: 'Original system\n\nNew instructions', user: '\nExact payload\n', counts: {train: 12, validation: 3, test: 7}};
 const initial: FixtureSnapshot = {revision: 6, csrf: 'trainer-test', busy: false, stopping: false, backendUrl: '', profiles: [],
   runs: [], assets: [], templates: [], datasets: [source]};
 
@@ -37,10 +37,10 @@ function setup(dataset: Dataset = source, total = 0) {
 
 async function openDerivation() {
   await fireEvent.click(await screen.findByRole('button', {name: source.name}));
-  const trigger = await screen.findByRole('button', {name: '创建训练副本'});
+  const trigger = await screen.findByRole('button', {name: '创建数据集副本'});
   await waitFor(() => expect(trigger).toBeEnabled());
   await fireEvent.click(trigger);
-  return within(screen.getByRole('dialog', {name: '创建训练副本'}));
+  return within(screen.getByRole('dialog', {name: '创建数据集副本'}));
 }
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -48,7 +48,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 it.each([0, 20, 21])('shows file pagination only when another page exists (%i files)', async total => {
   setup(source, total);
   await fireEvent.click(await screen.findByRole('button', {name: source.name}));
-  await waitFor(() => expect(screen.getByRole('button', {name: '创建训练副本'})).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole('button', {name: '创建数据集副本'})).toBeEnabled());
   const next = screen.queryByRole('button', {name: '下一页'});
   if (total <= 20) expect(next).toBeNull();
   else expect(next).toBeEnabled();
@@ -60,7 +60,7 @@ it.each([{format: 'instruction', archived: false}, {format: 'native_tools', arch
     if (properties.archived) await fireEvent.click(await screen.findByRole('button', {name: '查看归档'}));
     await fireEvent.click(await screen.findByRole('button', {name: source.name}));
     await screen.findByRole('heading', {name: source.name});
-    expect(screen.queryByRole('button', {name: '创建训练副本'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: '创建数据集副本'})).not.toBeInTheDocument();
   },
 );
 
@@ -88,6 +88,7 @@ it('previews exact template whitespace, invalidates edited settings, and selects
   expect(await dialog.findByRole('heading', {name: '首条派生样本'})).toBeVisible();
   expect(dialog.getByText('12 条').previousElementSibling).toHaveTextContent('训练集');
   expect(dialog.getByText('3 条').previousElementSibling).toHaveTextContent('验证集');
+  expect(dialog.getByText('7 条').previousElementSibling).toHaveTextContent('测试集');
   expect(dialog.getByRole('region', {name: '系统消息'}).textContent).toBe(sample.system);
   expect(dialog.getByRole('region', {name: '用户消息'}).textContent).toBe(sample.user);
   expect(create).toBeEnabled();

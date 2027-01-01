@@ -129,21 +129,18 @@ keep those details in memory until the next successful evaluation or a service
 restart. The score report, plan settings and manual decisions still persist. Keep
 sensitive material out of templates and notes.
 
-Open 复核 to compare the plan reference with each model reply. A Python
-result can supply reference calls or explain why it cannot reconstruct them.
-Original targets remain available under the selected retention policy.
-The expected batch has no rounds. Only training adds a supervised stop.
-Expand 数据集原始标注 to see the original function, arguments, receipts and
-completion. Other judges show the dataset reference directly. 判题详情 shows
+Open 复核 to compare dataset targets with each model reply. A Python judge
+may supply a different reference or explain why it cannot reconstruct one.
+In that case 数据集原始标注 preserves the recorded targets. 判题详情 shows
 what the judge compared.
 
-To reproduce the training format, select the same saved plan and revision.
-The offline full-data builder
-`veto-secret-protection/training/prepare_full_selections.py` requires a new
-destination plus `--plan-id <id> --revision <n>`. It reads the selected revision from the same PostgreSQL schema as the console.
-It requires numbered input and a Python reference function. It uses the saved renderer and tools on the
-training and validation sources only. It never reads the plan's test rows.
-The saved reports and frozen snapshots stay unchanged.
+For native datasets prepared with the final prompt and tools, use 原文,
+`{{input}}`, no system override, empty rules and 使用数据集工具. Evaluation
+sends the conversation through the last user message. Later messages are
+targets only. Each further request uses the model's own calls and their
+simulated receipts. The judge sees the same tool definitions as the model.
+See [preparing the selector corpus](../veto-secret-protection/README.md#local-selector-and-training-inputs)
+for a three-split example.
 
 Select 请求消息 for the full conversation or 完整请求 for the request fields,
 tools and options. Use 下一轮 to inspect the history after tool receipts. The service

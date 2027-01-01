@@ -163,9 +163,10 @@ class EvaluationPlans:
                               (identifier,)).fetchone() is not None
 
     def choices(self):
-        config = catalog(self.root)
         choices = []
-        for spec in config["datasets"]:
+        for spec in catalog(self.root)["datasets"]:
+            if spec.get("archived"):
+                continue
             counts = dict.fromkeys(SPLITS, 0)
             counts[spec["split"]] = spec["rows"]
             choices.append(dict(id=spec["id"], name=spec["name"], revision=spec["revision"],
@@ -177,6 +178,8 @@ class EvaluationPlans:
         identifier, split = plan["dataset"], plan["split"]
         for spec in catalog(self.root)["datasets"]:
             if spec["id"] == identifier:
+                if spec.get("archived"):
+                    raise ValueError("参考数据集已归档，请重新选择数据集。")
                 if split != spec["split"] or plan["datasetRevision"] != spec["revision"]:
                     raise ValueError("参考数据集版本或划分已变化。")
                 if row is not None:

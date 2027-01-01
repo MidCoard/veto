@@ -312,6 +312,18 @@ class EvaluationTest(unittest.TestCase):
             self.assertIsNone(verified_targets(self.root, report, 1, {**evidence, key: changed}))
         self.assertIn("today", case["actual"]["turns"][0]["calls"][0]["arguments"])
         self.assertNotIn("today", json.dumps(report))
+        spec["archived"] = True
+        (self.root / "config/evaluation-catalog.json").write_text(
+            json.dumps(dict(datasets=[spec])), encoding="utf8")
+        self.assertEqual([], self.store.choices())
+        with self.assertRaisesRegex(ValueError, "归档"):
+            self.store.snapshot(saved["id"], 1)
+        with self.assertRaisesRegex(ValueError, "归档"):
+            self.store.read(saved, 1)
+        self.assertEqual(case["targetMessages"], verified_targets(self.root, report, 1, evidence))
+        spec.pop("archived")
+        (self.root / "config/evaluation-catalog.json").write_text(
+            json.dumps(dict(datasets=[spec])), encoding="utf8")
         fixture.write_bytes(raw.replace(b"tomorrow", b"today"))
         self.assertIsNone(verified_targets(self.root, report, 1, evidence))
         with self.assertRaises(ValueError):
