@@ -718,6 +718,29 @@ it.each([['reference', 'locate', 'A'], ['locate', 'locate', 'B']])(
   },
 );
 
+it.each([
+  {extra: {tool_calls: []}, plain: true},
+  {extra: {tool_calls: [], name: 'participant'}, plain: false},
+  {extra: {tool_calls: 'invalid'}, plain: false},
+])('compares plain replies without hiding other message fields ($extra)', async ({extra, plain}) => {
+  const item = {...report('text.gguf'), plan: {...plan, saveDetails: true}};
+  const {request} = renderEvaluation({}, item);
+  const original = request.getMockImplementation()!;
+  const response = {role: 'assistant', content: 'different', ...extra};
+  request.mockImplementation((url, options) => url.startsWith('/api/selection-case?') ? Promise.resolve(Response.json({
+    reportId: item.reportId, row: 1, retention: 'saved', messages: [], tools: [], source: '', expectedValues: ['answer'],
+    targetMessages: [{role: 'assistant', content: 'answer', tool_calls: []}],
+    actual: {status: 'recorded', turns: [{finishReason: 'stop', calls: [], response}]},
+    review: {revision: 0, disposition: 'auto', note: '', passed: false, automaticPassed: false},
+  })) : original(url, options));
+  await fireEvent.click(await screen.findByRole('button', {name: '复核第 1 行'}));
+  const comparison = within(await screen.findByRole('region', {name: '输出对比'}));
+  expect(comparison.getByRole('region', {name: '参考消息 1'}).textContent).toBe('answer');
+  const body = comparison.getByRole('region', {name: '模型消息 1'}).textContent!;
+  if (plain) expect(body).toBe('different');
+  else expect(JSON.parse(body)).toEqual(response);
+});
+
 it('represents an empty text answer and omits the tools field from a text-only request', async () => {
   const saved = {...report('text-only.gguf'), judge: 'evaluation-v1', plan: {...plan, saveDetails: true}};
   const {request} = renderEvaluation({}, saved);
@@ -726,7 +749,7 @@ it('represents an empty text answer and omits the tools field from a text-only r
   request.mockImplementation((url, options) => url.startsWith('/api/selection-case?') ? Promise.resolve(Response.json({
     reportId: saved.reportId, row: 1, retention: 'saved', messages, tools: [], source: '', expectedValues: [''],
     targetMessages: [{role: 'assistant', content: ''}], requestOptions: {model: 'text-only.gguf'}, actual: {status: 'recorded', turns: [
-      {finishReason: 'stop', content: '', calls: [], additions: [], response: {role: 'assistant', content: ''}},
+      {finishReason: 'stop', content: '', calls: [], additions: [], response: {role: 'assistant', content: '', tool_calls: []}},
     ]}, review: {revision: 0, disposition: 'auto', note: '', passed: true, automaticPassed: true},
   })) : original(url, options));
   await fireEvent.click(await screen.findByRole('button', {name: '复核第 1 行'}));

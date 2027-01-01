@@ -1,6 +1,6 @@
 import { callError, callOutcome, completionRule, type Comparison, type Unmet } from './evaluationRules';
 import TrainerDisclosure from './TrainerDisclosure';
-import { messageBody, originalTargets, referenceBody, referenceTitle, sameTextTarget } from './EvaluationMessages';
+import { messageBody, originalTargets, referenceBody, referenceTitle, sameOutputMessage, sameTextTarget } from './EvaluationMessages';
 import { evaluationCode } from './EvaluationCode';
 import { FAlert, FButton, FDialog, FInput, FSegmented, FSelect, FSpinner, FTag } from '@focess/ui';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type PropType } from 'vue';
@@ -120,8 +120,8 @@ function outputValue(value: string) {
 function outputComparison(detail: RowDetail) {
   const {actual, targetMessages: reference, referenceCalls, referenceError} = detail;
   const complete = actual.status === 'recorded' && !actual.truncated;
-  const same = complete && !referenceCalls && !referenceError && reference?.length && reference.every(message => message.role === 'assistant') &&
-    JSON.stringify(reference) === JSON.stringify(actual.turns.map(turn => turn.response));
+  const same = complete && !referenceCalls && !referenceError && reference?.length &&
+    reference.length === actual.turns.length && reference.every((message, index) => sameOutputMessage(message, actual.turns[index].response));
   return <section class="evaluation-evidence" aria-label="输出对比">
     <div class={same ? 'evaluation-single' : 'evaluation-pair'}>
       <div>

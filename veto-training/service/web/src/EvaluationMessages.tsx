@@ -59,13 +59,24 @@ const CallBatch = defineComponent({
   },
 });
 
+function isTextMessage(message: NativeMessage) {
+  return typeof message.content === 'string' && Object.keys(message).every(key =>
+    key === 'role' || key === 'content' ||
+    (key === 'tool_calls' && Array.isArray(message.tool_calls) && message.tool_calls.length === 0));
+}
+
+export function sameOutputMessage(reference: NativeMessage, response: NativeMessage | null | undefined) {
+  if (reference.role !== 'assistant' || response?.role !== 'assistant') return false;
+  if (isTextMessage(reference) && isTextMessage(response)) return reference.content === response.content;
+  return JSON.stringify(reference) === JSON.stringify(response);
+}
+
 export function messageBody(message: NativeMessage, label: string, turn?: number) {
   const speaker = turn && message.role === 'assistant' ? `第 ${turn} 轮` : message.role ?? '未知角色';
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
     return <CallBatch key={label} calls={message.tool_calls} message={message} label={label} speaker={speaker}/>;
   }
-  const textOnly = typeof message.content === 'string' && Object.keys(message).every(key => key === 'role' || key === 'content');
-  if (!textOnly) return evaluationCode(JSON.stringify(message, null, 2), label);
+  if (!isTextMessage(message)) return evaluationCode(JSON.stringify(message, null, 2), label);
   return <div class="evaluation-message" key={label}>
     <span class="muted" translate="no">{speaker}</span>
     {message.content ? evaluationCode(String(message.content), label) :
@@ -84,7 +95,7 @@ function datasetMessages(messages: NativeMessage[] | null, prefix: string) {
 export function sameTextTarget(output: ReferenceOutput & {expectedValues: string[] | null}) {
   const messages = output.targetMessages;
   return !output.referenceCalls && !output.referenceError && messages?.length === 1 &&
-    messages[0].role === 'assistant' && !messages[0].tool_calls && output.expectedValues?.length === 1 &&
+    messages[0].role === 'assistant' && isTextMessage(messages[0]) && output.expectedValues?.length === 1 &&
     messages[0].content === output.expectedValues[0];
 }
 
