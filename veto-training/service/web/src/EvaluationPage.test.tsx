@@ -672,6 +672,7 @@ it('compares the rendered reference and keeps original calls outside the compari
   expect(JSON.parse(output.getByRole('region', {name: '模型消息 1'}).textContent!)).toEqual(reply);
   await fireEvent.click(dialog.getByText('数据集原始标注'));
   expect(dialog.getByText('gold_label')).toBeVisible();
+  expect(dialog.getByText(/原标注与方案参考输出的工具名不同/)).toHaveTextContent('select_line');
   expect(dialog.getByText('ack')).toBeVisible();
 });
 

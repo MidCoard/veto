@@ -698,6 +698,16 @@ test('datasets allow inspecting definitions and records without any write reques
  expect(await screen.findByRole('heading',{name:'可用数据集'})).toHaveFocus();
 });
 
+test('initial loading follows navigation and never reports a task load for other routes', async () => {
+ window.history.replaceState(null, '', '/?page=models');
+ vi.mocked(fetch).mockImplementation(() => new Promise<Response>(() => {}));
+ render(<App/>);
+ expect(screen.getByRole('status')).toHaveTextContent('正在加载模型');
+ await fireEvent.click(screen.getByRole('link', {name:'数据集'}));
+ expect(screen.getByRole('status')).toHaveTextContent('正在加载数据集');
+ expect(screen.queryByText('暂无数据集')).toBeNull();
+});
+
 test('console navigation uses route links and marks the current page', async () => {
  window.history.replaceState(null, '', '/?page=models');
  render(<App/>);

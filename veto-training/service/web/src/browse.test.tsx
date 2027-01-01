@@ -15,6 +15,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+test('a short list shows icon controls without a jump field and blocks repeat requests', async () => {
+  let finish!: (value: Response) => void;
+  const response = (page: number) => new Response(JSON.stringify({
+    count: 16, total: 16, page, size: 6, items: ['item-' + page],
+  }));
+  const read = vi.fn().mockResolvedValueOnce(response(1))
+    .mockImplementation(() => new Promise<Response>(resolve => { finish = resolve; }));
+  vi.stubGlobal('fetch', read);
+  render(<List/>);
+  const next = await screen.findByRole('button', {name: '下一页'});
+  expect(screen.getByRole('button', {name: '上一页'})).toBeDisabled();
+  expect(screen.queryByRole('textbox', {name: '记录页码'})).toBeNull();
+  expect(screen.getByText('1–6，共 16 条')).toBeVisible();
+  await fireEvent.click(next);
+  expect(screen.getByRole('navigation', {name: '记录分页'})).toHaveAttribute('aria-disabled', 'true');
+  await fireEvent.click(next);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('item-1')).toBeVisible();
+  finish(response(2));
+  expect(await screen.findByText('item-2')).toBeVisible();
+  expect(screen.getByText('7–12，共 16 条')).toBeVisible();
+});
+
 test('only the server page is displayed and superseded searches cannot replace it', async () => {
   let finish: ((value: Response) => void) | undefined;
   let pending: AbortSignal | undefined;

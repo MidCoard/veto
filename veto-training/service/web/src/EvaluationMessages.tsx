@@ -114,8 +114,15 @@ export function originalTargets(output: ReferenceOutput) {
   const note = output.targetMessages && output.targetsReconstructed &&
     <small class="muted">按报告中的数据集版本和摘要还原</small>;
   if (!output.referenceCalls && !output.referenceError) return note;
+  const names = (calls: unknown[]) => new Set(calls.map(call => functionCall(call)?.name).filter(Boolean));
+  const original = names(output.targetMessages?.flatMap(message =>
+    Array.isArray(message.tool_calls) ? message.tool_calls : []) ?? []);
+  const reference = names(output.referenceCalls ?? []);
+  const differentTools = original.size > 0 && reference.size > 0 &&
+    (original.size !== reference.size || [...original].some(name => !reference.has(name)));
   return <TrainerDisclosure summary="数据集原始标注">
     {note}
+    {differentTools && <p class="muted">原标注与方案参考输出的工具名不同。方案参考工具为 <code translate="no">{[...reference].join('、')}</code>。</p>}
     {datasetMessages(output.targetMessages, '标注消息')}
   </TrainerDisclosure>;
 }

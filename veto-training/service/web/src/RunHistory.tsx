@@ -23,7 +23,7 @@ export default defineComponent({
       const opened = selected.value === undefined && props.expandFirst ? shown[0]?.id : selected.value;
       return <div class="history">
         {toolbar}
-        {!shown.length && <p class="empty">{empty}</p>}
+        {!shown.length && empty && <p class="empty">{empty}</p>}
         {shown.map(run => {
           const name = run.name || run.profile;
           const open = run.id === opened;

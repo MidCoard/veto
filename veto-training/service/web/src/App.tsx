@@ -15,6 +15,7 @@ import RunHistory from './RunHistory';
 import RunReport from './RunReport';
 
 const pages = {tasks:'任务',models:'模型',datasets:'数据集',evaluations:'评测',service:'服务'};
+const pageTitles = {...pages, evaluations:'模型评测',service:'服务与存储'};
 const Artifacts = recordCollection<string>('artifacts', '模型产物', '搜索文件名或路径');
 const Checkpoints = recordCollection<string>('checkpoints', '保存点', '搜索保存点');
 type Page = keyof typeof pages;
@@ -223,7 +224,7 @@ export default defineComponent({
         </div></div>
         <div class="panel flush record-list">
           {toolbar}
-          {shown.length?shown.map(task):<p class="empty">{empty}</p>}
+          {shown.length?shown.map(task):empty && <p class="empty">{empty}</p>}
         </div>
         <div class="section-head"><h2>{archived.value?'已归档运行':'运行记录'}</h2>
           <FButton size="sm" variant="secondary" onClick={()=>{archived.value=!archived.value;}}>{archived.value?'返回运行记录':'查看归档'}</FButton>
@@ -294,8 +295,11 @@ export default defineComponent({
             </svg>}}/></div>
         </div></header>
         <main class="stack" id="main" tabindex={-1} ref={main}>
-          {!state && loading.value && <div class="row" role="status"><FSpinner/>加载训练任务…</div>}
-          {!online.value && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="secondary" onClick={reload}>重试</FButton>}}>{state?'刷新失败，正在显示上次的数据。':'无法连接训练服务'}</FAlert>}
+          {!state && <div class="section-head page-head"><h2>{pageTitles[page.value]}</h2></div>}
+          {!state && loading.value && <div class="panel list-loading page-loading">
+            <FSpinner size="sm" label={'正在加载' + pages[page.value] + '…'}/>
+          </div>}
+          {!online.value && (state || !loading.value) && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="secondary" onClick={reload}>重试</FButton>}}>{state?'刷新失败，正在显示上次的数据。':'无法连接训练服务'}</FAlert>}
           {warning && page.value!=='service' && <FAlert tone="warning" v-slots={{actions:()=> <FLink href={href('service')} onClick={event=>followRoute(event,'service',true)}>查看存储</FLink>}}>{warning}</FAlert>}
           {error.value && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="ghost" onClick={()=>{error.value='';}}>关闭</FButton>}}>{error.value}</FAlert>}
           {state && page.value==='tasks' && tasks(state)}

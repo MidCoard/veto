@@ -85,7 +85,7 @@ const ChoiceList = defineComponent({
         {shown.length ? shown.map(option => <FButton key={option.value} variant="ghost" type="button" disabled={props.list.loading.value}
           aria-pressed={option.value === props.modelValue} onClick={() => props.onSelect(option.value)}>
           {slots.default?.(option)}
-        </FButton>) : <p class="empty" role="status">{empty}</p>}
+        </FButton>) : empty && <p class="empty" role="status">{empty}</p>}
       </div>;
     };
   },

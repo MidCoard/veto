@@ -1,4 +1,4 @@
-import { FInput, FPageControls } from '@focess/ui';
+import { FInput, FPageControls, FPagination } from '@focess/ui';
 import { defineComponent, ref, watch, type PropType } from 'vue';
 
 const count = new Intl.NumberFormat('zh-CN');
@@ -22,11 +22,15 @@ export const RecordPager = defineComponent({
       const end = Math.min(start + props.size, props.total);
       const range = start + 1 === end ? count.format(end) : count.format(start + 1) + '–' + count.format(end);
       return <div class="record-pager">
-        <span class="muted" role="status">{range} / {count.format(props.total)}</span>
-        <FPageControls label={props.label+'分页'} previousLabel="上一页" nextLabel="下一页"
+        <span class="muted" role="status">{range}，共 {count.format(props.total)} 条</span>
+        {pages <= 5
+          ? <FPagination aria-label={props.label+'分页'} pages={pages} modelValue={props.page}
+              previousLabel="上一页" nextLabel="下一页" aria-disabled={props.disabled}
+              onUpdate:modelValue={value => { if (!props.disabled) props.onPage(value); }}/>
+          : <FPageControls label={props.label+'分页'} previousLabel="上一页" nextLabel="下一页"
           hasPrevious={!props.disabled && props.page > 1} hasNext={!props.disabled && props.page < pages}
           onPrevious={() => props.onPage(props.page - 1)} onNext={() => props.onPage(props.page + 1)}>
-          {pages > 2 && <span class="page-number">
+          <span class={['page-number', {'long-number': pages >= 10000}]}>
             <FInput label={props.label+'页码'} srOnlyLabel type="text" inputmode="numeric" enterkeyhint="go"
               size="sm" autocomplete="off" title={'输入页码，按回车跳转（1–'+pages+'）'} disabled={props.disabled}
               modelValue={draft.value ?? String(props.page)}
@@ -42,8 +46,8 @@ export const RecordPager = defineComponent({
                 (event.target as HTMLInputElement).select();
               }}/>
             <span class="muted">/ {count.format(pages)}</span>
-          </span>}
-        </FPageControls>
+          </span>
+        </FPageControls>}
       </div>;
     };
   },

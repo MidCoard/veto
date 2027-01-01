@@ -149,7 +149,8 @@ export default defineComponent({
     const reportDatasetId = computed(() => result.value?.status === 'completed' ? result.value.plan?.dataset : undefined);
     const reportDataset = usePage<EvaluationDataset>('报告数据集', () => reportDatasetId.value && reportDatasetId.value !== selectedPlan.value?.dataset
       ? {kind: 'evaluationDatasets', selected: reportDatasetId.value} : undefined, undefined, catalogRevision);
-    const stalePlan = computed(() => !!selectedPlan.value && !!datasets.data.value && (!selectedDataset.value ||
+    const resolvingDataset = computed(() => datasets.loading.value && !selectedDataset.value);
+    const stalePlan = computed(() => !resolvingDataset.value && !!selectedPlan.value && !!datasets.data.value && (!selectedDataset.value ||
       selectedDataset.value.revision !== selectedPlan.value.datasetRevision || !selectedDataset.value.counts[selectedPlan.value.split]));
     const startBlocked = computed(() => props.disabled || pending.value || props.snapshot.busy || running.value ||
       stalePlan.value || !selectedPlan.value || !selectedDataset.value);
@@ -326,7 +327,9 @@ export default defineComponent({
             return {value: item.id, label: `${item.name} ${detail}`, title: item.name, detail, duplicateName: item.duplicateName};
           }} v-slots={{option: optionFacts, value: optionFacts}}
           onUpdate:modelValue={value => { chosenPlan.value = value; }}/> : data && <p>还没有保存的方案。</p>}
-        {plan && <p class="muted inline-facts"><span>{dataset?.name ?? '数据集不可用'}</span>
+        {!data && plans.loading.value && <FSpinner size="sm" label="正在加载评测方案…"/>}
+        {plan && resolvingDataset.value && <FSpinner size="sm" label="正在加载数据集…"/>}
+        {plan && !resolvingDataset.value && !datasets.error.value && <p class="muted inline-facts"><span>{dataset?.name ?? '数据集不可用'}</span>
           <span>{dataset && !stalePlan.value &&
           Object.values(dataset.counts).filter(total => total > 0).length === 1 && dataset.counts[plan.split] > 0
           ? `${count.format(dataset.counts[plan.split])} 条` : splitNames[plan.split]}</span><span>{judgeNames[plan.judge.kind]}</span></p>}
@@ -363,6 +366,7 @@ export default defineComponent({
             </div> :
             models.error.value ? <FAlert tone="danger" v-slots={{actions: () =>
               <FButton variant="secondary" onClick={models.reload}>重试</FButton>}}>{models.error.value}</FAlert> :
+              !models.data.value && models.loading.value ? <FSpinner size="sm" label="正在加载评测模型…"/> :
               models.data.value && <p>请先前往<a href="/?page=models">模型</a>，登记可用的 GGUF 文件。</p>}
         {!running.value && props.snapshot.busy && <p class="muted" role="status">等待当前任务结束后再开始评测。</p>}
         {label && current?.status !== 'running' && <FAlert aria-live="polite" tone={current?.status === 'failed' ? 'danger' : current?.status === 'completed' ? 'success' : 'warning'}>
@@ -493,7 +497,7 @@ export default defineComponent({
                 void load(report.reportId);
               }}><span>{filters[id]}</span>{' '}<span class="fact-count">{count.format(matches)}</span></FButton>;
           })}</div>
-          <RecordPager label="评测明细" page={report.page} size={report.size} total={report.total}
+          <RecordPager label="评测明细" disabled={loading.value} page={report.page} size={report.size} total={report.total}
             onPage={value => { page.value = value; void load(report.reportId); }}/>
           {cases.length === 0 ? !loading.value && !failed.value &&
             <p role="status">{query ? '请输入 1 至 '+rows+' 的行号。' : '没有符合条件的样本。'}</p> :
@@ -544,7 +548,7 @@ export default defineComponent({
           v-slots={{value: ({option}: {option: ReportOption}) => reportLabel(option, true),
             option: ({option}: {option: ReportOption}) => reportLabel(option, false)}}
           onUpdate:modelValue={selectReport}/>}
-      {loading.value && <FSpinner aria-label="加载评测"/>}
+      {loading.value && !result.value && <div class="panel list-loading"><FSpinner size="sm" label="正在加载评测报告…"/></div>}
       {failed.value && <FAlert tone="danger" aria-live="polite">{result.value?'刷新失败，仍显示上次的报告。':'无法读取评测报告，请重试。'}</FAlert>}
       {result.value?.status==='completed' && reportView()}
       {result.value?.status==='missing' && <FAlert>还没有评测报告。</FAlert>}

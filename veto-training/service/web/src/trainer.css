@@ -173,13 +173,27 @@ button[aria-expanded=true] .disclosure-chevron { transform:none; }
 .task-names { margin:4px 0; padding-inline-start:18px; color:var(--ink); }
 .list-bar { padding:12px var(--panel-padding); }
 .record-pager, .page-number { display:flex; align-items:center; gap:6px; }
-.record-pager { flex-wrap:wrap; gap:6px 14px; }
-.record-pager nav { gap:4px; max-width:100%; }
-.record-pager nav > button { flex:none; padding-inline:4px; }
+.record-pager { flex-wrap:wrap; gap:6px 20px; max-width:100%; }
+.record-pager nav { --fui-height:32px; max-width:100%; gap:10px; }
+.record-pager nav > button { flex:none; padding:5px 9px; font-size:13px; font-weight:500; }
+.record-pager nav[aria-disabled=true] { opacity:.6; pointer-events:none; }
 .record-pager .muted { white-space:nowrap; font-size:13px; }
-.page-number { flex-wrap:wrap; justify-content:center; gap:2px 4px; min-width:4.875rem; }
-.page-number > :first-child { width:4.875rem; }
-.page-number input { text-align:center; padding-inline:4px; }
+.page-number { flex-wrap:wrap; justify-content:center; gap:2px 6px; min-width:3.5rem; }
+.page-number > :first-child { width:3.5rem; }
+.page-number.long-number, .page-number.long-number > :first-child { min-width:5rem; }
+.page-number input { text-align:center; padding-inline:2px; }
+.list-loading { min-height:96px; display:grid; place-items:center; color:var(--muted); }
+.list-error { color:var(--fui-danger); padding:12px var(--panel-padding); }
+.page-loading { min-height:clamp(160px,30vh,280px); }
+@media (max-width:640px) {
+  .record-pager { width:100%; justify-content:space-between; }
+  .record-pager nav { gap:6px; }
+  .record-pager nav > button { padding-inline:6px; min-width:36px; min-height:36px; }
+  .record-pager nav:has(.long-number) > button { padding-inline:3px; font-size:12px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .list-loading * { animation:none; }
+}
 .catalog-choice { display:grid; gap:5px; grid-template-columns:minmax(0,1fr); }
 .catalog-choice .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 .choice-trigger, .choice-list > button {

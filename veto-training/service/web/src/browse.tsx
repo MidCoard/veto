@@ -1,4 +1,4 @@
-import { FButton, FInput } from '@focess/ui';
+import { FButton, FInput, FSpinner } from '@focess/ui';
 import { computed, defineComponent, inject, onScopeDispose, ref, shallowRef, watch,
   type InjectionKey, type PropType, type Ref, type VNodeChild } from 'vue';
 import { pageNavigation, readPage, type PageQuery, type RecordPage } from './pageApi';
@@ -95,13 +95,13 @@ export function usePage<T>(label: string, source: () => PageQuery | undefined, l
               disabled={loading.value} onPage={value => {page.value = value;}}/>
           : result.total > 0 && <span class="muted" role="status">{result.total} 项</span>)}
       </div>}
-      {error.value && <div role="alert">{error.value} <FButton type="button" size="sm" onClick={reload}>重试</FButton></div>}
-      {loading.value && !result && <p class="muted" role="status">正在读取{label}…</p>}
+      {error.value && <div class="row list-error" role="alert">{error.value} <FButton type="button" size="sm" onClick={reload}>重试</FButton></div>}
+      {loading.value && !result && <div class="list-loading"><FSpinner size="sm" label={'正在加载' + label + '…'}/></div>}
     </>;
   }
   function view(placeholder: string) {
     return {shown: data.value?.items ?? [], toolbar: toolbar(placeholder),
-      empty: !data.value ? '' : query.value.trim() ? '没有匹配的' + label : '暂无' + label};
+      empty: !data.value || loading.value ? '' : query.value.trim() ? '没有匹配的' + label : '暂无' + label};
   }
   return {data, query, page, loading, error, reload, toolbar, reset, view};
 }

@@ -93,7 +93,7 @@ export default defineComponent({
           <ModelSources snapshot={props.snapshot} disabled={props.disabled} onRefresh={props.onRefresh}>
             <div class="panel flush record-list">
               {toolbar}
-              {shown.length ? shown.map(modelRow) : <p class="empty">{list.data.value?.count === 0 ? '暂无已登记模型' : empty}</p>}
+              {shown.length ? shown.map(modelRow) : empty && <p class="empty">{list.data.value?.count === 0 ? '暂无已登记模型' : empty}</p>}
             </div>
           </ModelSources>
           <FDialog title="永久移除模型？" closeLabel="关闭" modelValue={!!selected} dismissible={!pending.value}

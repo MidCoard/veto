@@ -511,7 +511,7 @@ export default defineComponent((props: Props) => {
             </div>
             {definitions.toolbar('搜索工具名称')}
             <div class="dataset-definitions" aria-busy={definitions.loading.value}>
-              {tools?.total === 0 && <p class="empty" role="status">{definitions.query.value.trim() ? '没有匹配的工具定义' : '暂无工具定义'}</p>}
+              {!definitions.loading.value && tools?.total === 0 && <p class="empty" role="status">{definitions.query.value.trim() ? '没有匹配的工具定义' : '暂无工具定义'}</p>}
               {tools?.items.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
                 <pre translate="no">{JSON.stringify(group.function, null, 2)}</pre>
               </TrainerDisclosure>)}

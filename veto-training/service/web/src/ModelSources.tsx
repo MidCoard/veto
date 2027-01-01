@@ -135,7 +135,7 @@ export default defineComponent({
           <h3>下载记录</h3>
           <div class="panel flush">
             {toolbar}
-            {shown.length ? shown.map(downloadRow) : <p class="empty">{empty}</p>}
+            {shown.length ? shown.map(downloadRow) : empty && <p class="empty">{empty}</p>}
           </div>
         </>}
       </>;
