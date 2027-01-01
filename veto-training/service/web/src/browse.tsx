@@ -1,7 +1,7 @@
 import { FButton, FInput } from '@focess/ui';
 import { computed, defineComponent, inject, onScopeDispose, ref, shallowRef, watch,
   type InjectionKey, type PropType, type Ref, type VNodeChild } from 'vue';
-import { readPage, type PageQuery, type RecordPage } from './pageApi';
+import { pageNavigation, readPage, type PageQuery, type RecordPage } from './pageApi';
 import { RecordPager } from './recordList';
 
 export type { PageQuery, RecordPage };
@@ -10,6 +10,7 @@ export type Loader<T> = (query: PageQuery, signal: AbortSignal) => Promise<Recor
 
 export function usePage<T>(label: string, source: () => PageQuery | undefined, load: Loader<T> = readPage,
                            refresh = inject(refreshPages, ref(0))) {
+  const navigation = pageNavigation();
   const data = shallowRef<RecordPage<T>>();
   const loading = ref(false), error = ref('');
   const page = ref(1), query = ref('');
@@ -42,8 +43,11 @@ export function usePage<T>(label: string, source: () => PageQuery | undefined, l
     loading.value = true;
     error.value = '';
     try {
-      const result = await load(request, signal);
+      const key = JSON.stringify({...request, page: undefined});
+      const cursor = navigation.cursor(key, request.page);
+      const result = await load(cursor ? {...request, cursor} : request, signal);
       if (!signal.aborted) {
+        navigation.accept(key, result.page, result.cursor);
         previous = {...request, page: result.page};
         page.value = result.page;
         data.value = result;

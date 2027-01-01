@@ -11,8 +11,8 @@ type Job = {id: string; resultSignature?: string; status: string; processed: num
 export type ToolGroupPage = RecordPage<ToolGroup> & {referenceCount: number; activeJob: Job | null; revision: number};
 
 export function loadToolGroups(snapshot: Snapshot, request: PageQuery, signal: AbortSignal): Promise<ToolGroupPage> {
-  const {owner, page, q, selected} = request;
-  return action(snapshot, `datasets/${owner}/tool_groups`, {page, q, selected}, signal);
+  const {owner, page, q, selected, cursor} = request;
+  return action(snapshot, `datasets/${owner}/tool_groups`, {page, q, selected, cursor}, signal);
 }
 
 function groupChoice(group: ToolGroup): Choice & {title: string; detail: string} {
@@ -59,7 +59,7 @@ export default defineComponent((props: Props) => {
 
   async function loadChoices(request: PageQuery, signal: AbortSignal): Promise<RecordPage<Choice>> {
     const page = await loadToolGroups(props.snapshot, request, signal);
-    return {items: page.items.map(groupChoice), selected: page.selected ? groupChoice(page.selected) : null,
+    return {cursor: page.cursor, items: page.items.map(groupChoice), selected: page.selected ? groupChoice(page.selected) : null,
       selectedPage: page.selectedPage, count: page.count, total: page.total, page: page.page, size: page.size};
   }
 

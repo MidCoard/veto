@@ -47,3 +47,31 @@ test('only the server page is displayed and superseded searches cannot replace i
   expect(screen.queryByText('过期响应')).not.toBeInTheDocument();
   expect(screen.getByText('服务端命中')).toBeVisible();
 });
+
+test('adjacent navigation uses the last completed cursor and clears it on jumps and new searches', async () => {
+  const calls: URLSearchParams[] = [];
+  vi.stubGlobal('fetch', async (path: string) => {
+    const request = new URL(path, 'http://localhost').searchParams;
+    calls.push(request);
+    const page = Number(request.get('page'));
+    return new Response(JSON.stringify({
+      count: 1000000, total: 1000000, page, size: 6, cursor: 'key-' + page, items: ['page-' + page],
+    }));
+  });
+  render(<List/>);
+  const jump = await screen.findByRole('textbox', {name: '记录页码'});
+  await fireEvent.input(jump, {target: {value: '83000'}});
+  await fireEvent.keyDown(jump, {key: 'Enter'});
+  await screen.findByText('page-83000');
+  expect(calls.at(-1)?.has('cursor')).toBe(false);
+  await fireEvent.click(screen.getByRole('button', {name: '下一页'}));
+  await screen.findByText('page-83001');
+  expect(calls.at(-1)?.get('cursor')).toBe('key-83000');
+  await fireEvent.click(screen.getByRole('button', {name: '上一页'}));
+  await screen.findByText('page-83000');
+  expect(calls.at(-1)?.get('cursor')).toBe('key-83001');
+  await fireEvent.input(screen.getByRole('searchbox', {name: '查找记录'}), {target: {value: '上海'}});
+  await screen.findByText('page-1');
+  expect(calls.at(-1)?.get('q')).toBe('上海');
+  expect(calls.at(-1)?.has('cursor')).toBe(false);
+});

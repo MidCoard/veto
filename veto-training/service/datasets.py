@@ -15,7 +15,8 @@ from pathlib import Path
 
 from atomic import replace_with_retry
 import dataset_index
-from paging import ordered_rows, substring
+import page_cursor
+from paging import sql_page
 from store import database
 
 SPLITS = ("train", "validation", "test")
@@ -260,6 +261,7 @@ class Datasets:
                     self.stage_index(db, actual, identifier, meta)
                 else:
                     db.execute("DELETE FROM managed_datasets WHERE id = %s", (identifier,))
+                    page_cursor.changed(db, "managed_datasets")
         self.index_dirty.clear()
 
     def shard(self, records, name, split, enabled):
@@ -336,7 +338,8 @@ class Datasets:
             with database(self.project_root).transaction() as db:
                 self.stage_index(db, path, path.name, read(metadata))
         with database(self.project_root).transaction() as db:
-            db.execute("DELETE FROM managed_datasets WHERE NOT id = ANY(%s)", (seen,))
+            if db.execute("DELETE FROM managed_datasets WHERE NOT id = ANY(%s)", (seen,)).rowcount:
+                page_cursor.changed(db, "managed_datasets")
         self.index_dirty.clear()
 
     def replace_shards(self, path, meta, groups, remove=()):
@@ -638,7 +641,7 @@ class Datasets:
         query = str(payload.get("query", "")).casefold()
         split = payload.get("split", "") or ""
         page = max(0, int(payload.get("page", 0)))
-        where = "FROM managed_files WHERE dataset = %s"
+        where = "dataset = %s"
         args = (identifier,)
         if split:
             where += " AND split = %s"
@@ -648,11 +651,12 @@ class Datasets:
             stats = {field: summary[field] for field in ("counts", "disabled", "revision")}
             if "\0" in query or not isinstance(split, str) or "\0" in split:
                 return dict(rows=[], total=0, **stats)
-            match, values = substring("ARRAY[search_text, id]", query, array=True)
-            total = db.execute(f"SELECT count(*) AS total {where}{match}", (*args, *values)).fetchone()["total"]
-            rows = ordered_rows(db, "id, name, split, enabled, records, bytes", where, args,
-                                "ordinal, id", total, page * 20, 20, match, values)
-        return dict(rows=rows, total=total, **stats)
+            result = sql_page(db, dict(q=query, page=page + 1, cursor=payload.get("cursor", "")),
+                              source="managed_files", collection="managed_datasets", key="id",
+                              search="ARRAY[search_text, id]", search_array=True, where=where, args=args,
+                              order="ordinal, id", fields="id, name, split, enabled, records, bytes",
+                              size=20, clamp=False, trim=False)
+        return dict(rows=result["items"], total=result["total"], cursor=result["cursor"], **stats)
 
     @synchronized
     def preview(self, identifier, revision, split, number, limit):
@@ -751,9 +755,8 @@ class Datasets:
             meta = self.indexed_dataset(db, identifier)
             page = dataset_index.tool_page(db, identifier, payload, mode)
             if mode == "definitions":
-                references = db.execute("""
-                    SELECT coalesce(sum(count), 0)::bigint AS total FROM managed_tools WHERE dataset = %s
-                    """, (identifier,)).fetchone()["total"]
+                references = db.execute("SELECT tool_references FROM managed_datasets WHERE id = %s",
+                                        (identifier,)).fetchone()["tool_references"]
                 page.update(referenceCount=references, activeJob=self.job_view(active) if active else None,
                             revision=meta["revision"])
         return page

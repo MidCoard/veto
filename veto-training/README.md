@@ -69,9 +69,21 @@ files in place. New edits are recorded in PostgreSQL.
 The first startup after upgrading builds GIN indexes for literal searches,
 including single characters, pairs and punctuation. Allow time for indexing
 existing catalogues. No database extension is required. Longer searches
-recheck candidates against each original field. For numbered pages the
-console locates keys from the nearer end before reading details. Exact totals
-and jumps to the middle can still scan many keys.
+recheck candidates against each original field.
+
+The console sends the last page’s opaque `cursor` when requesting the next,
+previous or current page. On an unchanged collection PostgreSQL seeks from
+the first or last ordered key. Counts and the selected record’s rank are
+reused. The server keeps a bounded set of boundaries without row contents
+or open transactions. Trainer writes change collection versions in the
+same transaction. Use the Trainer APIs for edits. External SQL changes do
+not advance these versions.
+
+A different filter, a changed collection, an expired cursor or a direct
+page jump resolves the requested page by number against current data.
+This preserves exact totals and explicit page jumps. Initial counts and
+arbitrary jumps can still scan many keys. Report cases already use indexed
+row numbers and grouped filter positions.
 
 The first preview of a split indexes record ranges by file group. Publishing a
 new manifest invalidates those ranges. The first view of a report builds

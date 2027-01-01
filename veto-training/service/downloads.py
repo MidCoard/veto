@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from assets import identity
+import page_cursor
 from paging import sql_page
 from store import database
 
@@ -52,11 +53,13 @@ class Downloads:
         db.execute("""INSERT INTO download_jobs (payload, path_key, search_text)
                       VALUES (%s::jsonb, %s, %s)""",
                    (json.dumps(row, ensure_ascii=False), identity(Path(row["path"]).resolve()), search_text(row)))
+        page_cursor.changed(db, "download_jobs")
 
     @staticmethod
     def update(db, row):
         db.execute("UPDATE download_jobs SET payload = %s::jsonb, search_text = %s WHERE id = %s",
                    (json.dumps(row, ensure_ascii=False), search_text(row), row["id"]))
+        page_cursor.changed(db, "download_jobs")
 
     def active(self):
         with self.store.transaction() as db:
@@ -240,6 +243,7 @@ class Downloads:
         with self.store.transaction() as db:
             db.execute("""UPDATE download_jobs SET payload = payload || '{"registered":true}'::jsonb
                           WHERE id = %s AND status = 'completed' AND NOT registered""", (identifier,))
+            page_cursor.changed(db, "download_jobs")
 
     def remove(self, path):
         with self.lock:
@@ -250,6 +254,7 @@ class Downloads:
                                                (self.current[0], target)).fetchone():
                     raise ValueError("请先暂停当前下载。")
                 db.execute("DELETE FROM download_jobs WHERE path_key = %s", (target,))
+                page_cursor.changed(db, "download_jobs")
 
     def close(self):
         with self.lock:

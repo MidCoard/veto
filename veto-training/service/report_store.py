@@ -4,6 +4,7 @@ import json
 import os
 import re
 
+import page_cursor
 from eval_engine import verdict
 from selection_report import archive_path, digest, observation, report_paths, REPORT_DIR, selection_report
 from evaluation_plans import catalog
@@ -11,7 +12,7 @@ from evaluation_plans import catalog
 
 DEFAULT_REVIEW = {"revision": 0, "disposition": "auto", "note": "", "updatedAt": None}
 IDENTITY = re.compile(r"[a-f0-9]{64}")
-REPORT_ORDER = "archive, modified DESC, filename DESC"
+REPORT_ORDER = "(NOT archive) DESC, modified DESC, filename DESC"
 
 # The same effective review state feeds totals, filters and individual case reads.
 CASE_SOURCE = """
@@ -79,6 +80,7 @@ def refresh_file(db, root, path, archived, policy, known):
     else:
         name = None
         search = []
+    page_cursor.changed(db, "report_files")
     db.execute("DELETE FROM report_files WHERE filename = %s", (path.name,))
     db.execute("""
         INSERT INTO report_files (filename, stamp, modified, archive, historical,
@@ -128,6 +130,7 @@ def refresh_reports(db, root):
         try:
             refresh_file(db, root, path, path == previous, policy, known["stamp"] if known else None)
         except FileNotFoundError:
+            page_cursor.changed(db, "report_files")
             db.execute("DELETE FROM report_files WHERE filename = %s", (path.name,))
     with db.cursor(name="report_inventory") as cursor:
         cursor.itersize = 64
@@ -135,6 +138,7 @@ def refresh_reports(db, root):
         for row in cursor:
             path = root / REPORT_DIR / row["filename"]
             if (row["archive"] and path != previous) or not (path.is_file() or path.is_symlink()):
+                page_cursor.changed(db, "report_files")
                 db.execute("DELETE FROM report_files WHERE filename=%s", (path.name,))
     if version == directory_stamp(root, policy):
         db.execute("""INSERT INTO report_directory VALUES (true,%s)
@@ -167,6 +171,7 @@ def indexed_report(db, root, report_id):
     try:
         refresh_file(db, root, path, path == previous, policy, file["stamp"] if file else None)
     except FileNotFoundError:
+        page_cursor.changed(db, "report_files")
         db.execute("DELETE FROM report_files WHERE filename = %s", (path.name,))
         return None, {"status": "missing"}
     file = db.execute("SELECT * FROM report_files WHERE filename = %s", (path.name,)).fetchone()

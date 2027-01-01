@@ -33,6 +33,7 @@ from selection_report import MAX_REPORT_BYTES, MAX_SCORES_BYTES
 from selection_review import SelectionReview
 from report_pages import report_page
 from records import records
+import page_cursor
 from catalog import ACTIVE, Catalog, add_asset, bump, properties, set_profile, stream
 
 ASSETS = Path(__file__).parent / "web" / "dist"
@@ -854,6 +855,7 @@ class Manager:
                     self.downloads.remove(path)
                 with self.store.transaction() as db:
                     db.execute("DELETE FROM assets WHERE id=%s", (identifier,))
+                    page_cursor.changed(db, "assets")
                     bump(db)
                 return
             if kind == "profiles" and action == "update":
@@ -872,6 +874,7 @@ class Manager:
                 # datasets and all model artifacts retain their current owner.
                 with self.store.transaction() as db:
                     db.execute("UPDATE profiles SET removed=true WHERE id=%s", (identifier,))
+                    page_cursor.changed(db, "profiles")
                     bump(db)
                 return
             run = (self.worker_run if self.worker_run and self.worker_run["id"] == identifier

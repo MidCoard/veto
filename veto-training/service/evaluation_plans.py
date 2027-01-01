@@ -6,6 +6,7 @@ import secrets
 
 from datasets import MAX_RECORD, SPLITS
 import eval_engine
+import page_cursor
 from paging import sql_page
 from store import database
 
@@ -148,6 +149,7 @@ class EvaluationPlans:
     def insert(db, values):
         db.execute("""INSERT INTO evaluation_plans (payload, search_text)
                       VALUES (%s::json, %s)""", values)
+        page_cursor.changed(db, "evaluation_plans")
 
     def menu(self, params):
         with self.store.transaction() as db:
@@ -245,6 +247,7 @@ class EvaluationPlans:
                 db.execute("""UPDATE evaluation_plans
                               SET payload = %s::json, search_text = %s, position = DEFAULT
                               WHERE id = %s""", (*values, saved["id"]))
+                page_cursor.changed(db, "evaluation_plans")
             else:
                 self.insert(db, values)
         return saved

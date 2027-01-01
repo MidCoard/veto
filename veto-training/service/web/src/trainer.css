@@ -174,10 +174,11 @@ button[aria-expanded=true] .disclosure-chevron { transform:none; }
 .list-bar { padding:12px var(--panel-padding); }
 .record-pager, .page-number { display:flex; align-items:center; gap:6px; }
 .record-pager { flex-wrap:wrap; gap:6px 14px; }
-.record-pager nav { flex-wrap:wrap; gap:4px; max-width:100%; }
-.record-pager nav > button { padding-inline:9px; }
+.record-pager nav { gap:4px; max-width:100%; }
+.record-pager nav > button { flex:none; padding-inline:4px; }
 .record-pager .muted { white-space:nowrap; font-size:13px; }
-.page-number > :first-child { width:3.7rem; }
+.page-number { flex-wrap:wrap; justify-content:center; gap:2px 4px; min-width:4.875rem; }
+.page-number > :first-child { width:4.875rem; }
 .page-number input { text-align:center; padding-inline:4px; }
 .catalog-choice { display:grid; gap:5px; grid-template-columns:minmax(0,1fr); }
 .catalog-choice .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }

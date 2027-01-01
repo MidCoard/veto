@@ -5,6 +5,7 @@ import re
 import struct
 from collections import Counter
 
+import page_cursor
 from paging import sql_page
 
 
@@ -54,6 +55,7 @@ def stage(db, path, identifier, meta, splits, max_record, signature):
               meta.get("archived", False), json.dumps(counts), disabled, version))
 
     db.execute("DELETE FROM managed_ranges WHERE dataset = %s", (identifier,))
+    page_cursor.changed(db, "managed_datasets")
     current = meta["files"]
     previous_files = {row["id"]: row for row in db.execute("""
         SELECT id, ordinal, filename, name, split, enabled, records, bytes
@@ -87,6 +89,7 @@ def stage(db, path, identifier, meta, splits, max_record, signature):
                         functions if meta["format"] == "native_tools" else None)
 
     db.execute("DELETE FROM managed_tools WHERE dataset = %s", (identifier,))
+    references = {}
     if functions:
         references = {row["name"]: row["count"] for row in db.execute("""
             SELECT name, sum(count)::bigint AS count FROM managed_file_tools
@@ -102,6 +105,8 @@ def stage(db, path, identifier, meta, splits, max_record, signature):
                 name = function["name"]
                 rows.write_row((identifier, name, name.casefold(), signature(function),
                                 json.dumps(tool, ensure_ascii=True), references.get(name, 0)))
+    db.execute("UPDATE managed_datasets SET tool_references = %s WHERE id = %s",
+               (sum(references.values()), identifier))
 
 
 FILE_BLOCK = 256
@@ -177,6 +182,7 @@ def evaluation_menu_rows(db, extra):
     if stored and stored["digest"] == version:
         return
     db.execute("DELETE FROM reference_dataset_menu")
+    page_cursor.changed(db, "managed_datasets")
     with db.cursor().copy("""
         COPY reference_dataset_menu (id, name, search_text, sort_key, format, revision, counts) FROM STDIN
         """) as rows:
@@ -207,7 +213,7 @@ def menu(db, params, extra):
         def project(row):
             return {key: value for key, value in row.items() if key != "archived" or value is not None}
 
-        page = sql_page(db, params, source=source, key="id", search="ARRAY[search_text, id]", search_array=True, order=order,
+        page = sql_page(db, params, source=source, collection="managed_datasets", key="id", search="ARRAY[search_text, id]", search_array=True, order=order,
                         fields=fields, project=project, name="name")
         default = db.execute(f"""
             SELECT {fields} FROM {source}
@@ -225,10 +231,12 @@ def menu(db, params, extra):
 def tool_page(db, identifier, payload, mode):
     order = 'search_text, name COLLATE "C"'
     if mode == "references":
-        return sql_page(db, payload, source="managed_tools", key="name", search="search_text", order=order,
+        return sql_page(db, payload, source="managed_tools", collection="managed_datasets", key="name",
+                        search="search_text", order=order,
                         fields="name AS value, name AS label", where="dataset = %s AND NOT name = ANY(%s)",
                         args=(identifier, payload.get("exclude", [])))
-    return sql_page(db, payload, source="managed_tools", key="signature", search="search_text",
+    return sql_page(db, payload, source="managed_tools", collection="managed_datasets", key="signature",
+                    search="search_text",
                     order=order, fields="signature, definition, count", where="dataset = %s", args=(identifier,),
                     project=lambda row: dict(signature=row["signature"], function=json.loads(row["definition"])["function"],
                                              count=row["count"]))

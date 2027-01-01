@@ -5,6 +5,7 @@ from psycopg.types.json import Json
 
 from assets import describe, identity, model_available
 from catalog import terms
+import page_cursor
 from paging import sql_page
 from report_pages import report_menu
 
@@ -49,6 +50,7 @@ def run_summary(manager, db, run):
         outputs = [identity(Path(path)) for path in run["artifacts"]]
         db.execute("""UPDATE assets SET available=(path_key=ANY(%s))
                       WHERE kind='model' AND path_key=ANY(%s)""", (present, outputs))
+        page_cursor.changed(db, "assets")
     parts = {}
     for field in ("checkpoints", "artifacts", "unavailableArtifacts"):
         parts[field] = row.pop(field)
@@ -76,6 +78,7 @@ def run_summary(manager, db, run):
                 yield run["id"], kind, ordinal, key, fields, Json(item)
 
     db.execute("DELETE FROM run_details WHERE run_id=%s", (run["id"],))
+    page_cursor.changed(db, "run_details")
     with db.cursor() as cursor:
         cursor.executemany("INSERT INTO run_details VALUES (%s,%s,%s,%s,%s,%s)", details())
     summary = {key: value for key, value in row.items() if key not in run}
@@ -86,7 +89,7 @@ def run_summary(manager, db, run):
 
 
 def records(manager, params):
-    if (params.keys() - {"kind", "owner", "archived", "selected", "q", "page"}
+    if (params.keys() - {"kind", "owner", "archived", "selected", "q", "page", "cursor"}
             or params.get("archived", "false") not in ("true", "false")):
         raise ValueError("列表查询参数无效。")
     kind = params.get("kind")
@@ -154,6 +157,7 @@ def catalog_page(manager, db, kind, params):
             row = describe(item["payload"])
             if row["available"] != item["available"]:
                 db.execute("UPDATE assets SET available=%s WHERE id=%s", (row["available"], row["id"]))
+                page_cursor.changed(db, "assets")
             return dict(row, taskCount=item["tasks"], runCount=item["runs"])
         base["fields"] += """, available,
             (SELECT count(*) FROM profiles WHERE enabled AND NOT removed AND model_key=assets.path_key) AS tasks,
@@ -180,4 +184,5 @@ def catalog_page(manager, db, kind, params):
             if not missing:
                 return page
             db.execute("UPDATE assets SET available=false WHERE id=ANY(%s)", (missing,))
+            page_cursor.changed(db, "assets")
     raise ValueError("列表类型无效。")

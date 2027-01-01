@@ -6,6 +6,7 @@ from pathlib import Path
 from psycopg.types.json import Json
 
 from assets import entry, identity, local_path, model_available, references
+import page_cursor
 from store import database
 
 ACTIVE = {"starting", "running", "pause_pending", "pausing", "exporting"}
@@ -43,10 +44,13 @@ def bump(db):
 def add_asset(db, asset):
     path = Path(asset["path"])
     available = asset["kind"] == "model" and model_available(path, asset["format"])
-    return db.execute("""INSERT INTO assets (id,payload,kind,name,terms,format,available,path_key,path_term)
+    added = db.execute("""INSERT INTO assets (id,payload,kind,name,terms,format,available,path_key,path_term)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (kind,path_key) DO NOTHING""",
         (asset["id"], Json(asset), asset["kind"], asset["name"], terms(asset["name"], asset["path"], asset["id"]),
          asset["format"], available, identity(path), asset["path"].casefold())).rowcount
+    if added:
+        page_cursor.changed(db, "assets")
+    return added
 
 
 def set_profile(db, root, item, custom):
@@ -56,6 +60,7 @@ def set_profile(db, root, item, custom):
         model_key=excluded.model_key WHERE excluded.custom OR NOT profiles.custom""",
         (item["id"], Json(item), item["name"], terms(item["name"], item["id"]), custom,
          item.get("enabled", True), model_key(root, item["properties"])))
+    page_cursor.changed(db, "profiles")
 
 
 def save_run(db, root, run):
@@ -70,6 +75,7 @@ def save_run(db, root, run):
     if not changed.rowcount:
         db.execute("""INSERT INTO runs(payload,active,archived,terms,id,profile,model_key)
             VALUES (%s,%s,%s,%s,%s,%s,%s)""", (*values, run["profile"], model_key(root, run["properties"])))
+    page_cursor.changed(db, "runs")
     for output in run.get("artifacts", ()):
         db.execute("INSERT INTO outputs VALUES (%s,%s) ON CONFLICT DO NOTHING", (run["id"], identity(Path(output))))
 
@@ -89,6 +95,8 @@ class Catalog:
         with self.store.transaction() as db:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.store.schema,))
             db.execute("DELETE FROM templates")
+            page_cursor.changed(db, "templates")
+            page_cursor.changed(db, "profiles")
             for index, item in enumerate(templates):
                 if not item["id"].replace("-", "").isalnum():
                     raise ValueError("Invalid training profile identifier")
@@ -140,6 +148,7 @@ class Catalog:
             available = model_available(Path(asset["path"]), asset["format"])
             if available != row["available"]:
                 db.execute("UPDATE assets SET available=%s WHERE id=%s", (available, row["id"]))
+                page_cursor.changed(db, "assets")
 
     def get(self, table, identifier):
         query = {"profiles": "SELECT payload FROM profiles WHERE NOT removed AND id=%s",
@@ -170,4 +179,5 @@ class Catalog:
         with self.store.transaction() as db:
             if db.execute("""DELETE FROM assets WHERE kind='dataset' AND
                             (path_key=%s OR starts_with(path_key,%s))""", (key, key + os.sep)).rowcount:
+                page_cursor.changed(db, "assets")
                 bump(db)

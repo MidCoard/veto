@@ -103,3 +103,8 @@ CREATE TABLE IF NOT EXISTS managed_ranges (
     records bigint NOT NULL, split_bytes bigint NOT NULL,
     PRIMARY KEY (dataset, split, last_row)
 );
+
+ALTER TABLE managed_datasets ADD COLUMN IF NOT EXISTS tool_references bigint;
+UPDATE managed_datasets AS d SET tool_references = (
+    SELECT coalesce(sum(count), 0) FROM managed_tools WHERE dataset = d.id
+) WHERE tool_references IS NULL;

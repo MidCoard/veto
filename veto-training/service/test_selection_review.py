@@ -268,6 +268,10 @@ class SelectionReviewTest(unittest.TestCase):
         for index, identity in enumerate(identifiers):
             path = self.path.parent / f"evaluation-{identity}.json"
             os.utime(path, (100 + index, 100 + index))
+        first = report_menu(self.root, {})
+        second = report_menu(self.root, dict(page=2, cursor=first["cursor"]))
+        self.assertEqual(report_menu(self.root, dict(page=2)), second)
+        self.assertEqual(first, report_menu(self.root, dict(cursor=second["cursor"])))
         selected = identifiers[0]
         menu = report_menu(self.root, {"q": "STRASSE_7", "selected": selected, "page": 50})
         self.assertEqual((9, 1, 1, 2), (menu["count"], menu["total"], menu["page"], menu["selectedPage"]))

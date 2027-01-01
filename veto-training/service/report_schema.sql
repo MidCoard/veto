@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS report_files (
     menu_search text[] NOT NULL,
     row_count integer NOT NULL
 );
-CREATE INDEX IF NOT EXISTS report_files_order ON report_files (archive, modified DESC, filename DESC);
+DROP INDEX IF EXISTS report_files_order;
+CREATE INDEX IF NOT EXISTS report_files_seek ON report_files ((NOT archive) DESC, modified DESC, filename DESC);
 CREATE INDEX IF NOT EXISTS report_files_identity ON report_files (report_id);
 
 CREATE TABLE IF NOT EXISTS report_cases (

@@ -2,6 +2,7 @@ import {FAlert, FButton, FCheckbox, FCombobox, FDialog, FInput, FProgress, FSele
 import SampleCounts from './SampleCounts';
 import TrainerDisclosure from './TrainerDisclosure';
 import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
+import {pageNavigation} from './pageApi';
 import {RecordPager} from './recordList';
 import {action, formats, readActionResponse, type Dataset, type Snapshot} from './api';
 import {RecordEditor, RecordView, type Sample} from './SampleRecord';
@@ -23,7 +24,7 @@ const count = new Intl.NumberFormat('zh-CN');
 const pageSize = 20;
 const noPaths: readonly string[] = [];
 type Row = {id: string; name: string; split: string; enabled: boolean; records: number};
-type Page = {rows: Row[]; total: number; counts: Record<string, number>; disabled: number; revision: number};
+type Page = {cursor?: string | null; rows: Row[]; total: number; counts: Record<string, number>; disabled: number; revision: number};
 type RecordPage = {name: string; record: Sample; index: number; total: number; split: string; enabled: boolean};
 type DatasetEntry = Dataset & {duplicateName?: boolean};
 const titles = {
@@ -38,6 +39,7 @@ export default defineComponent((props: Props) => {
   const archived = ref(false);
   const upload = shallowRef<File>();
   const data = shallowRef<Page>();
+  const fileNavigation = pageNavigation();
   const query = ref('');
   const filter = ref('');
   const page = ref(0);
@@ -89,8 +91,8 @@ export default defineComponent((props: Props) => {
   let fileRequest: AbortController | undefined;
 
   function loadToolReferences(request: PageQuery, signal: AbortSignal, exclude: readonly string[]): Promise<BrowsePage<Choice>> {
-    const {owner, q, page, selected} = request;
-    return action(props.snapshot, `datasets/${owner}/tool_groups`, {q, page, selected, mode: 'references', exclude}, signal);
+    const {owner, q, page, selected, cursor} = request;
+    return action(props.snapshot, `datasets/${owner}/tool_groups`, {q, page, selected, cursor, mode: 'references', exclude}, signal);
   }
 
   async function selectDataset(id: string) {
@@ -142,13 +144,17 @@ export default defineComponent((props: Props) => {
     fileRequest = request;
     error.value = '';
     try {
+      const scope = JSON.stringify([id, query.value.trim(), filter.value]);
+      const target = page.value;
+      const cursor = fileNavigation.cursor(scope, target);
       const result = await action(props.snapshot, `datasets/${id}/browse`,
-        {query: query.value.trim(), split: filter.value, page: page.value}, request.signal);
+        {query: query.value.trim(), split: filter.value, page: target, cursor}, request.signal);
       if (request.signal.aborted) return;
       const lastPage = Math.max(0, Math.ceil(result.total / pageSize) - 1);
       if (page.value > lastPage) {
         page.value = lastPage;
       } else {
+        fileNavigation.accept(scope, target, result.cursor);
         data.value = result;
       }
     } catch (cause) {

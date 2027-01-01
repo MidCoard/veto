@@ -26,7 +26,12 @@ CREATE INDEX IF NOT EXISTS reference_menu_name ON reference_dataset_menu (name);
 CREATE INDEX IF NOT EXISTS download_jobs_search ON download_jobs USING gin (search_grams(search_text));
 CREATE INDEX IF NOT EXISTS evaluation_plans_search ON evaluation_plans USING gin (search_grams(search_text));
 CREATE INDEX IF NOT EXISTS report_files_search ON report_files USING gin (search_grams(menu_search)) WHERE state = 'completed';
-CREATE INDEX IF NOT EXISTS completed_reports ON report_files (archive, modified DESC, filename DESC) WHERE state = 'completed';
+DROP INDEX IF EXISTS completed_reports;
+CREATE INDEX IF NOT EXISTS completed_report_seek
+    ON report_files ((NOT archive) DESC, modified DESC, filename DESC) WHERE state = 'completed';
+CREATE TABLE IF NOT EXISTS page_versions (
+    collection text PRIMARY KEY, version text NOT NULL
+);
 CREATE INDEX IF NOT EXISTS managed_file_count ON managed_files (dataset);
 CREATE INDEX IF NOT EXISTS managed_menu_default ON managed_datasets
     ((counts = '{"train":0,"validation":0,"test":0}'::jsonb), sort_key, id) WHERE NOT archived;

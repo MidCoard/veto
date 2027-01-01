@@ -164,6 +164,11 @@ class DatasetTests(unittest.TestCase):
             self.assertEqual(20021, tail["total"])
             self.assertEqual(["tail"], [item["name"] for item in tail["rows"]])
             self.assertEqual(tail["rows"], self.store.browse(self.identifier, dict(query="tail"))["rows"])
+            middle = self.store.browse(self.identifier, dict(page=500))
+            following = self.store.browse(self.identifier, dict(page=501, cursor=middle["cursor"]))
+            self.assertEqual(self.store.browse(self.identifier, dict(page=501)), following)
+            self.assertEqual(middle, self.store.browse(self.identifier, dict(page=500, cursor=following["cursor"])))
+            self.assertEqual(1, self.store.browse(self.identifier, dict(split="test", cursor=tail["cursor"]))["total"])
             for page in (1, 499, 500, 501, 999, 1000):
                 middle = self.store.browse(self.identifier, dict(page=page, split="train"))
                 self.assertEqual(list(range(20 * page, 20 * page + 20)), [int(row["id"]) for row in middle["rows"]])
@@ -199,6 +204,11 @@ class DatasetTests(unittest.TestCase):
             self.assertTrue(all(row["duplicateName"] for row in menu["items"]))
             self.assertEqual(2, menu["selectedPage"])
             self.assertEqual(reference, menu["defaultDataset"])
+            all_sources = dict(kind="evaluationDatasets")
+            first = self.store.menu(all_sources, (reference,))
+            last = self.store.menu(dict(all_sources, page=2, cursor=first["cursor"]), (reference,))
+            self.assertEqual(self.store.menu(dict(all_sources, page=2), (reference,)), last)
+            self.assertEqual(first, self.store.menu(dict(all_sources, cursor=last["cursor"]), (reference,)))
             self.assertIsNone(self.store.default_dataset("instruction"))
         self.store.mutate(duplicate, "archive", dict(datasetRevision=0))
         self.assertEqual(0, self.store.menu(dict(kind="datasets", q="Batch 10"))["total"])
@@ -476,6 +486,9 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(["search-g"], [group["function"]["name"] for group in page["items"]])
         self.assertEqual({"signature": selected, "function": functions[0], "count": 1}, page["selected"])
         self.assertEqual(2, page["selectedPage"])
+        first = self.store.tool_groups(identifier, dict(q="search-", cursor=page["cursor"], selected=selected))
+        self.assertEqual(page, self.store.tool_groups(identifier, dict(q="search-", page=2, cursor=first["cursor"],
+                                                                       selected=selected)))
 
         with patch.object(self.store, "metadata", side_effect=AssertionError("reference picker opened manifest")):
             choices = self.store.tool_groups(identifier, dict(mode="references", q="SELECT", exclude=["select-A"]))

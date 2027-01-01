@@ -810,6 +810,41 @@ class ServiceTest(unittest.TestCase):
         for query in ("%", "_", "same copy-1"):
             self.assertEqual(0, records(self.manager, dict(kind="profiles", q=query))["total"])
 
+    def test_cursor_skips_ranking_and_counts_and_refreshes_after_catalog_changes(self):
+        for i in range(14):
+            self.action("profiles/create", name=f"Indexed {i}", settings=self.custom_settings())
+        params = dict(kind="profiles", q="indexed", selected="secret")
+        first = records(self.manager, params)
+        self.assertTrue(first["cursor"])
+        with self.manager.store.transaction() as db:
+            with patch.object(db, "execute", wraps=db.execute) as traced:
+                second = records(self.manager, dict(params, page=2, cursor=first["cursor"]))
+                last = records(self.manager, dict(params, page=3, cursor=second["cursor"]))
+                back = records(self.manager, dict(params, page=2, cursor=last["cursor"]))
+                refreshed = records(self.manager, dict(params, page=2, cursor=back["cursor"]))
+            statements = " ".join(str(call.args[0]).lower() for call in traced.call_args_list)
+            self.assertNotIn("count(*)", statements)
+            self.assertNotIn("offset %s", statements)
+        self.assertEqual(second, back)
+        self.assertEqual(back, refreshed)
+        self.assertEqual(records(self.manager, dict(params, page=2)), second)
+        self.assertEqual([f"Indexed {i}" for i in range(14)],
+                         [item["name"] for group in (first, second, last) for item in group["items"]])
+        for other in (dict(q="Indexed 1"), dict(selected=last["items"][0]["id"]), dict(page=3),
+                      dict(kind="templates", q=""), dict(cursor="unknown")):
+            request = dict(params, page=2, cursor=first["cursor"])
+            request.update(other)
+            actual = records(self.manager, request)
+            request.pop("cursor")
+            self.assertEqual(records(self.manager, request), actual)
+        removed = first["items"][-1]["id"]
+        self.action(f"profiles/{removed}/remove")
+        changed = records(self.manager, dict(params, page=2, cursor=first["cursor"]))
+        self.assertEqual(13, changed["total"])
+        self.assertEqual(records(self.manager, dict(params, page=2)), changed)
+        self.action("profiles/create", name="Indexed more", settings=self.custom_settings())
+        self.assertEqual(14, records(self.manager, dict(params, page=3, cursor=changed["cursor"]))["total"])
+
     def test_indexed_search_keeps_field_boundaries_and_literal_unicode(self):
         with self.manager.store.transaction() as db:
             db.execute("""
