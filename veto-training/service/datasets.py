@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -48,22 +49,7 @@ def json_empty_call(message):
 
 
 def normalize_native(record, migrate_empty=False):
-    replacements = {
-        "After all imports succeed, respond exactly DONE.":
-            "After all imports succeed, finish with empty assistant content and no tool calls.",
-        "If there are no credentials, respond exactly DONE without calling a tool.":
-            "If there are no credentials, finish with empty assistant content and do not call a tool.",
-        'After all imports succeed, respond exactly {"tool_calls":[]}.':
-            "After all imports succeed, finish with empty assistant content and no tool calls.",
-        'If there are no credentials, respond exactly {"tool_calls":[]} without calling a tool.':
-            "If there are no credentials, finish with empty assistant content and do not call a tool.",
-    }
     for message in record.get("messages", []):
-        content = message.get("content")
-        if isinstance(content, str):
-            for old, new in replacements.items():
-                content = content.replace(old, new)
-            message["content"] = content
         if message.get("role") != "assistant":
             continue
         if migrate_empty and json_empty_call(message):
@@ -105,6 +91,8 @@ def valid(record):
     if isinstance(record.get("messages"), list) and isinstance(record.get("tool_refs"), list):
         messages = record["messages"]
         references = record["tool_refs"]
+        if record.get("assistant_loss", "all") not in ("all", "last"):
+            raise ValueError("assistant_loss 必须为 all 或 last。")
         if any(not isinstance(name, str) or not name.strip() for name in references) or len(set(references)) != len(references):
             raise ValueError("工具引用必须是不同的工具名称。")
         if not messages:
@@ -164,6 +152,23 @@ def remove_tree(path):
         shutil.rmtree(path)
 
 
+def reframe(record, prefix, suffix, instruction):
+    """Only the operator's fixed text may cross into the system message."""
+    if valid(record) != "native_tools":
+        raise ValueError("需要原生工具调用样本。")
+    messages = record["messages"]
+    if (len(messages) < 3 or messages[0]["role"] != "system" or messages[1]["role"] != "user"
+            or not all(isinstance(message.get("content"), str) for message in messages[:2])
+            or any(message["role"] == "system" for message in messages[2:])):
+        raise ValueError("需要以一条系统消息和一条用户消息开头。")
+    content = messages[1]["content"]
+    end = len(content) - len(suffix)
+    if end < len(prefix) or not content.startswith(prefix) or not content.endswith(suffix):
+        raise ValueError("用户消息与模板首尾不匹配，请检查空格和换行。")
+    messages[1]["content"] = content[len(prefix):end]
+    messages[0]["content"] += "\n" + instruction
+
+
 class Datasets:
     def __init__(self, root, reserve=lambda size: None):
         self.root = root
@@ -176,6 +181,8 @@ class Datasets:
         chunks, data, count = [], bytearray(), 0
         for record in records:
             line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if len(line) > MAX_RECORD + 1:
+                raise ValueError("单条样本超过 1 MB。")
             if count and (count >= SHARD_RECORDS or len(data) + len(line) > SHARD_BYTES):
                 chunks.append(bytes(data))
                 data.clear()
@@ -193,6 +200,9 @@ class Datasets:
         return files
 
     def recover(self):
+        for pending in self.root.glob("derive-*.pending"):
+            if re.fullmatch(r"derive-[0-9a-f]{16}\.pending", pending.name):
+                remove_tree(pending)
         for metadata in self.root.glob("*/dataset.json"):
             path = self.directory(metadata.parent.name)
             meta = read(metadata)
@@ -329,6 +339,30 @@ class Datasets:
     def metadata(self, identifier):
         path = self.directory(identifier)
         return path, read(path / "dataset.json")
+
+    def snapshot_owner(self, training, validation):
+        if training.name != "train.jsonl" or validation.name != "validation.jsonl" or training.parent != validation.parent:
+            return None
+        folder = training.parent
+        try:
+            identifier, exports, revision = folder.relative_to(self.root).parts
+            if exports != "exports" or not re.fullmatch(r"\d+-[0-9a-f]{8}", revision):
+                return None
+            dataset = self.directory(identifier)
+            manifest = folder / "manifest.json"
+            for path in (dataset / "exports", folder, manifest, training, validation):
+                if path.is_symlink() or path.is_junction():
+                    return None
+            if not all(path.is_file() for path in (manifest, training, validation)):
+                return None
+            exported = read(manifest)
+            counts = exported["counts"]
+            if (exported["dataset"] == identifier and exported["revision"] == int(revision.split("-", 1)[0])
+                    and all(type(counts[split]) is int and counts[split] > 0 for split in ("train", "validation"))):
+                return identifier
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        return None
 
     def browse(self, identifier, payload):
         _, meta = self.metadata(identifier)
@@ -486,6 +520,91 @@ class Datasets:
             if job["status"] == "running":
                 job["thread"].join(timeout=5)
 
+    def derive(self, path, meta, payload, preview):
+        template, instruction = payload.get("template"), payload.get("instruction")
+        if meta["format"] != "native_tools":
+            raise ValueError("仅工具调用数据集支持按消息模板创建副本。")
+        if not isinstance(template, str) or template.count("{{input}}") != 1 or len(template) > 32_000:
+            raise ValueError("原模板必须包含一个 {{input}}，最多 32,000 字。")
+        if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 32_000:
+            raise ValueError("请填写追加的系统指令，最多 32,000 字。")
+        prefix, suffix = template.split("{{input}}")
+        counts = {"train": 0, "validation": 0}
+        files = [item for item in meta["files"].values() if item["enabled"] and item["split"] in counts]
+        if not files:
+            raise ValueError("没有启用的训练或验证文件。")
+        name = payload.get("name")
+        if not preview:
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
+                raise ValueError("请输入 1–80 个字符的副本名称。")
+            if len(self.catalog()) >= 50:
+                raise ValueError("最多 50 个数据集。")
+        tools = {tool["function"]["name"] for tool in meta["tools"]}
+        first, total = None, 0
+        result = {}
+        identifier = secrets.token_hex(8)
+        pending = self.root / f"derive-{identifier}.pending"
+        if not preview:
+            pending.mkdir()
+        try:
+            if not preview:
+                (pending / "files").mkdir()
+            for item in files:
+                file = path / "files" / item["file"]
+                if (not re.fullmatch(r"[0-9a-f]{32}\.jsonl", item["file"]) or file.resolve() != file
+                        or file.stat().st_size != item["bytes"] or item["bytes"] > SHARD_BYTES):
+                    raise ValueError("源文件已变化或路径无效。")
+                rows = []
+                with file.open("rb") as stream:
+                    while raw := stream.readline(MAX_RECORD + 2):
+                        if len(raw) > MAX_RECORD + 1:
+                            raise ValueError("单条样本超过 1 MB。")
+                        if not raw.strip():
+                            continue
+                        if len(rows) >= SHARD_RECORDS:
+                            raise ValueError("文件记录数超过分片限制。")
+                        row = json.loads(raw)
+                        try:
+                            reframe(row, prefix, suffix, instruction)
+                            if not tools.issuperset(row["tool_refs"]):
+                                raise ValueError("样本引用了未知工具。")
+                        except ValueError as error:
+                            raise ValueError(f"{item['name']} 第 {len(rows) + 1} 条。{error}") from error
+                        if first is None:
+                            first = dict(system=row["messages"][0]["content"], user=row["messages"][1]["content"])
+                        rows.append(row)
+                if len(rows) != item["records"]:
+                    raise ValueError("文件记录数已变化，请刷新后重试。")
+                counts[item["split"]] += len(rows)
+                shards = self.shard(rows, item["name"], item["split"], True)
+                shard_bytes = sum(entry["bytes"] for entry in shards.values())
+                total += shard_bytes
+                if total > MAX_BYTES:
+                    raise ValueError("训练副本超过 300 MB。")
+                if not preview:
+                    self.reserve(shard_bytes)
+                for key, entry in shards.items():
+                    data = entry.pop("content")
+                    entry["records"] = data.count(b"\n")
+                    if not preview:
+                        with (pending / "files" / entry["file"]).open("xb") as output:
+                            output.write(data)
+                            output.flush()
+                            os.fsync(output.fileno())
+                    result[key] = entry
+            if first is None:
+                raise ValueError("没有可复制的样本。")
+            if preview:
+                return dict(first, counts=counts)
+            self.reserve(32_000_000)
+            write(pending / "dataset.json", dict(version=5, name=name.strip(), format="native_tools",
+                                                 revision=1, files=result, tools=meta["tools"]))
+            pending.rename(self.root / identifier)
+            return dict(id=identifier, revision=1)
+        finally:
+            if not preview:
+                remove_tree(pending)
+
     def mutate(self, identifier, operation, payload, source=None):
         if self.active_job(identifier):
             raise ValueError("批量定义任务正在执行，请完成后重试。")
@@ -506,6 +625,8 @@ class Datasets:
             return {"revision": meta["revision"]}
         if meta.get("archived"):
             raise ValueError("请先恢复此数据集。")
+        if operation in ("derive_preview", "derive"):
+            return self.derive(path, meta, payload, operation == "derive_preview")
         if operation == "import":
             if source is None or not source.is_file() or source.stat().st_size > MAX_BYTES:
                 raise ValueError("请选择不超过 300 MB 的 JSONL 文件。")

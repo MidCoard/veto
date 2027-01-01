@@ -25,7 +25,8 @@ final class TrainingProcess {
             throws IOException, InterruptedException {
         if (Thread.interrupted())
             throw new InterruptedException("Training cancelled before launch");
-        if (System.nanoTime() >= deadline) throw new IOException("Training deadline exceeded");
+        if (deadlineReached(System.nanoTime(), deadline))
+            throw new IOException("Training deadline exceeded");
         var builder =
                 new ProcessBuilder(command)
                         .directory(workingDirectory.toFile())
@@ -60,10 +61,11 @@ final class TrainingProcess {
         Throwable failure = null;
         try {
             while (process.isAlive()) {
+                descendants.removeIf(child -> !child.isAlive());
                 descendants.addAll(process.descendants().toList());
                 if (process.waitFor(100, TimeUnit.MILLISECONDS)) break;
                 if (drain.isDone()) drain.get();
-                if (System.nanoTime() >= deadline)
+                if (deadlineReached(System.nanoTime(), deadline))
                     throw new IOException("Training deadline exceeded");
             }
             drain.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
@@ -78,6 +80,7 @@ final class TrainingProcess {
             failure = e;
             throw e;
         } finally {
+            boolean interrupted = Thread.interrupted() || failure instanceof InterruptedException;
             try {
                 Throwable retirementFailure = null;
                 try {
@@ -88,17 +91,22 @@ final class TrainingProcess {
                             refused = true;
                     }
                     var retired = process.isAlive() ? process.destroyForcibly() : process;
-                    if (!retired.waitFor(5, TimeUnit.SECONDS))
-                        throw new IOException("Training child did not retire");
-                    if (refused)
-                        throw new IOException("A training descendant could not be stopped");
-                    for (var child : descendants) {
+                    long retirementDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    // Wait on the child process itself so Windows releases its working directory.
+                    while (true) {
                         try {
-                            child.onExit().get(5, TimeUnit.SECONDS);
-                        } catch (ExecutionException | TimeoutException e) {
-                            throw new IOException("Training descendant did not retire", e);
+                            if (!retired.waitFor(
+                                    Math.max(0, retirementDeadline - System.nanoTime()),
+                                    TimeUnit.NANOSECONDS))
+                                throw new IOException("Training subprocess did not retire");
+                            break;
+                        } catch (InterruptedException again) {
+                            interrupted = true;
                         }
                     }
+                    if (refused)
+                        throw new IOException("A training descendant could not be stopped");
+                    for (var child : descendants) awaitRetirement(child, retirementDeadline);
                 } catch (Throwable e) {
                     retirementFailure = e;
                     throw e;
@@ -107,7 +115,15 @@ final class TrainingProcess {
                         drain.cancel(true);
                         readerThread.interrupt();
                         process.getInputStream().close();
-                        readerThread.join(1000);
+                        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                        while (readerThread.isAlive()
+                                && !deadlineReached(System.nanoTime(), until)) {
+                            try {
+                                readerThread.join(10);
+                            } catch (InterruptedException again) {
+                                interrupted = true;
+                            }
+                        }
                         if (readerThread.isAlive())
                             throw new IOException("Training output reader did not retire");
                     } catch (Throwable cleanup) {
@@ -118,7 +134,32 @@ final class TrainingProcess {
             } catch (Throwable cleanup) {
                 if (failure != null) failure.addSuppressed(cleanup);
                 else throw cleanup;
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
         }
+    }
+
+    static void awaitRetirement(@NonNull ProcessHandle child, long deadline) throws IOException {
+        // A dead process can still have a pending onExit notification (JDK contract).
+        // Ownership ends when the process is gone, not when that notification runs.
+        boolean interrupted = false;
+        try {
+            while (child.isAlive()) {
+                if (deadlineReached(System.nanoTime(), deadline))
+                    throw new IOException("Training descendant did not retire: " + child.pid());
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException again) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    static boolean deadlineReached(long now, long deadline) {
+        return deadline - now <= 0;
     }
 }

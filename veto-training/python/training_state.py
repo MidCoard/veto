@@ -59,7 +59,23 @@ class EpochSampler(Sampler):
         return iter(torch.randperm(self.size, generator=generator).tolist())
 
 
+def diagnostic_inputs(inputs):
+    inputs = dict(inputs)
+    diagnostics = dict(inputs.pop("_veto_diagnostics", {}))
+    sample_ids = inputs.pop("_veto_sample_id", None)
+    if sample_ids is not None:
+        diagnostics["sample_ids"] = sample_ids.tolist()
+    if "input_tokens" not in diagnostics and "input_ids" in inputs:
+        diagnostics["input_tokens"] = int(inputs["input_ids"].shape[-1])
+    return inputs, diagnostics
+
+
 class ResumableTrainer(Trainer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.validation_completed = 0
+        self.validation_total = 0
+
     def _get_train_sampler(self, train_dataset=None):
         dataset = self.train_dataset if train_dataset is None else train_dataset
         if dataset is None:
@@ -73,13 +89,7 @@ class ResumableTrainer(Trainer):
             self.diagnostic_optimizer_step = optimizer_step
             self.diagnostic_micro_step = 0
         self.diagnostic_micro_step += 1
-        inputs = dict(inputs)
-        diagnostics = inputs.pop("_veto_diagnostics", {})
-        sample_ids = inputs.pop("_veto_sample_id", None)
-        if sample_ids is not None:
-            diagnostics["sample_ids"] = sample_ids.tolist()
-        if "input_tokens" not in diagnostics and "input_ids" in inputs:
-            diagnostics["input_tokens"] = int(inputs["input_ids"].shape[-1])
+        inputs, diagnostics = diagnostic_inputs(inputs)
         event = {"timestamp": time.time(), "optimizer_step": optimizer_step,
                  "micro_step": self.diagnostic_micro_step, **diagnostics}
         monitor = getattr(self, "runtime_monitor", None)
@@ -106,10 +116,40 @@ class ResumableTrainer(Trainer):
                 monitor.progress(phase="micro_complete")
             return result
 
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
+        dataset = self.eval_dataset if eval_dataset is None else eval_dataset
+        self.validation_completed = 0
+        self.validation_total = len(dataset) if dataset is not None else 0
+        monitor = getattr(self, "runtime_monitor", None)
+        if monitor:
+            monitor.progress(phase="validation_preparing", optimizer_step=self.state.global_step,
+                             micro_step=None, sample_ids=None, input_tokens=None, supervised_tokens=None)
+        print(json.dumps({"type": "validation_progress", "timestamp": time.time(),
+                          "validation_completed": 0, "validation_total": self.validation_total,
+                          "validation_optimizer_step": self.state.global_step}), flush=True)
+        return super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
+        inputs, diagnostics = diagnostic_inputs(inputs)
+        monitor = getattr(self, "runtime_monitor", None)
+        location = dict(optimizer_step=self.state.global_step, micro_step=None, **diagnostics)
+        if monitor:
+            monitor.progress(phase="validation_forward", **location)
+        print(json.dumps({"type": "validation_start", "timestamp": time.time(),
+                          "phase": "validation_forward", **location}), flush=True)
+        result = super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
+        if monitor:
+            monitor.progress(phase="validation_batch_complete")
+        self.validation_completed += int(inputs["input_ids"].shape[0])
+        print(json.dumps({"type": "validation_progress", "timestamp": time.time(),
+                          "phase": "validation_batch_complete", **location,
+                          "validation_completed": self.validation_completed,
+                          "validation_total": self.validation_total,
+                          "validation_optimizer_step": self.state.global_step}), flush=True)
+        return result
+
     def _rotate_checkpoints(self, use_mtime=False, output_dir=None):
         return
-
-
 
 class StepStallWatchdog(TrainerCallback):
     """Mark optimizer boundaries for the independent runtime watchdog."""
@@ -164,9 +204,10 @@ def run_signature(args):
             "lora_r", "lora_alpha", "lora_dropout", "max_seq_length", "prompt_format", "checkpoint_steps",
             "early_stopping_patience")},
         "code": {name: digest(Path(__file__).with_name(name))
-                 for name in ("train.py", "training_state.py")},
+                 for name in ("train.py", "training_state.py", "runtime_monitor.py", "model_loading.py",
+                              "training_attention.py")},
         "versions": {name: importlib.metadata.version(name)
-                     for name in ("torch", "transformers", "peft", "datasets", "bitsandbytes", "accelerate")},
+                     for name in ("torch", "transformers", "peft", "datasets", "bitsandbytes", "accelerate", "safetensors")},
     }
 
 

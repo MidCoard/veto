@@ -77,16 +77,16 @@ def remove_generated(path):
 def merge_adapter(base_model, output, adapter):
     import torch
     from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
+    from model_loading import load_pretrained_model
 
     output = Path(output)
     temporary = output / "merged.exporting"
     remove_generated(temporary)
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=False)
-    clean_base = AutoModelForCausalLM.from_pretrained(
+    clean_base = load_pretrained_model(
         base_model,
         device_map="cpu",
-        trust_remote_code=False,
         torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
     )
     adapter_model = PeftModel.from_pretrained(clean_base, str(adapter))

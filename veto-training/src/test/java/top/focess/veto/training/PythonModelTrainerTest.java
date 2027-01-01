@@ -189,6 +189,7 @@ class PythonModelTrainerTest {
         var trainer = trainer(root, Duration.ofSeconds(15));
         var request = request(root, "sleep");
         var started = new CompletableFuture<Long>();
+        var childPid = new AtomicReference<Long>();
         var failure = new AtomicReference<Throwable>();
         var caller =
                 Thread.ofVirtual()
@@ -198,6 +199,9 @@ class PythonModelTrainerTest {
                                         trainer.train(
                                                 request,
                                                 line -> {
+                                                    if (line.startsWith("child="))
+                                                        childPid.set(
+                                                                Long.parseLong(line.substring(6)));
                                                     if (line.startsWith("pid=")
                                                             && !started.complete(
                                                                     Long.parseLong(
@@ -217,6 +221,10 @@ class PythonModelTrainerTest {
             assertFalse(caller.isAlive());
             assertInstanceOf(InterruptedException.class, failure.get());
             assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
+            assertFalse(
+                    ProcessHandle.of(Objects.requireNonNull(childPid.get()))
+                            .map(ProcessHandle::isAlive)
+                            .orElse(false));
         } finally {
             caller.interrupt();
             caller.join(7000);

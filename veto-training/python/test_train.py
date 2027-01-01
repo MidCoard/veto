@@ -1,9 +1,10 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from train import NativeToolCollator, relative_log_path, tokenize_function, select_supervised_logits
+from train import NativeToolCollator, load_dataset, relative_log_path, tokenize_function, select_supervised_logits
 
 
 class TrainingLogPathTest(unittest.TestCase):
@@ -76,6 +77,10 @@ class TrainingLogPathTest(unittest.TestCase):
         result = tokenize_function(batch, tokenizer, 256, "native_tools")
         target = "".join(chr(value) for value in result["labels"][0] if value != -100)
         self.assertEqual("import(password)!!", target)
+        replay = tokenize_function(dict(batch, assistant_loss=["last"]), tokenizer, 256, "native_tools")
+        self.assertEqual([-100] * (len(replay["input_ids"][0]) - 1) + [ord("!")], replay["labels"][0])
+        with self.assertRaisesRegex(ValueError, "assistant_loss"):
+            tokenize_function(dict(batch, assistant_loss=["unknown"]), tokenizer, 256, "native_tools")
         self.assertEqual(batch["tools"][0], tokenizer.assert_tools)
         self.assertEqual(2, len(tokenizer.assert_tools))
         self.assertLess(len(result["labels"][0]), 256)
@@ -86,14 +91,33 @@ class TrainingLogPathTest(unittest.TestCase):
             tokenize_function(batch, tokenizer, 256, "native_tools", {"completed": 0, "total": 2})
             emit.assert_called_once_with("prepare", prepare_step=1, prepare_total=2)
 
+    def test_native_dataset_loading_preserves_omitted_fields(self):
+        negative = {"messages": [{"role": "user", "content": "ordinary"}, {"role": "assistant", "content": ""}],
+                    "tools": []}
+        completion = {"assistant_loss": "last", "messages": [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "import_credential", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "call1", "content": "cred_synthetic"},
+            {"role": "assistant", "content": ""}],
+            "tools": [{"function": {"parameters": {"anyOf": [{"properties": {"startText": {"type": "string"}}},
+                                                              {"properties": {}}]}}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in (negative, completion)), encoding="utf-8")
+            loaded = load_dataset(path, path)["train"]
+            self.assertEqual(["all", "last"], list(loaded["assistant_loss"]))
+            for expected, actual in zip((negative, completion), loaded, strict=True):
+                self.assertEqual(expected["messages"], json.loads(actual["messages"]))
+                self.assertEqual(expected["tools"], json.loads(actual["tools"]))
+
     def test_collator_collects_cpu_token_metadata(self):
         import torch
         batch = {"input_ids": torch.tensor([[1, 2, 3]]),
                  "labels": torch.tensor([[-100, 2, 3]])}
         with patch("transformers.DataCollatorForSeq2Seq") as factory:
             factory.return_value.return_value = batch
-            result = NativeToolCollator(object())([])
-        self.assertEqual({"input_tokens": 3, "supervised_tokens": 2}, result["_veto_diagnostics"])
+            result = NativeToolCollator(object())([{"_veto_sample_id": 7, "input_ids": [1, 2, 3]}])
+        self.assertEqual({"sample_ids": [7], "input_tokens": 3, "supervised_tokens": 2}, result["_veto_diagnostics"])
+        self.assertNotIn("_veto_sample_id", factory.return_value.call_args.args[0][0])
 
     def test_raw_prompts_mask_input_and_padding_but_train_output_and_eos(self):
         class Tokenizer:

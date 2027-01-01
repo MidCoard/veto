@@ -1,10 +1,41 @@
 export type Settings = Record<string, string>;
-export type Profile = {id:string;name:string;enabled:boolean;purpose?:string;counts?:Record<string,number|null>;settings:Settings};
+export type Profile = {id:string;name:string;enabled:boolean;purpose?:string;datasetId?:string|null;counts?:Record<string,number|null>;settings:Settings};
 export type Download = {id:string;repo:string;status:string;downloaded:number;total:number;message?:string};
-export type Run = {name?:string;archived?:boolean;id:string;profile:string;status:string;updated:string;message?:string;output:string;progress:Record<string,number>;checkpoints:string[];artifacts?:string[];exportReady?:boolean};
+export type RuntimeDiagnostic = {
+ kind:string; native_process_exit_code?:number|null; message?:string|null; attribution?:string; exception_type?:string; phase?:string;
+ message_status?:string; raw_event_data?:string;
+ optimizer_step?:number|null; micro_step?:number|null; sample_ids?:number[]|null; input_tokens?:number|null;
+ cuda_error_code?:string|number|null; progress_state?:string; seconds_without_progress?:number;
+ timestamp?:number; discovered_at?:number;
+ provider?:string; event_id?:number; incomplete?:boolean;
+};
+export type TrainingReport = {
+ readonly validations: readonly {step:number;epoch:number;loss:number}[];
+ readonly bestCheckpoint: string|null;
+ readonly earlyStopped: boolean;
+};
+export type QualityMetric = Readonly<{label:string; unit:'count'|'rate'; value:number; warning:boolean}>;
+export type QualityReport = {
+ readonly model: string;
+ readonly status: 'running'|'completed'|'failed';
+ readonly completed: number;
+ readonly total: number;
+ readonly exported?: readonly QualityMetric[];
+ readonly baseline?: readonly QualityMetric[];
+};
+export type Run = {diagnostic?:RuntimeDiagnostic;monitorStatus?:RuntimeDiagnostic;name?:string;archived?:boolean;id:string;profile:string;status:string;updated:string;message?:string;output:string;progress:Record<string,number>;checkpoints:string[];artifacts?:string[];unavailableArtifacts?:string[];exportReady?:boolean;trainingReport?:TrainingReport|null;qualityReport?:QualityReport|{status:'invalid'|'unavailable'}|null};
 export type Asset = {id:string;kind:'model'|'dataset';name:string;path:string;format:string;available:boolean;trainable:boolean;bytes:number|null;tasks:string[];runs:string[]};
 export type Dataset = {archived?:boolean;id:string;name:string;format:string;revision:number};
-export type Snapshot = {downloads?:Download[];datasets?:Dataset[];revision:number;csrf:string;busy:boolean;stopping:boolean;backendUrl:string;profiles:Profile[];runs:Run[];assets:Asset[];templates:{id:string;name:string;settings:Settings}[]};
+export type Capacity = {error:string} | {
+  usedBytes:number; limitBytes:number|null; stateBytes:number; datasetBytes:number;
+  reportBytes:number; stateLimitBytes:number; modelLimitBytes:number; headroomBytes:number; warning?:string;
+};
+export type Snapshot = {
+  profileLimitIssue?:string|null; runLimitIssue?:string|null;
+  capacity?:Capacity; storage?:Record<string,number|null>; reserveBytes?:number;
+  backend?:string; frontend?:string;
+  evaluation?:{status:'idle'|'running'|'failed'|'cancelled'|'completed';model?:string;processed?:number;total?:number;message?:string;revision?:number};
+  downloads?:Download[];datasets?:Dataset[];revision:number;csrf:string;busy:boolean;stopping:boolean;backendUrl:string;profiles:Profile[];runs:Run[];assets:Asset[];templates:{id:string;name:string;settings:Settings}[]};
 export const active = new Set(['starting','running','pause_pending','pausing','exporting']);
 export const status:Record<string,string> = {starting:'加载中',running:'训练中',pause_pending:'等待暂停',pausing:'正在保存',paused:'已暂停',completed:'已导出',failed:'失败',interrupted:'已中断',exporting:'导出中'};
 export const formats = {native_tools:'工具调用',instruction:'指令与回答',raw:'原始提示词与回答'};
@@ -19,6 +50,14 @@ export const fields: {key:string;label:string;min?:number;max?:number;step?:numb
  {key:'checkpoint.steps',label:'保存间隔（步）',min:1,max:100000}
 ];
 export class ApiError extends Error { constructor(message:string,public field?:string) { super(message); } }
+export async function readActionResponse(response:Response, fallback='操作失败') {
+ const body=await response.json().catch(()=>null);
+ if (!response.ok || body === null) {
+   throw new ApiError(typeof body?.error==='string' ? body.error : fallback,
+     typeof body?.field==='string' ? body.field : undefined);
+ }
+ return body;
+}
 export async function getSnapshot(signal?:AbortSignal):Promise<Snapshot> {
  const response=await fetch('/api/state',{signal});
  if(!response.ok) throw new Error('无法读取训练状态');
@@ -26,7 +65,5 @@ export async function getSnapshot(signal?:AbortSignal):Promise<Snapshot> {
 }
 export async function action(snapshot:Snapshot,path:string,values:Record<string,unknown>={}) {
  const response=await fetch(`/api/${path}`,{method:'POST',headers:{'Content-Type':'application/json','X-Veto-CSRF':snapshot.csrf},body:JSON.stringify({revision:snapshot.revision,...values}),signal:AbortSignal.timeout(path.startsWith('datasets/') || path.startsWith('downloads/') || path.startsWith('profiles/') ? 180000 : 15000)});
- const body=await response.json();
- if(!response.ok) throw new ApiError(body.error || '操作失败',body.field);
- return body;
+ return readActionResponse(response);
 }

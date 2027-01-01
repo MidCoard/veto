@@ -13,7 +13,7 @@
     "Select/Listbox"
   ],
   "ownership": {
-    "Select/Listbox": "MUI"
+    "Select/Listbox": "@focess/ui"
   },
   "requiredCommands": [
     "unit"

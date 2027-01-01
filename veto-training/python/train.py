@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from runtime_paths import TRAINING_WORK, configure_caches
+from model_loading import load_pretrained_model
 
 configure_caches()
 
@@ -117,28 +118,37 @@ def setup_environment(args):
     return out_dir
 
 
+def read_training_records(path):
+    records = []
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if "messages" in record and "tools" in record:
+                scope = record.setdefault("assistant_loss", "all")
+                if scope not in ("all", "last"):
+                    raise ValueError("Native tool assistant_loss must be all or last")
+                # Arrow struct inference fills fields omitted by other roles or schema branches.
+                # Keep both native structures as JSON until the chat template consumes them.
+                record["messages"] = json.dumps(record["messages"], ensure_ascii=False)
+                record["tools"] = json.dumps(record["tools"], ensure_ascii=False)
+            records.append(record)
+    return records
+
+
 def load_dataset(data_path: Path, eval_path: Path | None) -> tuple:
     """Load JSONL training data into HuggingFace Dataset."""
     from datasets import Dataset, DatasetDict
 
-    records = []
-    with open(data_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
-
+    records = read_training_records(data_path)
     print(f"[OK] Loaded {len(records)} training records from {data_path.name}")
 
     train_dataset = Dataset.from_list(records)
 
     evals = []
     if eval_path and eval_path.exists():
-        with open(eval_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    evals.append(json.loads(line))
+        evals = read_training_records(eval_path)
         print(f"[OK] Loaded {len(evals)} evaluation records from {eval_path.name}")
     else:
         # Split off 5% for eval if no separate file
@@ -201,7 +211,13 @@ def tokenize_function(examples, tokenizer, max_length: int, prompt_format="instr
 def tokenize_tool_messages(examples, tokenizer, max_length, progress=None):
     """Use the model's native chat/tool template; supervise assistant turns only."""
     result = {"input_ids": [], "attention_mask": [], "labels": []}
-    for messages, tools in zip(examples["messages"], examples["tools"], strict=True):
+    scopes = examples.get("assistant_loss", ["all"] * len(examples["messages"]))
+    for messages, tools, scope in zip(examples["messages"], examples["tools"], scopes, strict=True):
+        if scope not in ("all", "last"):
+            raise ValueError("Native tool assistant_loss must be all or last")
+        if isinstance(messages, str):
+            messages = json.loads(messages)
+            tools = json.loads(tools)
         if not messages or messages[-1]["role"] != "assistant":
             raise ValueError("Tool training records must end with an assistant turn")
         rendered = tokenizer.apply_chat_template(messages, tools=tools, tokenize=False,
@@ -210,8 +226,9 @@ def tokenize_tool_messages(examples, tokenizer, max_length, progress=None):
         if len(ids) > max_length:
             raise ValueError("Tool conversation exceeds sequence length; refusing target truncation")
         labels = [-100] * len(ids)
-        for index, message in enumerate(messages):
-            if message["role"] != "assistant":
+        first_target = len(messages) - 1 if scope == "last" else 0
+        for index in range(first_target, len(messages)):
+            if messages[index]["role"] != "assistant":
                 continue
             prefix = tokenizer.apply_chat_template(messages[:index], tools=tools, tokenize=False,
                                                    add_generation_prompt=True)
@@ -273,7 +290,7 @@ def train(args):
 
     import torch
     from transformers import (
-        AutoModelForCausalLM, AutoTokenizer, TrainingArguments,
+        AutoTokenizer, TrainingArguments,
         BitsAndBytesConfig, EarlyStoppingCallback
     )
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -325,6 +342,9 @@ def train(args):
     )
 
     # ── Load tokenizer ──
+    monitor = getattr(args, "runtime_monitor", None)
+    if monitor:
+        monitor.progress(phase="loading_tokenizer")
     print(f"Loading tokenizer from {args.base_model} ...")
     tokenizer = AutoTokenizer.from_pretrained(
         args.base_model,
@@ -335,16 +355,21 @@ def train(args):
         tokenizer.pad_token = tokenizer.eos_token
 
     # ── Load model with 4-bit quantization ──
+    if monitor:
+        monitor.progress(phase="loading_model")
     print(f"Loading base model {args.base_model} with 4-bit QLoRA ...")
-    model = AutoModelForCausalLM.from_pretrained(
+    model = load_pretrained_model(
         args.base_model,
         quantization_config=bnb_config,
         device_map="auto",
-        trust_remote_code=False,
         token=args.hf_token,
         torch_dtype=torch.bfloat16,
     )
     model = prepare_model_for_kbit_training(model)
+    from training_attention import configure_training_attention
+    if configure_training_attention(model):
+        emit_progress("attention_backend", implementation="veto_efficient_sdpa",
+                      message="Explicit KV heads with memory-efficient CUDA attention; math fallback disabled")
 
     # ── LoRA config ──
     lora_config = LoraConfig(
@@ -377,7 +402,13 @@ def train(args):
     emit_progress("prepare", prepare_step=0, prepare_total=progress["total"])
 
     def tokenize_rows(examples, indices):
+        if monitor:
+            monitor.progress(phase="preparing_data", prepare_step=progress["completed"],
+                             prepare_total=progress["total"])
         result = tokenize_function(examples, tokenizer, args.max_seq_length, args.prompt_format, progress)
+        if monitor:
+            monitor.progress(phase="preparing_data", prepare_step=progress["completed"],
+                             prepare_total=progress["total"])
         result["_veto_sample_id"] = indices
         return result
 
@@ -449,6 +480,8 @@ def train(args):
     print(f"{'='*60}\n")
 
     emit_progress("phase", phase="training", message="Starting QLoRA fine-tuning...")
+    if getattr(args, "runtime_monitor", None):
+        args.runtime_monitor.progress(phase="training")
     training_started = time.monotonic()
     trainer.runtime_monitor = getattr(args, "runtime_monitor", None)
     train_result = trainer.train(
@@ -459,6 +492,9 @@ def train(args):
         return None
     emit_progress("phase_complete", phase="training", message="Training complete")
 
+    if getattr(args, "runtime_monitor", None):
+        args.runtime_monitor.progress(phase="saving_adapter")
+
     # ── Save ──
     model.save_pretrained(str(out_dir / "lora-adapter"))
     tokenizer.save_pretrained(str(out_dir / "lora-adapter"))
@@ -467,6 +503,8 @@ def train(args):
     # Merge from a fresh unquantized base. Merging directly into the 4-bit training instance can
     # round away the learned adapter and produce a deployable-looking model that behaves exactly
     # like the untouched base model.
+    if getattr(args, "runtime_monitor", None):
+        args.runtime_monitor.progress(phase="merging")
     merge_started = time.monotonic()
     print("Merging LoRA adapter into a fresh unquantized base model ...")
     import gc
@@ -477,10 +515,9 @@ def train(args):
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    clean_base = AutoModelForCausalLM.from_pretrained(
+    clean_base = load_pretrained_model(
         args.base_model,
         device_map="cpu",
-        trust_remote_code=False,
         token=args.hf_token,
         torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
     )
@@ -538,14 +575,18 @@ if __name__ == "__main__":
     def record_diagnostic(record):
         line = json.dumps(record, ensure_ascii=True)
         with evidence_lock:
-            # Bound evidence storage; never silently pretend monitoring succeeded.
-            if evidence_path.exists() and evidence_path.stat().st_size > 16_000_000:
-                print(json.dumps({"type": "runtime_diagnostic", "kind": "monitor_incomplete",
-                                  "message": "Evidence file limit reached", "timestamp": time.time()}), flush=True)
-            else:
+            try:
+                size = evidence_path.stat().st_size if evidence_path.exists() else 0
+                if size + len((line + "\n").encode("utf-8")) > 16_000_000:
+                    raise OSError("Evidence file limit reached")
                 with evidence_path.open("a", encoding="utf-8") as stream:
                     stream.write(line + "\n")
                     stream.flush()
+            except OSError as error:
+                print(json.dumps({"type": "runtime_diagnostic", "kind": "monitor_incomplete",
+                                  "monitor": "evidence", "message": str(error),
+                                  "run_id": Path(arguments.output_dir).name,
+                                  "timestamp": time.time()}), flush=True)
             print(line, flush=True)
 
     with worker_lock(arguments.output_dir):

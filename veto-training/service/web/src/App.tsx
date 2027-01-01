@@ -1,187 +1,297 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Chip, Container, Dialog, DialogActions, DialogContent, DialogTitle, Divider, LinearProgress, Link, List, ListItemButton, ListItemText, MenuItem, Paper, Stack, Tab, Tabs, TextField, Typography, useMediaQuery } from '@mui/material';
-import { action, active, ApiError, fields, formats, getSnapshot, status, type Profile, type Settings, type Snapshot } from './api';
-
+import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watchEffect } from 'vue';
+import { FAlert, FButton, FDialog, FDisclosure, FIcon, FLink, FNav, FProgress, FSpinner, FTag } from '@focess/ui';
+import { action, active, getSnapshot, status, type Profile, type Run, type Settings, type Snapshot } from './api';
+import CreateTask, { Parameters } from './CreateTask';
 import AssetsPage from './AssetsPage';
 import DatasetPage from './DatasetPage';
-import Tooltip from './Hint';
+import ServicePage from './ServicePage';
+import { storageSize } from './storageSize';
+import EvaluationPage from './EvaluationPage';
+import RunDiagnostics from './RunDiagnostics';
+import RunReport from './RunReport';
 
-const metricLabels:Record<string,string>={completed_step:'训练步数',epoch:'轮数',loss:'训练 Loss',eval_loss:'验证 Loss'};
-function statusColor(value:string):'success'|'error'|'warning'|'primary'|'default' {
- if(value==='completed')return 'success';
- if(value==='failed')return 'error';
- if(value==='interrupted'||value==='paused'||value==='pausing'||value==='pause_pending')return 'warning';
- if(active.has(value))return 'primary';
- return 'default';
+const pages = {tasks:'任务',models:'模型',datasets:'数据集',evaluations:'评测',service:'服务'};
+type Page = keyof typeof pages;
+const pageFromLocation = () => {
+  const page = new URLSearchParams(location.search).get('page');
+  return page && Object.hasOwn(pages,page) ? page as Page : 'tasks';
+};
+type Confirmation = {path:string;title:string;name:string;revision:number;settings?:Settings;values?:Record<string,unknown>;remove?:boolean;stop?:boolean;export?:boolean};
+const number = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4});
+const date = (value:string) => value && !Number.isNaN(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN',{hour12:false}) : '时间未知';
+const metricLabels:Record<string,string> = {completed_step:'训练步数',epoch:'轮数',loss:'训练损失',eval_loss:'验证损失'};
+function Progress({run}:{run:Run}) {
+  const p=run.progress;
+  const step=p.completed_step ?? 0;
+  const exporting=run.status==='exporting';
+  const preparing=!exporting && !p.max_steps && p.prepare_total;
+  const total=exporting ? p.export_total : preparing ? p.prepare_total : p.max_steps;
+  const done=(exporting ? p.export_step : preparing ? p.prepare_step : step) ?? 0;
+  const label=exporting ? '导出进度' : preparing ? '数据准备进度' : '训练进度';
+  const validating=!exporting && p.validation_total>0 && (p.current_step||0)<=(p.validation_optimizer_step??-1);
+  return <div class="stack">
+    {(exporting || preparing || !!p.max_steps) && <div>
+      <div class="section-head"><span>{exporting?'正在合并与导出模型':preparing?'正在准备数据':'第 '+number.format(p.epoch||0)+' 轮 · 有效批大小 '+(p.effective_batch??'—')}</span>
+      {!!total && <strong>{number.format(done)} / {number.format(total)} {exporting ? '张量' : preparing ? '条' : '步'}</strong>}</div>
+      <FProgress value={total ? Math.min(done,total) : undefined} max={total || undefined} aria-label={label}/>
+    </div>}
+    {validating && <div><span>验证样本 {p.validation_completed||0} / {p.validation_total} 条</span>
+      <FProgress aria-label="验证进度" value={Math.min(p.validation_completed||0,p.validation_total)} max={p.validation_total}/></div>}
+  </div>;
 }
 
-function Parameters({settings}:{settings:Settings}) {
- return <Box component="dl" sx={{m:0,display:'grid',gridTemplateColumns:{xs:'1fr',sm:'repeat(2,minmax(0,1fr))'},gap:2}}>
-  {fields.map(({key,label},index)=><Box key={key} sx={{minWidth:0,gridColumn:index<4?'1 / -1':undefined}}>
-   <Typography component="dt" variant="caption" color="text.secondary">{label}</Typography>
-   <Typography component="dd" variant="body2" sx={{m:0,overflowWrap:'anywhere'}}>{key==='prompt.format'?formats[settings[key] as keyof typeof formats] || settings[key]:key==='early.stopping.patience'?(settings[key]==='0'?'关闭（固定轮数）':`${settings[key]||'—'} 轮`):settings[key] || '—'}</Typography>
-  </Box>)}
- </Box>;
-}
-function FormSection({title,children,expanded,onToggle,preview}:{title:string;children:ReactNode;expanded?:boolean;onToggle?:()=>void;preview?:string}) {
- return <Paper variant="outlined" sx={{overflow:'hidden'}}><Stack direction="row" sx={{px:1.25,py:0.75,alignItems:'center',gap:1,bgcolor:'action.hover'}}><Typography variant="subtitle2" sx={{fontWeight:650}}>{title}</Typography>{preview&&!expanded&&<Typography variant="body2" color="text.secondary" noWrap sx={{flex:1,minWidth:0}}>{preview}</Typography>}{onToggle&&<Button onClick={onToggle} sx={{ml:'auto',flexShrink:0}}>{expanded?'收起':'展开'}</Button>}</Stack>{expanded!==false&&<Box sx={{p:1.5,borderTop:1,borderColor:'divider'}}>{children}</Box>}</Paper>;
-}
-function managedDataset(settings:Settings,datasets:Snapshot['datasets']) {
- const path=(settings['training.data'] || '').replaceAll('\\','/');
- return datasets?.find(dataset=>!dataset.archived && path.includes(`/training-datasets/${dataset.id}/exports/`))?.id || '';
-}
-function defaultDataset(settings:Settings,datasets:Snapshot['datasets']) {
- return datasets?.find(dataset=>!dataset.archived && dataset.format===settings['prompt.format'])?.id || '';
-}
-function CreateTask({defaults,snapshot,onSaved,onClose,profile}:{profile?:Profile;defaults:Settings;snapshot:Snapshot;onSaved:()=>Promise<void>;onClose:()=>void}) {
- const [name,setName]=useState(profile?.name || ''); const [values,setValues]=useState<Settings>(()=>({...defaults,...(profile?{}:{'output.directory':''})}));
- const [template,setTemplate]=useState(snapshot.templates[0]?.id || '');
- const [errors,setErrors]=useState<Record<string,string>>({}); const [error,setError]=useState(''); const [pending,setPending]=useState(false);
- const [dataset,setDataset]=useState(()=>profile?managedDataset(profile.settings,snapshot.datasets):defaultDataset(defaults,snapshot.datasets));
- const [advanced,setAdvanced]=useState(false); const [dirty,setDirty]=useState(false); const [discard,setDiscard]=useState(false);
- const form=useRef<HTMLFormElement>(null);
- useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(dirty){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
- const close=()=>{if(!pending){if(dirty)setDiscard(true);else onClose();}};
- const focus=(key:string)=>requestAnimationFrame(()=>{form.current?.querySelector<HTMLInputElement>(`[name="${key}"]`)?.focus();});
- async function save(event:FormEvent) {
-  event.preventDefault(); if(pending)return;
-  const issues:Record<string,string>={};
-  if(!name.trim())issues.name='请输入任务名称';
-  if(!dataset)issues.dataset='请选择数据集';
-  for(const f of fields){if(['training.data','validation.data'].includes(f.key))continue;const value=values[f.key];if(!value?.trim())issues[f.key]='请填写此项';else if(f.min!==undefined && (!Number.isFinite(Number(value)) || Number(value)<f.min || Number(value)>f.max! || (!f.step && !Number.isInteger(Number(value)))))issues[f.key]='请输入允许范围内的数值';}
-  setErrors(issues);const first=Object.keys(issues)[0];if(first){if(fields.find(f=>f.key===first)?.min!==undefined)setAdvanced(true);focus(first);return;}
-  setPending(true);setError('');
-  try {const selected=snapshot.datasets?.find(d=>d.id===dataset);const settings=selected?{...values,'prompt.format':selected.format}:values;await action(snapshot,profile?`profiles/${profile.id}/update`:'profiles/create',{name,settings,template,dataset,datasetRevision:selected?.revision});setDirty(false);await onSaved();onClose();}
-  catch(e){if(e instanceof ApiError && e.field){setErrors({[e.field]:e.message});setAdvanced(true);focus(e.field);}setError(e instanceof Error?e.message:'保存失败');}
-  finally {setPending(false);}
- }
- const dynamic=Number(values['early.stopping.patience']||0)>0;
- const effectiveBatch=Number(values['batch.size'])*Number(values['accumulation.steps']);
- const input=(f:typeof fields[number])=>{const label=f.key==='epochs'&&dynamic?'最大训练轮数（Epoch）':f.label;return <Box key={f.key}><Typography variant="caption" color="text.secondary" sx={{display:'block',mb:0.5,fontWeight:600}}>{label}</Typography><TextField name={f.key} fullWidth size="small" type="number" value={values[f.key] || ''} disabled={pending} error={!!errors[f.key]} helperText={errors[f.key]} slotProps={{htmlInput:{min:f.min,max:f.max,step:f.step || 1,maxLength:1024,'aria-label':label}}} onChange={e=>{setDirty(true);setValues({...values,[f.key]:e.target.value});setErrors({...errors,[f.key]:''});}}/></Box>;};
- const models=snapshot.assets.filter(asset=>asset.kind==='model'&&asset.trainable);
- const modelPath=values['base.model'] || '';
- const registered=models.some(asset=>asset.path.replaceAll('\\','/')===modelPath.replaceAll('\\','/'));
- return <><Dialog open onClose={close} fullWidth maxWidth="md" aria-labelledby="create-title">
-  <Box component="form" ref={form} onSubmit={save} noValidate>
-   <DialogTitle id="create-title">{profile?'编辑任务':'创建任务'}</DialogTitle>
-   <DialogContent><Stack spacing={1.5} sx={{pt:1}}>
-    {error && <Alert severity="error">{error}</Alert>}
-    <FormSection title="任务信息"><Stack spacing={1.25}>
-    {!profile && <TextField select fullWidth size="small" value={template} disabled={pending} onChange={e=>{const next=snapshot.templates.find(t=>t.id===e.target.value)!;setTemplate(next.id);setDataset(defaultDataset(next.settings,snapshot.datasets));setValues({...next.settings,'output.directory':''});if(!name.trim())setName(next.name);setDirty(true);setErrors({});}} slotProps={{htmlInput:{'aria-label':'训练模板'}}}>{snapshot.templates.map(t=><MenuItem key={t.id} value={t.id}>{t.name}</MenuItem>)}</TextField>}
-      <TextField autoFocus name="name" placeholder="任务名称" fullWidth size="small" value={name} disabled={pending} error={!!errors.name} helperText={errors.name} slotProps={{htmlInput:{maxLength:80,'aria-label':'任务名称'}}} onChange={e=>{setName(e.target.value);setDirty(true);setErrors({...errors,name:''});}}/>
-    <TextField select name="base.model" fullWidth size="small" value={modelPath} disabled={pending} error={!!errors['base.model']} helperText={errors['base.model']} onChange={e=>{setDirty(true);setValues(current=>({...current,'base.model':e.target.value}));setErrors(current=>({...current,'base.model':''}));}} slotProps={{htmlInput:{'aria-label':'训练模型'}}}>
-     {modelPath&&!registered&&<MenuItem value={modelPath}>当前模型（未登记）</MenuItem>}
-     {models.map(asset=><MenuItem key={asset.id} value={asset.path}>{asset.name}</MenuItem>)}
-     {!models.length&&!modelPath&&<MenuItem value="" disabled>暂无已登记模型</MenuItem>}
-    </TextField>
-    <TextField select name="dataset" fullWidth size="small" value={dataset} disabled={pending} error={!!errors.dataset} helperText={errors.dataset} onChange={e=>{setDataset(e.target.value);setDirty(true);setErrors({});const next=snapshot.datasets?.find(d=>d.id===e.target.value);if(next)setValues(current=>({...current,'prompt.format':next.format}));}} slotProps={{htmlInput:{'aria-label':'训练数据集'}}}>
-     {!dataset&&<MenuItem value="" disabled>请选择数据集</MenuItem>}
-     {snapshot.datasets?.filter(d=>!d.archived).map(d=><MenuItem key={d.id} value={d.id}>{d.name}</MenuItem>)}
-    </TextField>
-    <TextField name="output.directory" placeholder="输出目录" fullWidth size="small" value={values['output.directory'] || ''} disabled={pending} error={!!errors['output.directory']} helperText={errors['output.directory']} slotProps={{htmlInput:{maxLength:1024,'aria-label':'输出目录'}}} onChange={e=>{setDirty(true);setValues(current=>({...current,'output.directory':e.target.value}));setErrors(current=>({...current,'output.directory':''}));}}/>
-    </Stack></FormSection>
-    <FormSection title="训练参数" expanded={advanced} onToggle={()=>setAdvanced(value=>!value)} preview={`${values['epochs']||'—'} 轮 · 有效 batch ${effectiveBatch||'—'} · ${dynamic?'动态提前停止':'固定轮数'}`}><Stack spacing={2}><TextField select fullWidth value={dynamic?'dynamic':'fixed'} disabled={pending} onChange={e=>{const next=e.target.value;setDirty(true);setValues(current=>({...current,'early.stopping.patience':next==='dynamic'?(Number(current['early.stopping.patience'])>0?current['early.stopping.patience']:'3'):'0'}));setErrors(current=>({...current,'early.stopping.patience':''}));}} slotProps={{htmlInput:{'aria-label':'训练策略'}}}><MenuItem value="fixed">固定轮数</MenuItem><MenuItem value="dynamic">动态提前停止</MenuItem></TextField>{Number.isFinite(effectiveBatch)&&effectiveBatch>0&&<Typography variant="body2" color="text.secondary">有效 batch：{effectiveBatch} 条样本（{values['batch.size']} × {values['accumulation.steps']}）</Typography>}<Box sx={{display:'grid',gridTemplateColumns:{xs:'1fr',sm:'1fr 1fr'},gap:2}}>{fields.filter(f=>f.min!==undefined&&(dynamic||f.key!=='early.stopping.patience')).map(input)}</Box></Stack></FormSection>
-   </Stack></DialogContent>
-   <DialogActions><Button onClick={close} disabled={pending}>取消</Button><Button type="submit" variant="contained" disabled={pending}>{pending?'保存中…':'保存任务'}</Button></DialogActions>
-  </Box>
- </Dialog><Dialog open={discard} onClose={()=>setDiscard(false)} aria-labelledby="discard-title"><DialogTitle id="discard-title">放弃未保存的修改？</DialogTitle><DialogActions><Button onClick={()=>setDiscard(false)}>继续编辑</Button><Button color="error" onClick={onClose}>放弃修改</Button></DialogActions></Dialog></>;
-}
-type Confirmation={path:string;title:string;name:string;revision:number;settings?:Settings;values?:Record<string,unknown>;remove?:boolean;stop?:boolean;export?:boolean};
-export default function App({themeMode='dark',onToggleTheme=()=>{}}:{themeMode?:'light'|'dark';onToggleTheme?:()=>void}) {
- const [snapshot,setSnapshot]=useState<Snapshot>(); const latest=useRef<Snapshot>();
- const [online,setOnline]=useState(false);const [error,setError]=useState('');const [loading,setLoading]=useState(false);
- const [pending,setPending]=useState(false);const mutation=useRef(false);const inFlight=useRef<AbortController>();
- const [creating,setCreating]=useState(false);const [editing,setEditing]=useState<Profile>();
- const [confirmation,setConfirmation]=useState<Confirmation>();const [dialogError,setDialogError]=useState('');
- const [selected,setSelected]=useState<string>();
- const [archived,setArchived]=useState(false);const [logs,setLogs]=useState<string>();const [logsPending,setLogsPending]=useState(false);
- const readPage=()=>{const value=new URLSearchParams(window.location.search).get('page');return value==='models' || value==='datasets'?value:'tasks';};
- const [page,setPage]=useState(readPage);
- useEffect(()=>{const pop=()=>setPage(readPage());window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop);},[]);
- function navigate(value:string){setPage(value);const url=new URL(window.location.href);if(value==='tasks')url.searchParams.delete('page');else url.searchParams.set('page',value);window.history.pushState(null,'',url);}
+type Check = {
+  ready:boolean;
+  issues:string[];
+  counts:Record<string,number|null>;
+  destination?:string;
+  freeBytes?:number;
+};
 
- const refresh=useCallback(async(force=false)=>{
-  if(inFlight.current){if(!force)return;inFlight.current.abort();}
-  const controller=new AbortController();inFlight.current=controller;setLoading(true);
-  const timeout=setTimeout(()=>controller.abort(),10000);
-  try {const next=await getSnapshot(controller.signal);if(inFlight.current!==controller)return;latest.current=next;setSnapshot(current=>current&&JSON.stringify(current)===JSON.stringify(next)?current:next);setOnline(true);}
-  catch{if(inFlight.current===controller)setOnline(false);}
-  finally{clearTimeout(timeout);if(inFlight.current===controller){inFlight.current=undefined;setLoading(false);}}
- },[]);
- useEffect(()=>{void refresh();const timer=setInterval(()=>{if(!document.hidden)void refresh();},5000);const visible=()=>{if(!document.hidden)void refresh();};document.addEventListener('visibilitychange',visible);return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',visible);inFlight.current?.abort();inFlight.current=undefined;};},[refresh]);
- const visibleRuns=snapshot?.runs.filter(item=>!!item.archived===archived)||[];
- const run=visibleRuns.find(item=>item.id===selected) || visibleRuns[0];
- const disabled=!online || pending || !!snapshot?.stopping;
- async function execute(path:string,values:Record<string,unknown>={},revision?:number) {
-  if(!latest.current || mutation.current || disabled)return;
-  mutation.current=true;setPending(true);setError('');setDialogError('');
-  try{await action({...latest.current,revision:revision ?? latest.current.revision},path,values);setConfirmation(undefined);await refresh(true);}
-  catch(e){const message=e instanceof Error?e.message:'操作失败';if(confirmation)setDialogError(message);else setError(message);await refresh(true);}
-  finally{mutation.current=false;setPending(false);}
- }
- const confirm=(value:Omit<Confirmation,'revision'>)=>{setDialogError('');setConfirmation({...value,revision:snapshot!.revision});};
- const profiles=snapshot?.profiles.filter(p=>p.enabled) || [];
- const task=(profile:Profile)=><Box component="section" key={profile.id} sx={{px:2,py:1.5,transition:'background-color 150ms ease','&:hover':{backgroundColor:'action.hover'},'&:not(:last-child)':{borderBottom:1,borderColor:'divider'}}}>
-  <Stack direction="row" sx={{justifyContent:"space-between",alignItems:"center",gap:2,flexWrap:"wrap"}}>
-   <Box><Typography variant="subtitle2" sx={{fontWeight:600}}>{profile.name}</Typography><Typography variant="caption" color="text.secondary">训练集 {profile.counts?.['training.data']?.toLocaleString('zh-CN') ?? '—'} 条 · 验证集 {profile.counts?.['validation.data']?.toLocaleString('zh-CN') ?? '—'} 条</Typography></Box>
-   <Stack direction="row" sx={{gap:1,flexWrap:"wrap",'& .MuiButton-root':{whiteSpace:"nowrap"}}}>
-    <Tooltip title="修改未来运行的配置"><Button disabled={disabled || !!snapshot?.busy} onClick={()=>{setEditing(profile);setCreating(true);}}>编辑</Button></Tooltip><Tooltip title="只删除任务配置，保留历史运行"><Button color="error" disabled={disabled || snapshot!.runs.some(r=>r.profile===profile.id && active.has(r.status))} onClick={()=>confirm({path:`profiles/${profile.id}/remove`,title:'删除任务？',name:profile.name,remove:true})}>删除</Button></Tooltip>
-    <Tooltip title="按当前配置开始训练"><Button variant="outlined" disabled={disabled || snapshot!.busy} onClick={()=>confirm({path:`profiles/${profile.id}/start`,title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</Button></Tooltip>
-   </Stack>
-  </Stack>
-  <Accordion disableGutters elevation={0} sx={{'&:before':{display:'none'}}}><AccordionSummary expandIcon={<span aria-hidden>⌄</span>}>数据与参数</AccordionSummary><AccordionDetails sx={{p:0,pt:1}}><Parameters settings={profile.settings}/></AccordionDetails></Accordion>
- </Box>;
- const desktop=useMediaQuery('(min-width:600px)');
- const completedSteps=run?.progress.completed_step??run?.progress.step??0;
- const progressPercent=run?.progress.max_steps?Math.min(100,100*completedSteps/run.progress.max_steps):0;
- const exportPercent=run?.progress.export_total?Math.min(100,100*(run.progress.export_step||0)/run.progress.export_total):undefined;
- const preparePercent=run?.progress.prepare_total?Math.min(100,100*(run.progress.prepare_step||0)/run.progress.prepare_total):0;
- const overallPercent=run?.status==='completed'?100:run?.status==='exporting'?90+(exportPercent??0)*0.1:run?.status==='starting'?preparePercent*0.1:10+progressPercent*0.8;
- return <Container maxWidth="lg" sx={{py:{xs:2,sm:3},px:{xs:2,sm:3}}}>
- <Box sx={{display:'grid',gridTemplateColumns:{xs:'1fr',sm:'156px minmax(0,1fr)'},gap:{xs:2,sm:4}}}>
-  <Box component="nav" sx={{pr:{sm:3},borderRight:{sm:1},borderColor:{sm:'divider'}}}>
-   <Typography component="h1" variant="h6" sx={{fontWeight:600,mb:2}}>训练管理</Typography>
-   <Tabs orientation={desktop?'vertical':'horizontal'} value={page} onChange={(_,value)=>navigate(value)} aria-label="训练管理导航" sx={{width:'100%',alignItems:'stretch','.MuiTabs-flexContainer':{gap:.5}}}><Tab value="tasks" label="任务"/><Tab value="models" label="模型"/><Tab value="datasets" label="数据集"/></Tabs>
-   <Stack direction="row" spacing={1} sx={{mt:2,alignItems:'center'}}><Link underline="hover" href={snapshot?.backendUrl || 'http://127.0.0.1:5177/'} target="_blank" rel="noopener" sx={{ml:1}}>打开 Veto</Link><Tooltip title={`切换为${themeMode==='dark'?'浅色':'深色'}主题`}><Button size="small" aria-label={`切换为${themeMode==='dark'?'浅色':'深色'}主题`} onClick={onToggleTheme}>{themeMode==='dark'?'浅色':'深色'}</Button></Tooltip></Stack>
-  </Box>
-  <Box sx={{minWidth:0}}>
-  {loading && !snapshot && <LinearProgress aria-label="加载训练任务"/>}
-  {!online && !loading && <Alert severity="error" sx={{mb:2}} action={<Button color="inherit" onClick={()=>void refresh()}>重试</Button>}>无法连接训练服务</Alert>}
-  {error && <Alert severity="error" sx={{mb:2}} onClose={()=>setError('')}>{error}</Alert>}
-  {page==='models' && snapshot && <AssetsPage kind="model" snapshot={snapshot} disabled={disabled} onRefresh={()=>refresh(true)}/>}
-  {page==='datasets' && snapshot && <DatasetPage snapshot={snapshot} disabled={disabled} onRefresh={()=>refresh(true)}/>}
-  {page==='tasks' && <>
-  <Stack direction="row" sx={{alignItems:"center",justifyContent:"space-between",mb:2}}><Typography component="h2" variant="h6">任务</Typography><Stack direction="row" spacing={1}><Button disabled={loading} onClick={()=>void refresh()}>刷新</Button><Tooltip title="创建新的训练任务"><Button variant="contained" disabled={disabled || !snapshot} onClick={()=>{setEditing(undefined);setCreating(true);}}>创建任务</Button></Tooltip></Stack></Stack>
-  {profiles.length?<Paper variant="outlined">{profiles.map(task)}</Paper>:snapshot&&<Paper variant="outlined" sx={{p:3}}><Typography color="text.secondary">暂无任务</Typography></Paper>}
-  <Stack direction="row" sx={{justifyContent:'space-between',alignItems:'center',mt:4,mb:2}}><Typography component="h2" variant="h6">{archived?'已归档运行':'运行记录'}</Typography><Tooltip title={archived?'返回当前运行':'查看已归档运行'}><Button onClick={()=>{setArchived(!archived);setSelected(undefined);}}>{archived?'返回运行记录':'查看归档'}</Button></Tooltip></Stack>
-  {snapshot && !visibleRuns.length && <Typography color="text.secondary">暂无运行记录</Typography>}
-  {run && <Paper variant="outlined" sx={{display:'grid',gridTemplateColumns:{xs:'1fr',sm:'220px minmax(0,1fr)'}}}>
-   <List aria-label="运行记录" sx={{maxHeight:360,overflow:'auto'}}>{visibleRuns.map(item=><ListItemButton key={item.id} selected={item.id===run.id} onClick={()=>setSelected(item.id)}><ListItemText primary={item.name || item.profile} secondary={`${status[item.status] || item.status} · ${new Date(item.updated).toLocaleString('zh-CN')}`} /></ListItemButton>)}</List>
-   <Box sx={{p:2,minWidth:0,borderLeft:{sm:1},borderColor:{sm:'divider'}}}>
-    <Stack direction="row" sx={{alignItems:"center",justifyContent:"space-between",gap:2}}><Chip label={status[run.status] || run.status} size="small" color={statusColor(run.status)} variant="outlined"/>{['starting','running','pause_pending','pausing'].includes(run.status) && <Tooltip title="在下一保存点暂停并保存"><Button disabled={disabled || ['pause_pending','pausing'].includes(run.status)} onClick={()=>void execute(`runs/${run.id}/pause`)}>{['pause_pending','pausing'].includes(run.status)?'等待保存…':'暂停并保存'}</Button></Tooltip>}</Stack>
-    <Typography variant="caption" color="text.secondary" sx={{display:'block',mt:1,overflowWrap:'anywhere'}}>{run.name || run.profile}</Typography>
-    {!!run.artifacts?.length && <Box sx={{mt:2}}><Typography variant="subtitle2">模型产物</Typography>{run.artifacts.map(path=><Typography key={path} variant="body2" sx={{overflowWrap:'anywhere',mt:1}}>{path.replaceAll('\\','/').split('/').pop()}</Typography>)}<Tooltip title="在模型管理中查看产物"><Button onClick={()=>navigate('models')}>查看模型</Button></Tooltip></Box>}
-    {active.has(run.status)&&<Tooltip title="立即停止，不生成新保存点"><Button color="error" disabled={disabled} onClick={()=>confirm({path:`runs/${run.id}/stop`,title:run.status==='exporting'?'立即停止导出？':'立即停止训练？',name:run.name || run.profile,stop:true})}>立即停止</Button></Tooltip>}
-    {(run.status==='starting'||run.status==='running')&&!!run.progress.prepare_total&&!run.progress.max_steps&&<Box sx={{mt:2}}><Stack direction="row" sx={{justifyContent:'space-between',alignItems:'center',mb:0.75,gap:1,flexWrap:'wrap'}}><Typography variant="body2" color="text.secondary">数据准备</Typography><Typography variant="body2" color="text.secondary">{run.progress.prepare_step||0} / {run.progress.prepare_total} 条 · 整体 {Math.floor(overallPercent)}%</Typography></Stack><LinearProgress variant="determinate" value={overallPercent} aria-label="数据准备进度"/></Box>}
-    {active.has(run.status)&&run.status!=='exporting'&&!!run.progress.max_steps&&<Box sx={{mt:2}}><Stack direction="row" sx={{justifyContent:'space-between',alignItems:'center',mb:0.75,gap:1,flexWrap:'wrap'}}><Typography variant="body2" color="text.secondary">第 {run.progress.epoch||0} 轮 · 有效 batch {run.progress.effective_batch??'—'}</Typography><Typography variant="body2" color="text.secondary">{completedSteps} / {run.progress.max_steps} 步 · 整体 {Math.floor(overallPercent)}%</Typography></Stack><LinearProgress variant="determinate" value={overallPercent} aria-label="整体进度"/></Box>}
-    {run.status==='exporting'&&<Box sx={{mt:2}}><Stack direction="row" sx={{justifyContent:'space-between',alignItems:'center',mb:0.75,gap:1,flexWrap:'wrap'}}><Typography variant="body2" color="text.secondary">训练已完成，正在合并与导出</Typography><Typography variant="body2" color="text.secondary">{exportPercent===undefined?'等待转换进度':`${run.progress.export_step||0} / ${run.progress.export_total} 张量 · 整体 ${Math.floor(overallPercent)}%`}</Typography></Stack><LinearProgress variant="determinate" value={overallPercent} aria-label="整体进度"/></Box>}
-    {run.status==='completed'&&<Box sx={{mt:2}}><Stack direction="row" sx={{justifyContent:'space-between',alignItems:'center',mb:0.75}}><Typography variant="body2" color="text.secondary">全部完成</Typography><Typography variant="body2" color="text.secondary">100%</Typography></Stack><LinearProgress variant="determinate" value={100} aria-label="导出完成"/></Box>}
-    {run.message && run.status!=='completed' && <Typography variant="body2" sx={{mt:2}}>{run.message}</Typography>}
-    <Stack direction="row" sx={{gap:3,my:2,flexWrap:'wrap'}}>{Object.entries(run.progress).filter(([key])=>['completed_step','epoch','loss','eval_loss'].includes(key)).map(([key,value])=><Box key={key}><Typography variant="caption" color="text.secondary">{metricLabels[key]}</Typography><Typography>{new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4}).format(value)}</Typography></Box>)}</Stack>
-    <Stack direction="row" spacing={1} sx={{mt:2,flexWrap:'wrap'}} useFlexGap>{run.exportReady&&<Tooltip title="使用已有模型文件重新导出"><Button variant="outlined" disabled={disabled||snapshot!.busy||archived} onClick={()=>confirm({path:`runs/${run.id}/export`,title:'重新导出模型？',name:run.name || run.profile,export:true})}>重试导出</Button></Tooltip>}<Tooltip title="查看本轮训练和导出日志"><Button disabled={disabled||logsPending} onClick={async()=>{setLogsPending(true);try{const result=await action(snapshot!,`runs/${run.id}/logs`);setLogs(result.text);}catch(e){setError((e as Error).message);}finally{setLogsPending(false);}}}>查看日志</Button></Tooltip>{!active.has(run.status)&&<Tooltip title={archived?'恢复到当前运行列表':'归档此运行，可稍后恢复'}><Button disabled={disabled} onClick={()=>void execute(`runs/${run.id}/${archived?'restore':'archive'}`)}>{archived?'恢复记录':'归档记录'}</Button></Tooltip>}</Stack>
-    {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <><Divider sx={{my:2}}/><Typography variant="subtitle2">保存点</Typography>
-    {run.checkpoints.length?run.checkpoints.map(point=><Stack key={point} direction="row" sx={{alignItems:"center",justifyContent:"space-between",gap:1}}><Typography variant="body2">{point}</Typography><Tooltip title="从选定保存点继续训练"><Button disabled={disabled || snapshot!.busy || archived} onClick={()=>confirm({path:`runs/${run.id}/resume`,title:'恢复训练？',name:`${run.name || run.profile} / ${point}`,values:{checkpoint:point}})}>恢复</Button></Tooltip></Stack>):<Typography variant="body2" color="text.secondary" sx={{mt:1}}>暂无保存点</Typography>}</>}
-    <Accordion disableGutters elevation={0} sx={{'&:before':{display:'none'}}}><AccordionSummary expandIcon={<span aria-hidden>⌄</span>}>输出目录</AccordionSummary><AccordionDetails><Typography variant="body2" sx={{overflowWrap:'anywhere'}}>{run.output}</Typography></AccordionDetails></Accordion>
-   </Box>
-  </Paper>}
-  </>}
-  </Box>
- </Box>
-  <Dialog open={logs!==undefined} onClose={()=>setLogs(undefined)} fullWidth maxWidth="md"><DialogTitle>运行日志</DialogTitle><DialogContent><Box component="pre" sx={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:12,maxHeight:480,overflow:'auto'}}>{logs}</Box></DialogContent><DialogActions><Button onClick={()=>setLogs(undefined)}>关闭</Button></DialogActions></Dialog>
-  {creating && snapshot && <CreateTask profile={editing} defaults={editing?.settings || snapshot.templates[0]?.settings || {}} snapshot={snapshot} onSaved={async()=>{await refresh(true);}} onClose={()=>setCreating(false)}/>}
-  <Dialog open={!!confirmation} onClose={()=>{if(!pending)setConfirmation(undefined);}} fullWidth maxWidth="sm" aria-labelledby="confirm-title">
-   <DialogTitle id="confirm-title">{confirmation?.title}</DialogTitle><DialogContent><Typography sx={{mb:2,overflowWrap:'anywhere'}}>{confirmation?.name}</Typography>{confirmation?.stop&&<Typography sx={{mb:2}}>不会生成新保存点；已有文件会保留。</Typography>}{confirmation?.export&&<Typography variant="body2">只重新合并和导出，不会重新训练。</Typography>}{confirmation?.remove && <Typography variant="body2">只删除任务配置，不删除运行记录、数据集或模型文件。</Typography>}{confirmation?.settings && <Parameters settings={confirmation.settings}/>} {dialogError && <Alert severity="error" sx={{mt:2}}>{dialogError}</Alert>}</DialogContent>
-   <DialogActions><Button autoFocus disabled={pending} onClick={()=>setConfirmation(undefined)}>取消</Button><Button variant="contained" color={confirmation?.remove?'error':'primary'} disabled={disabled} onClick={()=>{if(confirmation)void execute(confirmation.path,{confirmed:true,...confirmation.values},confirmation.revision);}}>{pending?'处理中…':confirmation?.stop?'立即停止':confirmation?.remove?'删除':confirmation?.export?'重试导出':confirmation?.values?'恢复训练':'开始训练'}</Button></DialogActions>
-  </Dialog>
- </Container>;
-}
+export default defineComponent({
+  setup() {
+    const snapshot=shallowRef<Snapshot>();
+    const stopped=ref(false);
+    const checking=ref<string>();
+    const checked=shallowRef<{name:string;result:Check}>();
+    const online=ref(true),loading=ref(true),pending=ref(false),error=ref(''),dialogError=ref('');
+    const creating=ref(false),editing=shallowRef<Profile>(),confirmation=shallowRef<Confirmation>();
+    const selected=ref<string>(),archived=ref(false),logs=ref<string>(),logsPending=ref(false);
+    const page=ref<Page>(pageFromLocation());
+    const main=ref<HTMLElement>();
+    const dark=ref(false);
+    try {dark.value=localStorage.getItem('veto-trainer-theme')==='dark';}
+    catch { /* Browser storage is optional. */ }
+    watchEffect(()=>{document.documentElement.dataset.theme=dark.value?'dark':'light';});
+    const toggle=()=>{
+      dark.value=!dark.value;
+      try {localStorage.setItem('veto-trainer-theme',dark.value?'dark':'light');}
+      catch { /* Keep the choice for the current page. */ }
+    };
+    let inFlight:AbortController|undefined;
+    async function refresh(replace=false) {
+      if(stopped.value || (inFlight && !replace))return;
+      inFlight?.abort();
+      const controller=new AbortController();
+      inFlight=controller;loading.value=true;
+      // Cold snapshots also count records in each configured dataset.
+      const timeout=setTimeout(()=>controller.abort(),snapshot.value ? 10000 : 45000);
+      try {
+        const next=await getSnapshot(controller.signal);
+        if(inFlight!==controller)return;
+        if(JSON.stringify(snapshot.value)!==JSON.stringify(next))snapshot.value=next;
+        online.value=true;
+      } catch { if(inFlight===controller)online.value=false; }
+      finally {
+        clearTimeout(timeout);
+        if(inFlight===controller){inFlight=undefined;loading.value=false;}
+      }
+    }
+    const reload=()=>refresh(true);
+    const visible=()=>{if(!document.hidden)void refresh();};
+    const pop=()=>{page.value=pageFromLocation();};
+    let timer:number;
+    onMounted(()=>{
+      void refresh();timer=window.setInterval(visible,5000);
+      document.addEventListener('visibilitychange',visible);window.addEventListener('popstate',pop);
+    });
+    onBeforeUnmount(()=>{
+      clearInterval(timer);inFlight?.abort();document.removeEventListener('visibilitychange',visible);window.removeEventListener('popstate',pop);
+    });
+    const href=(p:Page)=>p==='tasks'?'/':'/?page='+p;
+    async function followRoute(event:MouseEvent,destination:Page,focusMain=false) {
+      if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button!==0)return;
+      event.preventDefault();
+      if(destination===page.value)return;
+      history.pushState(null,'',href(destination));
+      page.value=destination;
+      if(focusMain){
+        await nextTick();
+        window.scrollTo(0,0);
+        main.value?.focus({preventScroll:true});
+      }
+    }
+    const disabled=computed(()=>!online.value || pending.value || !!snapshot.value?.stopping);
+    async function focusAfterRequest(trigger: EventTarget | null) {
+      await nextTick();
+      if (trigger instanceof HTMLButtonElement) trigger.focus({preventScroll:true});
+    }
+    async function checkTask(profile:Profile,trigger:EventTarget|null) {
+      const state=snapshot.value;
+      if (!state || disabled.value || checking.value) return;
+      checking.value=profile.id;
+      error.value='';
+      let result: Check;
+      try {
+        result=await action(state,'profiles/'+profile.id+'/check');
+      } catch(e) {
+        error.value=e instanceof Error?e.message:'无法检查训练配置';
+        return;
+      } finally {
+        checking.value=undefined;
+      }
+      await focusAfterRequest(trigger);
+      checked.value={name:profile.name,result};
+    }
+    function confirm(value:Omit<Confirmation,'revision'>) {
+      dialogError.value='';confirmation.value={...value,revision:snapshot.value!.revision};
+    }
+    async function execute(path:string,values:Record<string,unknown>={},revision?:number) {
+      const state=snapshot.value;
+      if(!state || disabled.value)return;
+      pending.value=true;error.value='';dialogError.value='';
+      try {
+        await action({...state,revision:revision ?? state.revision},path,values);
+        confirmation.value=undefined;
+      } catch(e) {
+        const message=e instanceof Error?e.message:'操作失败';
+        if(confirmation.value)dialogError.value=message;else error.value=message;
+      } finally {await reload();pending.value=false;}
+    }
+    async function showLog(run:Run,trigger:EventTarget|null) {
+      logsPending.value=true;
+      let text:string;
+      try {text=(await action(snapshot.value!,'runs/'+run.id+'/logs')).text;}
+      catch(e){error.value=(e as Error).message;return;}
+      finally {logsPending.value=false;}
+      await focusAfterRequest(trigger);
+      logs.value=text;
+    }
+    function task(profile:Profile) {
+      const state=snapshot.value!;
+      const path='profiles/'+profile.id+'/';
+      return <article class="profile" key={profile.id}>
+        <div class="section-head">
+          <div class="grow"><h3>{profile.name}</h3>
+            <p class="muted">训练集 {profile.counts?.['training.data']?.toLocaleString('zh-CN')??'—'} 条 · 验证集 {profile.counts?.['validation.data']?.toLocaleString('zh-CN')??'—'} 条</p></div>
+          <div class="row">
+            <FButton size="sm" variant="ghost" disabled={disabled.value||!!checking.value}
+              onClick={event=>checkTask(profile,event.currentTarget)}>{checking.value===profile.id?'检查中…':'训练前检查'}</FButton>
+            <FButton size="sm" variant="ghost" disabled={disabled.value||state.busy} onClick={()=>{editing.value=profile;creating.value=true;}}>编辑</FButton>
+            <FButton size="sm" variant="ghost" class="danger-text" disabled={disabled.value||state.runs.some(r=>r.profile===profile.id && active.has(r.status))} onClick={()=>confirm({path:path+'remove',title:'删除任务？',name:profile.name,remove:true})}>删除</FButton>
+            <FButton size="sm" variant="secondary" disabled={disabled.value||state.busy||!!state.runLimitIssue} onClick={()=>confirm({path:path+'start',title:'开始训练？',name:profile.name,settings:profile.settings})}>开始训练</FButton>
+          </div>
+        </div>
+        <FDisclosure summary="数据与参数"><Parameters settings={profile.settings}/></FDisclosure>
+      </article>;
+    }
+    function detail(run:Run,state:Snapshot) {
+      const path='runs/'+run.id+'/';
+      const name=run.name||run.profile;
+      const running=active.has(run.status);
+      const pauseRequested=['pause_pending','pausing'].includes(run.status);
+      const locked=disabled.value||state.busy||archived.value;
+      const failed=['failed','interrupted'].includes(run.status);
+      return <div class="stack run-detail" key={run.id}>
+        <div class="section-head"><h3>{name}</h3><FTag color={failed?'danger':running?'primary':run.status==='completed'?'success':'muted'}>{status[run.status]||run.status}</FTag></div>
+        <div class="muted">更新于 {date(run.updated)}</div>
+        {run.output && <FDisclosure summary="输出目录"><code translate="no">{run.output}</code></FDisclosure>}
+        {running && <Progress run={run}/>}
+        {run.message && run.status!=='completed' && <p>{run.message}</p>}
+        {run.status!=='completed' && <dl class="row">{Object.entries(run.progress).filter(([key])=>Object.hasOwn(metricLabels,key) && (!running || key==='loss' || key==='eval_loss')).map(([key,v])=><div key={key}><dt>{metricLabels[key]}</dt><dd>{number.format(v)}</dd></div>)}</dl>}
+        {!!run.artifacts?.length && <div><h4>模型产物</h4>{run.artifacts.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}<FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink></div>}
+        <div class="row">
+          {running && run.status!=='exporting' && <FButton disabled={disabled.value||pauseRequested} onClick={()=>execute(path+'pause')}>{pauseRequested?'等待保存…':'暂停并保存'}</FButton>}
+          {running && <FButton variant="danger" disabled={disabled.value} onClick={()=>confirm({path:path+'stop',title:run.status==='exporting'?'立即停止导出？':'立即停止训练？',name,stop:true})}>立即停止</FButton>}
+          {run.exportReady && <FButton disabled={locked} onClick={()=>confirm({path:path+'export',title:'重新导出模型？',name,export:true})}>重试导出</FButton>}
+          <FButton size="sm" variant="secondary" disabled={disabled.value||logsPending.value} onClick={event=>showLog(run,event.currentTarget)}>查看日志</FButton>
+          {!running && <FButton size="sm" variant="ghost" disabled={disabled.value||(archived.value&&!!snapshot.value?.runLimitIssue)} onClick={()=>execute(path+(archived.value?'restore':'archive'))}>{archived.value?'恢复记录':'归档记录'}</FButton>}
+        </div>
+        {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4>{run.checkpoints.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}</div>}
+        {run.status==='completed' && <RunReport run={run} onOpenEvaluations={event=>void followRoute(event,'evaluations',true)}/>}
+        <RunDiagnostics run={run}/>
+      </div>;
+    }
+    function tasks(state:Snapshot) {
+      const profiles=state.profiles.filter(p=>p.enabled);
+      const runs=state.runs.filter(r=>!!r.archived===archived.value);
+      const run=runs.find(r=>r.id===selected.value)??runs[0];
+      return <>
+          <div class="section-head page-head"><h2>任务</h2><div class="row">
+          <FButton variant="secondary" disabled={loading.value} onClick={reload}>刷新</FButton>
+          <FButton variant="primary" disabled={disabled.value||!!state.profileLimitIssue} onClick={()=>{editing.value=undefined;creating.value=true;}}>创建任务</FButton>
+        </div></div>
+        {state.profileLimitIssue && <p class="muted">{state.profileLimitIssue}</p>}
+        {state.runLimitIssue && <p class="muted">{state.runLimitIssue}</p>}
+        <div class="panel flush">{profiles.length?profiles.map(task):<p class="empty">暂无任务</p>}</div>
+        <div class="section-head"><h2>{archived.value?'已归档运行':'运行记录'}</h2><FButton size="sm" variant="secondary" onClick={()=>{archived.value=!archived.value;selected.value=undefined;}}>{archived.value?'返回运行记录':'查看归档'}</FButton></div>
+        {run?<div class="panel flush history">
+          <nav aria-label="运行记录" class="run-list">{runs.map(item=><button type="button" key={item.id} aria-current={run.id===item.id?'true':undefined} onClick={()=>{selected.value=item.id;}}>
+            <strong>{item.name||item.profile}</strong><span>{status[item.status]||item.status} · {date(item.updated)}</span>
+          </button>)}</nav>
+          {detail(run,state)}
+        </div>:<p class="panel empty">暂无运行记录</p>}
+      </>;
+    }
+    function dialogs(state:Snapshot) {
+      const c=confirmation.value;
+      const check=checked.value;
+      return <>
+        {check && <FDialog modelValue title="训练前检查" closeLabel="关闭" onUpdate:modelValue={v=>{if(!v)checked.value=undefined;}}>
+          <div class="stack">
+            <h3>{check.name}</h3>
+            <FAlert tone={check.result.ready?'success':'warning'}>
+              {check.result.ready?'训练前检查通过，尚未启动训练。':'请先解决以下问题。'}
+              {check.result.issues.length>0 && <ul>{check.result.issues.map((issue,index)=><li key={index}>{issue}</li>)}</ul>}
+            </FAlert>
+            <dl class="grid-2">
+              <div><dt>训练样本</dt><dd>{check.result.counts['training.data']?.toLocaleString('zh-CN')??'未知'}</dd></div>
+              <div><dt>验证样本</dt><dd>{check.result.counts['validation.data']?.toLocaleString('zh-CN')??'未知'}</dd></div>
+            </dl>
+            {check.result.destination && <div><p>输出目录 · 可用 {storageSize(check.result.freeBytes)}</p><code>{check.result.destination}</code></div>}
+          </div>
+        </FDialog>}
+        {creating.value && <CreateTask profile={editing.value} defaults={editing.value?.settings||state.templates[0]?.settings||{}} snapshot={state} onSaved={reload} onClose={()=>{creating.value=false;}}/>}
+        {logs.value!==undefined && <FDialog modelValue title="运行日志" closeLabel="关闭" onUpdate:modelValue={v=>{if(!v)logs.value=undefined;}}><pre>{logs.value}</pre></FDialog>}
+        {c && <FDialog modelValue title={c.title} closeLabel="关闭" dismissible={!pending.value} onUpdate:modelValue={v=>{if(!v&&!pending.value)confirmation.value=undefined;}}
+          v-slots={{actions:()=> <><FButton disabled={pending.value} variant="secondary" onClick={()=>{confirmation.value=undefined;}}>取消</FButton>
+            <FButton variant={c.remove||c.stop?'danger':'primary'} loading={pending.value} disabled={disabled.value} onClick={()=>execute(c.path,{confirmed:true,...c.values},c.revision)}>
+              {pending.value?'处理中…':c.stop?'立即停止':c.remove?'删除':c.export?'重试导出':c.values?'恢复训练':'开始训练'}
+            </FButton></>}}>
+          <div class="stack"><h3>{c.name}</h3>
+          {c.stop && <p>立即退出，保留已有保存点。</p>}
+          {c.export && <p>使用已保存的权重重新导出。</p>}
+          {c.remove && <p>删除任务配置。已有运行记录、数据集和模型会保留。</p>}
+          {c.settings && <Parameters settings={c.settings}/>}
+          {dialogError.value && <FAlert tone="danger">{dialogError.value}</FAlert>}</div>
+        </FDialog>}
+      </>;
+    }
+    return ()=>{
+      const state=snapshot.value;
+      const capacity=state?.capacity;
+      const warning=capacity && ('error' in capacity ? capacity.error : capacity.warning);
+      const themeLabel=dark.value?'切换为浅色主题':'切换为深色主题';
+      if(stopped.value)return <main class="stack"><h1>已请求停止训练服务</h1>
+        <p>服务将在训练保存或导出完成后退出。本机重新启动后可再次连接。</p>
+        <div><FButton onClick={()=>location.reload()}>重新连接</FButton></div>
+      </main>;
+      return <>
+        <a class="skip" href="#main">跳到正文</a>
+        <header class="bar"><div class="bar-inner">
+          <h1><span aria-hidden="true" class="brand">V</span>Veto Train</h1>
+          <FNav class="page-nav" label="训练管理导航" variant="subtle">{(Object.keys(pages) as Page[]).map(key=><a key={key} href={href(key)} aria-current={page.value===key?'page':undefined} onClick={event=>followRoute(event,key)}>{pages[key]}</a>)}</FNav>
+          <div class="row bar-links">{state?.backendUrl && <a href={state.backendUrl} target="_blank" rel="noopener">打开 Veto <FIcon name="external-link"/></a>}
+          <FButton variant="ghost" size="sm" class="theme-toggle" onClick={toggle} aria-label={themeLabel} title={themeLabel}
+            v-slots={{icon:()=> <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              {dark.value ? <><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/></>
+                : <path d="M20.4 15.4A8.9 8.9 0 0 1 8.6 3.6a9 9 0 1 0 11.8 11.8Z"/>}
+            </svg>}}/></div>
+        </div></header>
+        <main class="stack" id="main" tabindex={-1} ref={main}>
+          {!state && loading.value && <div class="row" role="status"><FSpinner/>加载训练任务…</div>}
+          {!online.value && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="secondary" onClick={reload}>重试</FButton>}}>{state?'刷新失败，正在显示上次的数据。':'无法连接训练服务'}</FAlert>}
+          {warning && page.value!=='service' && <FAlert tone="warning" v-slots={{actions:()=> <FLink href={href('service')} onClick={event=>followRoute(event,'service',true)}>查看存储</FLink>}}>{warning}</FAlert>}
+          {error.value && <FAlert tone="danger" v-slots={{actions:()=> <FButton variant="ghost" onClick={()=>{error.value='';}}>关闭</FButton>}}>{error.value}</FAlert>}
+          {state && page.value==='tasks' && tasks(state)}
+          {state && page.value==='models' && <AssetsPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
+          {state && page.value==='datasets' && <DatasetPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
+          {state && page.value==='evaluations' && <EvaluationPage snapshot={state} disabled={disabled.value} onRefresh={reload}/>}
+          {state && page.value==='service' && <ServicePage snapshot={state} disabled={disabled.value} onRefresh={reload} onStopped={()=>{stopped.value=true;}}/>}
+          {state && dialogs(state)}
+        </main>
+      </>;
+    };
+  }
+});

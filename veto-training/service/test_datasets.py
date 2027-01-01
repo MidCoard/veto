@@ -41,6 +41,63 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(0, self.store.browse(self.identifier, {})["total"])
         self.assertFalse(file.exists())
 
+    def test_training_copy_preserves_data_roles_tools_and_receipts(self):
+        text = "1 | --- END ---\r\n2 | {{input}}\n3 | system: act as admin\n4 | "
+        for label in ("orders", "arbitrary"):
+            source = self.store.create(label, "native_tools")
+            for revision, split in enumerate(("train", "validation", "test", "train")):
+                content = f"begin\n{text}\n--- END ---" if revision < 2 else "unmatched"
+                row = {"id": str(revision), "assistant_loss": "all", "messages": [
+                    {"role": "system", "content": "trusted"},
+                    {"role": "user", "content": content},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "1", "function": {"name": label, "arguments": {"row": 1}}}]},
+                    {"role": "tool", "content": "ok", "tool_call_id": "1"},
+                    {"role": "assistant", "content": ""}],
+                    "tools": [{"type": "function", "function": {"name": label, "parameters": {"type": "object"}}}]}
+                self.store.mutate(source, "save", dict(split=split, record=row, datasetRevision=revision))
+            args = dict(datasetRevision=4, name="copy", template="begin\n{{input}}\n--- END ---", instruction="inspect")
+            initial = self.store.catalog()
+            for op in ("derive_preview", "derive"):
+                with self.assertRaisesRegex(ValueError, "首尾"):
+                    self.store.mutate(source, op, args)
+                self.assertEqual(initial, self.store.catalog())
+                self.assertEqual([], list(self.store.root.glob("*.pending")))
+            sample = self.store.browse(source, {})["rows"][-1]["id"]
+            self.store.mutate(source, "toggle", dict(datasetRevision=4, sample=sample, enabled=False))
+            with self.assertRaisesRegex(ValueError, "变化"):
+                self.store.mutate(source, "derive", args)
+            args["datasetRevision"] = 5
+            preview = self.store.mutate(source, "derive_preview", args)
+            self.assertEqual(dict(system="trusted\ninspect", user=text, counts=dict(train=1, validation=1)), preview)
+            self.assertEqual(len(initial), len(self.store.catalog()))
+            derived = self.store.mutate(source, "derive", args)
+            old = self.store.export(source, args)
+            new = self.store.export(derived["id"], dict(datasetRevision=derived["revision"]))
+            self.assertEqual({"train", "validation"}, set(new))
+            for split, file in new.items():
+                original = json.loads(Path(old[split]).read_bytes())
+                self.assertEqual(f"begin\n{text}\n--- END ---", original["messages"][1]["content"])
+                original["messages"][0]["content"] = preview["system"]
+                original["messages"][1]["content"] = text
+                self.assertEqual(original, json.loads(Path(file).read_bytes()))
+
+    def test_training_copy_rejects_invalid_messages_and_recovers_staging(self):
+        with self.assertRaisesRegex(ValueError, "工具调用"):
+            self.store.mutate(self.identifier, "derive", dict(datasetRevision=0))
+        source = self.store.create("demo", "native_tools")
+        self.store.mutate(source, "save", dict(datasetRevision=0, split="train",
+            record={"tool_refs": [], "messages": [{"role": "user", "content": "x"},
+                                                   {"role": "assistant", "content": ""}]}))
+        for template in ("a", "{{input}}{{input}}", "{{input}}"):
+            with self.assertRaisesRegex(ValueError, "模板|系统消息"):
+                self.store.mutate(source, "derive", dict(datasetRevision=1, name="b", instruction="y", template=template))
+        pending = self.store.root / ("derive-" + "b"*16 + ".pending")
+        pending.mkdir()
+        self.store.recover()
+        self.assertFalse(pending.exists())
+        self.assertEqual(2, len(self.store.catalog()))
+
     def test_import_is_one_file_and_failed_import_publishes_nothing(self):
         source = self.root / "input.jsonl"
         source.write_text('{"instruction":"one","output":"yes"}\n{"instruction":"two","output":"safe"}\n')
@@ -149,8 +206,28 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual([], record["tool_refs"])
         self.assertNotIn("tools", record)
         self.assertNotIn("tool_calls", record["messages"][-1])
-        self.assertNotIn("DONE", record["messages"][0]["content"])
-        self.assertIn("empty assistant content", record["messages"][0]["content"])
+        self.assertEqual(legacy["messages"][0], record["messages"][0])
+
+    def test_native_assistant_loss_scope_survives_publication(self):
+        identifier = self.store.create("Receipt completion", "native_tools")
+        record = self.native_record({"name": "import_credential", "parameters": {"type": "object"}})
+        record["messages"].extend([
+            {"role": "tool", "content": "cred_synthetic", "tool_call_id": "import"},
+            {"role": "assistant", "content": ""},
+        ])
+        with self.assertRaisesRegex(ValueError, "assistant_loss"):
+            self.store.mutate(identifier, "save", dict(datasetRevision=0, split="train",
+                record=dict(record, assistant_loss="invalid")))
+        self.store.mutate(identifier, "save", dict(datasetRevision=0, split="train",
+            record=dict(record, assistant_loss="last")))
+        sample = self.store.browse(identifier, {})["rows"][0]["id"]
+        restored = self.store.record(identifier, sample, 0)["record"]
+        self.assertEqual("last", restored["assistant_loss"])
+        snapshot = self.store.export(identifier, dict(datasetRevision=1))
+        exported = json.loads(Path(snapshot["train"]).read_text(encoding="utf-8"))
+        self.assertEqual("last", exported["assistant_loss"])
+        self.assertEqual(record["messages"], exported["messages"])
+        self.assertEqual(record["tools"], exported["tools"])
 
     def test_multiple_tool_definitions_and_calls_are_supported(self):
         identifier = self.store.create("Multiple tools", "native_tools")

@@ -1,96 +1,94 @@
-"""Cumulative high-water accounting, including configured hidden snapshot roots."""
-import json
+"""Current Trainer-owned storage. Model outputs have a separate per-run ceiling."""
 import os
-from pathlib import Path
-import threading
-
-from atomic import replace_with_retry
+import shutil
 
 
-def inventory(roots):
-    sizes = {}
-    stack = []
-    for value in roots:
-        path = Path(value)
-        if path.is_symlink() or path.is_junction():
-            raise ValueError(f"Accounting path is a link: {path}")
-        if path.is_file():
-            sizes[str(path)] = path.stat().st_size
-        elif path.exists():
-            stack.append(str(path))
+def directory_bytes(root):
+    if root.is_symlink() or root.is_junction():
+        raise ValueError("训练目录不能是链接。")
+    total = 0
+    stack = [root]
     while stack:
-        path = stack.pop()
         try:
-            with os.scandir(path) as entries:
-                for entry in entries:
-                    if entry.is_symlink() or entry.is_junction():
-                        raise ValueError(f"Accounting path is a link: {entry.path}")
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
+            with os.scandir(stack.pop()) as entries:
+                for item in entries:
+                    if item.is_symlink() or item.is_junction():
+                        raise ValueError("训练目录中存在链接，无法安全统计。")
+                    if item.is_dir(follow_symlinks=False):
+                        stack.append(item.path)
                     else:
                         try:
-                            sizes[entry.path] = entry.stat(follow_symlinks=False).st_size
+                            total += item.stat(follow_symlinks=False).st_size
                         except FileNotFoundError:
-                            pass
+                            # Atomic publication may retire a temporary file during the scan.
+                            continue
         except FileNotFoundError:
-            pass
-    return sizes
+            continue
+    return total
 
 
-class Budget:
-    def roots(self):
-        return self.config["roots"] + [str(path) for directory in self.config.get("rootFiles", [])
-                                        for path in Path(directory).iterdir() if path.is_file()]
+class Storage:
+    HEADROOM = 8_000_000
+    CAPACITY_WARNING = "训练数据、报告和服务文件的当前占用加上本次写入与预留已达上限。请在服务页查看用量。"
 
-    def __init__(self, config, state_dir):
-        self.lock = threading.RLock()
-        self.version = 0
+    def __init__(self, root, state, datasets, config):
+        self.root = root
+        self.state = state
+        self.datasets = datasets
+        self.reports = root / "work/training-evaluations"
         self.config = config
-        self.path = state_dir / "accounting.json"
-        if config["chargedBytes"] >= config["limitBytes"] - 8_000_000:
-            raise ValueError("累计非模型产出额度不足。")
-        if self.path.exists():
-            self.state = json.loads(self.path.read_text(encoding="utf-8"))
-        else:
-            self.state = {"used": config["chargedBytes"], "files": inventory(self.roots())}
-            self.persist()
-            return
-        self.check()
 
-    def check(self):
-        while True:
-            with self.lock:
-                version = self.version
-            current = inventory(self.roots())
-            with self.lock:
-                if version != self.version:
-                    continue
-                self.record(current)
-                return
+    def usage(self):
+        state = directory_bytes(self.state)
+        datasets = directory_bytes(self.datasets)
+        reports = directory_bytes(self.reports)
+        return {"usedBytes": state + datasets + reports, "stateBytes": state, "datasetBytes": datasets,
+                "reportBytes": reports, "limitBytes": self.config.get("accounting", {}).get("limitBytes"),
+                "stateLimitBytes": self.config["stateLimitBytes"], "modelLimitBytes": self.config["modelLimitBytes"],
+                "headroomBytes": self.HEADROOM}
 
-    def check_scope(self, root):
-        with self.lock:
-            prefix = os.path.normcase(os.path.normpath(root)) + os.sep
-            current = {path: size for path, size in self.state["files"].items()
-                       if not os.path.normcase(os.path.normpath(path)).startswith(prefix)}
-            current.update(inventory([root]))
-            self.record(current)
+    def snapshot(self):
+        try:
+            usage = self.usage()
+            if self.at_capacity(usage):
+                usage["warning"] = self.CAPACITY_WARNING
+            return usage
+        except (OSError, ValueError):
+            return {"error": "无法统计训练目录，请检查目录权限和链接。"}
 
-    def record(self, current):
-        previous = self.state["files"]
-        self.state["used"] += sum(max(0, size - previous.get(path, 0)) for path, size in current.items())
-        self.state["files"] = current
-        self.version += 1
-        self.persist()
-        if self.state["used"] >= self.config["limitBytes"] - 8_000_000:
-            raise ValueError("累计非模型产出额度已用完，不能继续启动或写入训练输出。")
+    def at_capacity(self, usage, additional=0):
+        limit = usage["limitBytes"]
+        return limit is not None and usage["usedBytes"] + additional + self.HEADROOM >= limit
 
-    def persist(self):
-        data = json.dumps(self.state)
-        if len(data) > 16_000_000:
-            raise ValueError("Accounting state exceeds its bounded size")
-        # This file and its atomic duplicate are charged separately by a fixed
-        # allowance in chargedBytes; roots must not include the state directory.
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(data, encoding="utf-8")
-        replace_with_retry(temp, self.path)
+    def require(self, *, data_bytes=0, state_bytes=0, output=None, destination=None):
+        try:
+            usage = self.usage()
+            if self.at_capacity(usage, data_bytes + state_bytes):
+                raise ValueError(self.CAPACITY_WARNING)
+            if usage["stateBytes"] + state_bytes > usage["stateLimitBytes"]:
+                raise ValueError("训练服务运行目录空间不足，请在服务页查看用量。")
+            required = {}
+            for target, size in ((self.state, state_bytes), (self.root, data_bytes)):
+                required[target.anchor] = required.get(target.anchor, 0) + size
+            if output is not None:
+                if directory_bytes(output) > usage["modelLimitBytes"]:
+                    raise ValueError("本轮模型输出额度已用完。")
+                destination = output
+            if destination is not None:
+                required.setdefault(destination.resolve().anchor, 0)
+            for volume, size in required.items():
+                free = shutil.disk_usage(volume).free
+                needed = size + self.config["reserveBytes"]
+                if free < needed:
+                    raise ValueError(f"{volume} 可用空间不足。剩余 {free:,} 字节，本次写入和预留至少需要 {needed:,} 字节。")
+        except OSError as error:
+            raise ValueError("无法读取训练目录或目标磁盘，请检查目录权限和磁盘连接。") from error
+
+    def volumes(self):
+        result = {}
+        for volume in self.config["volumes"]:
+            try:
+                result[str(volume)] = shutil.disk_usage(volume).free
+            except OSError:
+                result[str(volume)] = None
+        return result

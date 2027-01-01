@@ -6,6 +6,28 @@ from pathlib import Path
 
 FIELDS = {"base.model": "model", "training.data": "dataset", "validation.data": "dataset"}
 LIMIT = 200
+RECORD_LIMIT = 1_000_000
+
+
+def first_record_format(path):
+    """Detect the first nonblank JSONL record within a bounded prefix."""
+    with path.open(encoding="utf-8") as stream:
+        remaining = RECORD_LIMIT
+        while remaining:
+            line = stream.readline(remaining + 1)
+            remaining -= len(line)
+            if not line or remaining < 0:
+                break
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if isinstance(record, dict):
+                if isinstance(record.get("messages"), list) and isinstance(record.get("tools"), list):
+                    return "native_tools"
+                if isinstance(record.get("instruction"), str) and isinstance(record.get("output"), str):
+                    return "instruction"
+            break
+    raise ValueError("No supported record in the JSONL prefix")
 
 
 def local_path(root, value):
@@ -33,19 +55,9 @@ def inspect(path, kind):
     if kind != "dataset" or not path.is_file() or path.suffix.lower() != ".jsonl":
         raise ValueError("请选择本地 JSONL 数据集。")
     try:
-        with path.open(encoding="utf-8") as stream:
-            line = stream.readline(1_000_001)
-        if len(line) > 1_000_000:
-            raise ValueError()
-        record = json.loads(line)
-        if isinstance(record, dict):
-            if isinstance(record.get("messages"), list) and isinstance(record.get("tools"), list):
-                return "native_tools"
-            if isinstance(record.get("instruction"), str) and isinstance(record.get("output"), str):
-                return "instruction"
-    except (UnicodeError, ValueError):
-        pass
-    raise ValueError("首行不是支持的训练记录，请检查 JSONL 格式。")
+        return first_record_format(path)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("未找到有效的首条训练记录，请检查 JSONL 格式。") from None
 
 
 def entry(path, kind, name=None, format=None):
@@ -86,11 +98,18 @@ def register(root, assets, payload):
     return entry(path, kind, name.strip(), inspect(path, kind))
 
 
+def model_available(path, model_format):
+    try:
+        return inspect(path, "model") == model_format
+    except (OSError, ValueError):
+        return False
+
+
 def describe(asset, references):
     row = dict(asset)
     path = Path(asset["path"])
     try:
-        exists = path.is_dir() and (path / "config.json").is_file() if asset["format"] == "huggingface" else path.is_file()
+        exists = model_available(path, asset["format"]) if asset["kind"] == "model" else path.is_file()
         row["available"] = exists
         row["bytes"] = path.stat().st_size if exists and path.is_file() else None
     except OSError:

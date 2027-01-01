@@ -1,46 +1,167 @@
-import {useState, type FormEvent} from 'react';
-import {Accordion,AccordionDetails,AccordionSummary,Alert,Box,Button,Dialog,DialogActions,DialogContent,DialogTitle,LinearProgress,MenuItem,Paper,Stack,TextField,Typography} from '@mui/material';
-import {action,type Snapshot} from './api';
-import Tooltip from './Hint';
+import { FAlert, FButton, FDialog, FDisclosure, FInput, FProgress, FSelect, FTag } from '@focess/ui';
+import { computed, defineComponent, ref, useId, type PropType } from 'vue';
+import { action, type Download, type Snapshot } from './api';
+import { storageSize } from './storageSize';
 
-const labels:Record<string,string>={discovering:'读取模型信息',downloading:'下载中',paused:'已暂停',failed:'下载失败',completed:'已下载'};
-export default function ModelSources({snapshot,disabled,onRefresh}:{snapshot:Snapshot;disabled:boolean;onRefresh:()=>Promise<void>}) {
- const [open,setOpen]=useState(false);const [source,setSource]=useState<'hub'|'local'>('hub');
- const [repo,setRepo]=useState('');const [revision,setRevision]=useState('main');const [token,setToken]=useState('');
- const [name,setName]=useState('');const [path,setPath]=useState('');
- const [resume,setResume]=useState('');const [error,setError]=useState('');const [pending,setPending]=useState(false);
- const close=()=>{if(!pending){setOpen(false);setToken('');}};
- async function submit(event:FormEvent) {
-  event.preventDefault();if(pending)return;
-  setPending(true);setError('');
-  try{
-   if(resume)await action(snapshot,`downloads/${resume}/resume`,{repo,revisionName:revision,token});
-   else if(source==='hub')await action(snapshot,'downloads/create',{repo,revisionName:revision,token});
-   else await action(snapshot,'assets/create',{kind:'model',name,path});
-   setOpen(false);setToken('');await onRefresh();
-  }catch(e){setError((e as Error).message);}finally{setPending(false);}
- }
- const invalid=resume?!repo.trim():source==='hub'?!repo.trim()||!revision.trim():!name.trim()||!path.trim();
- return <>
-  <Stack direction="row" sx={{justifyContent:'flex-end'}}><Tooltip title="从 Hugging Face 或本地添加模型"><Button variant="contained" disabled={disabled||snapshot.busy} onClick={()=>{setOpen(true);setSource('hub');setResume('');setRepo('');setRevision('main');setToken('');setName('');setPath('');setError('');}}>添加模型</Button></Tooltip></Stack>
-  {!!snapshot.downloads?.length&&<Stack spacing={1.5} sx={{mt:2,mb:2}}>{snapshot.downloads.map(row=><Paper variant="outlined" key={row.id} sx={{p:2}}>
-   <Stack direction="row" sx={{justifyContent:'space-between',gap:1,alignItems:'center'}}><Typography sx={{overflowWrap:'anywhere'}}>{row.repo}</Typography><Typography variant="body2" sx={{whiteSpace:'nowrap'}}>{labels[row.status]}</Typography></Stack>
-   {['discovering','downloading'].includes(row.status)&&<LinearProgress sx={{my:1.5}} variant={row.total?'determinate':'indeterminate'} value={row.total?100*row.downloaded/row.total:0}/>}
-   {!!row.total&&<Typography variant="caption" color="text.secondary">{(row.downloaded/1e6).toFixed(1)} / {(row.total/1e6).toFixed(1)} MB</Typography>}
-   {row.message&&<Alert severity="error" sx={{mt:1}}>{row.message}</Alert>}
-   {['discovering','downloading'].includes(row.status)&&<Button disabled={disabled||pending} onClick={async()=>{setPending(true);setError('');try{await action(snapshot,`downloads/${row.id}/pause`);await onRefresh();}catch(e){setError((e as Error).message);}finally{setPending(false);}}}>暂停下载</Button>}
-   {['paused','failed'].includes(row.status)&&<Button disabled={disabled||pending||snapshot.busy} onClick={()=>{setResume(row.id);setRepo(row.repo);setToken('');setError('');setOpen(true);}}>继续下载</Button>}
-  </Paper>)}</Stack>}
-  {error&&!open&&<Alert severity="error">{error}</Alert>}
-  <Dialog open={open} onClose={close} fullWidth maxWidth="sm" aria-labelledby="model-source-title"><Box component="form" onSubmit={submit} noValidate>
-   <DialogTitle id="model-source-title">{resume?'继续下载':'添加模型'}</DialogTitle><DialogContent><Stack spacing={2} sx={{pt:1}}>
-    {error&&<Alert severity="error">{error}</Alert>}
-    {!resume&&<TextField select label="来源" value={source} disabled={pending} onChange={e=>{setSource(e.target.value as 'hub'|'local');setError('');}}><MenuItem value="hub">Hugging Face</MenuItem><MenuItem value="local">本地已有模型</MenuItem></TextField>}
-    {(source==='hub'||!!resume)&&<TextField autoFocus label="模型仓库" placeholder="组织名/模型名" value={repo} disabled={pending||!!resume} onChange={e=>setRepo(e.target.value)}/>}
-    {!resume&&source==='hub'&&<TextField label="版本或提交" value={revision} disabled={pending} onChange={e=>setRevision(e.target.value)}/>}
-    {!resume&&source==='local'&&<><TextField autoFocus label="名称" value={name} disabled={pending} onChange={e=>setName(e.target.value)} slotProps={{htmlInput:{maxLength:80}}}/><TextField label="模型目录或 GGUF 文件" value={path} disabled={pending} onChange={e=>setPath(e.target.value)} slotProps={{htmlInput:{maxLength:1024}}}/></>}
-    {(source==='hub'||!!resume)&&<Accordion disableGutters elevation={0}><AccordionSummary expandIcon={<span aria-hidden>⌄</span>}>私有或受限仓库</AccordionSummary><AccordionDetails><TextField fullWidth type="password" autoComplete="off" label="访问令牌" value={token} disabled={pending} onChange={e=>setToken(e.target.value)}/></AccordionDetails></Accordion>}
-   </Stack></DialogContent><DialogActions><Button disabled={pending} onClick={close}>取消</Button><Button variant="contained" type="submit" disabled={pending||disabled||invalid}>{pending?'处理中…':resume?'继续下载':source==='hub'?'下载':'登记'}</Button></DialogActions>
-  </Box></Dialog>
- </>;
-}
+const labels: Record<string, string> = {
+  discovering: '读取模型信息', downloading: '下载中', paused: '已暂停', failed: '下载失败', completed: '已下载',
+};
+
+export default defineComponent({
+  props: {
+    snapshot: { type: Object as PropType<Snapshot>, required: true },
+    disabled: { type: Boolean, required: true },
+    onRefresh: { type: Function as PropType<() => Promise<void>>, required: true },
+  },
+  setup(props) {
+    const open = ref(false);
+    const source = ref('hub');
+    const repo = ref('');
+    const revision = ref('main');
+    const token = ref('');
+    const name = ref('');
+    const path = ref('');
+    const resume = ref('');
+    const error = ref('');
+    const pending = ref(false);
+    const pausedDownload = ref('');
+    const formId = useId();
+    const hub = computed(() => !!resume.value || source.value === 'hub');
+    const invalid = computed(() => !resume.value && (hub.value
+      ? !repo.value.trim() || !revision.value.trim()
+      : !name.value.trim() || !path.value.trim()));
+
+    function add() {
+      source.value = 'hub';
+      resume.value = '';
+      repo.value = '';
+      revision.value = 'main';
+      token.value = '';
+      name.value = '';
+      path.value = '';
+      error.value = '';
+      pausedDownload.value = '';
+      open.value = true;
+    }
+
+    function resumeDownload(download: Download) {
+      resume.value = download.id;
+      repo.value = download.repo;
+      token.value = '';
+      error.value = '';
+      pausedDownload.value = '';
+      open.value = true;
+    }
+
+    function close() {
+      if (pending.value) return;
+      open.value = false;
+      token.value = '';
+      error.value = '';
+    }
+
+    async function submit(event: Event) {
+      event.preventDefault();
+      if (pending.value || props.disabled || invalid.value) return;
+      pending.value = true;
+      error.value = '';
+      try {
+        if (resume.value) {
+          await action(props.snapshot, `downloads/${resume.value}/resume`, { token: token.value });
+        } else if (hub.value) {
+          await action(props.snapshot, 'downloads/create', {
+            repo: repo.value, revisionName: revision.value, token: token.value,
+          });
+        } else {
+          await action(props.snapshot, 'assets/create', { kind: 'model', name: name.value, path: path.value });
+        }
+        open.value = false;
+        token.value = '';
+        await props.onRefresh();
+      } catch (cause) {
+        error.value = cause instanceof Error ? cause.message : '无法添加模型';
+      } finally {
+        pending.value = false;
+      }
+    }
+
+    async function pauseDownload(download: Download) {
+      if (pending.value || props.disabled) return;
+      pending.value = true;
+      error.value = '';
+      pausedDownload.value = download.id;
+      try {
+        await action(props.snapshot, `downloads/${download.id}/pause`);
+        await props.onRefresh();
+      } catch (cause) {
+        error.value = cause instanceof Error ? cause.message : '无法暂停下载';
+      } finally {
+        pending.value = false;
+      }
+    }
+
+    function downloadRow(download: Download) {
+      const active = download.status === 'discovering' || download.status === 'downloading';
+      return (
+        <section key={download.id} class="panel stack">
+          <div class="section-head item-head">
+            <h3 class="grow" translate="no">{download.repo}</h3>
+            <FTag color={download.status === 'failed' ? 'danger' : 'muted'}>{labels[download.status] || download.status}</FTag>
+          </div>
+          {active && <FProgress aria-label="模型下载进度" value={download.total ? download.downloaded : undefined}
+            max={download.total || undefined} />}
+          {!!download.total && <small class="muted">{storageSize(download.downloaded)} / {storageSize(download.total)}</small>}
+          {download.message && <FAlert tone="danger">{download.message}</FAlert>}
+          {error.value && !open.value && pausedDownload.value === download.id && <FAlert tone="danger">{error.value}</FAlert>}
+          {active && <div class="row"><FButton variant="secondary" disabled={props.disabled || pending.value}
+            onClick={() => void pauseDownload(download)}>暂停下载</FButton></div>}
+          {['paused', 'failed'].includes(download.status) &&
+            <div class="row"><FButton variant="secondary" disabled={props.disabled || pending.value || props.snapshot.busy}
+              onClick={() => resumeDownload(download)}>继续下载</FButton></div>}
+        </section>
+      );
+    }
+
+    return () => (
+      <>
+        <div class="section-head page-head">
+          <h2>模型</h2>
+          <FButton variant="primary" disabled={props.disabled || props.snapshot.busy || pending.value} onClick={add}>添加模型</FButton>
+        </div>
+        {props.snapshot.downloads?.map(downloadRow)}
+        {error.value && !open.value && !props.snapshot.downloads?.some(download => download.id === pausedDownload.value) &&
+          <FAlert tone="danger">{error.value}</FAlert>}
+        <FDialog title={resume.value ? '继续下载' : '添加模型'} closeLabel="关闭" modelValue={open.value}
+          dismissible={!pending.value} onUpdate:modelValue={value => { if (!value) close(); }}
+          v-slots={{ actions: () => <>
+            <FButton variant="secondary" disabled={pending.value} onClick={close}>取消</FButton>
+            <FButton type="submit" form={formId} loading={pending.value} disabled={props.disabled || invalid.value}>
+              {pending.value ? '提交中…' : resume.value ? '继续下载' : hub.value ? '下载模型' : '登记模型'}
+            </FButton>
+          </> }}>
+          <form id={formId} class="stack" novalidate onSubmit={submit}>
+            {error.value && open.value && <FAlert tone="danger">{error.value}</FAlert>}
+            {!resume.value && <FSelect label="来源" modelValue={source.value} disabled={pending.value}
+              options={[{ value: 'hub', label: 'Hugging Face' }, { value: 'local', label: '本地已有模型' }]}
+              onUpdate:modelValue={value => { source.value = value; error.value = ''; }} />}
+            {hub.value ? <>
+              <FInput label="模型仓库" name="repo" placeholder="组织名/模型名…" autocomplete="off" spellcheck={false}
+                modelValue={repo.value} disabled={pending.value || !!resume.value} onUpdate:modelValue={value => { repo.value = value; }} />
+              {!resume.value && <FInput label="版本或提交" name="revisionName" autocomplete="off" spellcheck={false}
+                modelValue={revision.value} disabled={pending.value} onUpdate:modelValue={value => { revision.value = value; }} />}
+              {open.value && <FDisclosure summary="私有或受限仓库">
+                <FInput label="访问令牌" name="token" type="password" autocomplete="off" spellcheck={false}
+                  modelValue={token.value} disabled={pending.value} onUpdate:modelValue={value => { token.value = value; }} />
+              </FDisclosure>}
+            </> : <>
+              <FInput label="名称" name="name" maxlength={80} autocomplete="off" modelValue={name.value} disabled={pending.value}
+                onUpdate:modelValue={value => { name.value = value; }} />
+              <FInput label="模型目录或 GGUF 文件" name="path" maxlength={1024} autocomplete="off" spellcheck={false}
+                modelValue={path.value} disabled={pending.value} onUpdate:modelValue={value => { path.value = value; }} />
+            </>}
+          </form>
+        </FDialog>
+      </>
+    );
+  },
+});

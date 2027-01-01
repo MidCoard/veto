@@ -1,7 +1,7 @@
 """Editable training recipes; executables stay host-owned and users choose output locations."""
-import json
 import math
 from pathlib import Path
+from assets import first_record_format, local_path
 
 DEFAULTS = {
     "base.model": "", "training.data": "", "validation.data": "",
@@ -50,7 +50,10 @@ def validate(root, name, values, check_data=True):
     for key in ("base.model", "training.data", "validation.data"):
         if not check_data and key != "base.model":
             continue
-        path = (root / result[key].replace("\\", "/")).resolve()
+        try:
+            path = local_path(root, result[key])
+        except (OSError, ValueError) as error:
+            raise InvalidProfile(key, str(error)) from error
         if key == "base.model":
             if not path.is_dir() or not (path / "config.json").is_file():
                 raise InvalidProfile(key, "请选择包含 config.json 的本机 Hugging Face 模型目录（不是 GGUF 文件）。")
@@ -58,21 +61,11 @@ def validate(root, name, values, check_data=True):
             raise InvalidProfile(key, "请选择存在的本机 JSONL 文件。")
         else:
             try:
-                with path.open(encoding="utf-8") as stream:
-                    line = stream.readline(1_000_001)
-                if len(line) > 1_000_000:
+                expected = "instruction" if result["prompt.format"] == "raw" else result["prompt.format"]
+                if first_record_format(path) != expected:
                     raise ValueError()
-                record = json.loads(line)
-                if not isinstance(record, dict):
-                    raise ValueError()
-                if result["prompt.format"] == "native_tools":
-                    valid = isinstance(record.get("messages"), list) and isinstance(record.get("tools"), list)
-                else:
-                    valid = isinstance(record.get("instruction"), str) and isinstance(record.get("output"), str)
-                if not valid:
-                    raise ValueError()
-            except (OSError, UnicodeError, ValueError):
-                raise InvalidProfile(key, "首行不是所选格式的有效 JSON 记录；请检查文件内容。") from None
+            except (OSError, ValueError, RecursionError):
+                raise InvalidProfile(key, "首条记录与所选训练格式不符，请检查 JSONL 文件。") from None
         result[key] = path.as_posix()
     output = (root / result["output.directory"].replace("\\", "/")).resolve()
     if output == Path(output.anchor) or output == root.resolve() or output.is_symlink() or output.is_junction() or (output.exists() and not output.is_dir()):

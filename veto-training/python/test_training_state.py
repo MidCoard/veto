@@ -210,6 +210,8 @@ with open(sys.argv[1], 'r+b') as stream:
                 vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
                 num_attention_heads=2, num_key_value_heads=2, use_cache=False)), LoraConfig(
                     r=2, lora_alpha=4, lora_dropout=0.1, target_modules="all-linear", task_type="CAUSAL_LM"))
+            # Match production k-bit preparation for checkpointing frozen embeddings.
+            model.enable_input_require_grads()
             options = TrainingArguments(output_dir=str(output), use_cpu=True, num_train_epochs=2,
                 per_device_train_batch_size=1, per_device_eval_batch_size=1, gradient_accumulation_steps=2,
                 gradient_checkpointing=True,

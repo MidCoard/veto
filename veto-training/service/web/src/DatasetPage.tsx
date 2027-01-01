@@ -1,109 +1,545 @@
-import {useEffect, useRef, useState} from 'react';
-import {Alert, Autocomplete, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, LinearProgress, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableHead, TablePagination, TableRow, TextField, Typography} from '@mui/material';
-import {action, type Snapshot} from './api';
-import Tooltip from './Hint';
+import {FAlert, FButton, FCombobox, FDialog, FDisclosure, FInput, FPageControls, FProgress, FSelect, FTag} from '@focess/ui';
+import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
+import {action, formats, readActionResponse, type Snapshot} from './api';
 import {RecordEditor, RecordView, type Sample} from './SampleRecord';
 import BulkToolsDialog from './BulkToolsDialog';
+import DeriveDatasetDialog from './DeriveDatasetDialog';
+import './dataset.css';
 
-const splits:Record<string,string>={train:'训练',validation:'验证',test:'测试'};
-type Row={id:string;name:string;split:string;enabled:boolean;records:number};
-type Page={rows:Row[];total:number;counts:Record<string,number>;disabled:number;revision:number};
-type RecordPage={name:string;record:Sample;index:number;total:number;split:string;enabled:boolean};
-type ToolGroup={signature:string;function:Sample;count:number};
-export default function DatasetPage({snapshot,disabled,onRefresh}:{snapshot:Snapshot;disabled:boolean;onRefresh:()=>Promise<void>}) {
- const [selected,select]=useState('');const [showArchived,setShowArchived]=useState(false);const [upload,setUpload]=useState<File>();const [data,setData]=useState<Page>();
- const [query,setQuery]=useState('');const [filter,setFilter]=useState('');const [page,setPage]=useState(0);
- const [pending,setPending]=useState(false);const [error,setError]=useState('');
- const [dialog,setDialog]=useState('');const [name,setName]=useState('');const [format,setFormat]=useState('instruction');
- const [recordPage,setRecordPage]=useState<RecordPage>();const [recordRow,setRecordRow]=useState<Row>();
- const [sample,setSample]=useState('');const [split,setSplit]=useState('train');const [path,setPath]=useState('');
- const [draft,setDraft]=useState<Sample>({});const [draftValid,setDraftValid]=useState(true);const [editing,setEditing]=useState(false);
- const [recordNumber,setRecordNumber]=useState('');const [saved,setSaved]=useState(false);
- const [dirty,setDirty]=useState(false);const [discard,setDiscard]=useState<''|'close'|'view'>('');const [bulkOpen,setBulkOpen]=useState(false);const [createOpen,setCreateOpen]=useState(false);const [toolGroups,setToolGroups]=useState<ToolGroup[]>([]);const sequence=useRef(0);
- const dataset=snapshot.datasets?.find(d=>d.id===selected);const blocked=disabled||pending;
- async function load() {
-  if(!selected)return;
-  const ticket=++sequence.current;setPending(true);setError('');
-  try {const [result,tools]=await Promise.all([action(snapshot,`datasets/${selected}/browse`,{query,split:filter,page}),dataset?.format==='native_tools'?action(snapshot,`datasets/${selected}/tool_groups`,{}):Promise.resolve({groups:[]})]);if(ticket===sequence.current){setData(result);setToolGroups(tools.groups);}}
-  catch(e){if(ticket===sequence.current)setError((e as Error).message);}
-  finally{if(ticket===sequence.current)setPending(false);}
- }
- useEffect(()=>{setData(undefined);setToolGroups([]);void load();return()=>{sequence.current++;};},[selected,query,filter,page]);
- useEffect(()=>{const warn=(e:BeforeUnloadEvent)=>{if(dirty){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
- function close(){if(pending)return;if(dirty)setDiscard('close');else setDialog('');}
- function backToView(){if(dirty)setDiscard('view');else setEditing(false);}
- function confirmDiscard(){const target=discard;setDiscard('');setDirty(false);if(target==='close')setDialog('');else{setDraft(recordPage?.record||{});setDraftValid(true);setError('');setEditing(false);}}
- async function uploadFile(){
-  if(!upload)return;
-  if(upload.size>300_000_000)throw new Error('文件需要在 300 MB 以内。');
-  const response=await fetch(`/api/datasets/${selected}/upload?split=${split}&datasetRevision=${data?.revision}&name=${encodeURIComponent(upload.name)}`,{method:'POST',headers:{'X-Veto-CSRF':snapshot.csrf},body:upload,signal:AbortSignal.timeout(600000)});
-  const result=await response.json();if(!response.ok)throw new Error(result.error||'上传失败');return result;
- }
- async function showRecord(row:Row,index:number) {
-  if(blocked)return;setPending(true);setError('');
-  try{const result=await action(snapshot,`datasets/${selected}/record`,{sample:row.id,index});setRecordRow(row);setSample(row.id);setRecordPage(result);setDraft(result.record);setRecordNumber(String(index+1));setSaved(false);setDraftValid(true);setEditing(false);setDirty(false);setDialog('record');}
-  catch(e){setError((e as Error).message);}finally{setPending(false);}
- }
- async function jumpToRecord(){
-  if(!recordRow||!recordPage)return;
-  const value=Number(recordNumber);
-  if(!/^\d+$/.test(recordNumber)||value<1||value>recordPage.total){setError(`请输入 1 到 ${recordPage.total} 的样本序号。`);return;}
-  await showRecord(recordRow,value-1);
- }
- async function mutate(operation:string,values:Record<string,unknown>={}) {
-  if(blocked)return;setPending(true);setError('');
-  try {
-   const result=operation==='import'&&upload?await uploadFile():await action(snapshot,operation==='create'?'datasets/create':`datasets/${selected}/${operation}`,{datasetRevision:data?.revision,...values});
-   setDirty(false);
-   if(operation==='update_record'&&recordRow&&recordPage){
-    const refreshed=await action(snapshot,`datasets/${selected}/record`,{sample:recordRow.id,index:recordPage.index});setRecordPage(refreshed);setDraft(refreshed.record);setRecordNumber(String(refreshed.index+1));setEditing(false);setSaved(true);await onRefresh();await load();return;
-   }
-   setDialog('');await onRefresh();
-   if(operation==='create'){select(result.id);setPage(0);}else if(operation==='archive'||operation==='restore_dataset'){select('');setData(undefined);}else await load();
-  }catch(e){setError((e as Error).message);}finally{setPending(false);}
- }
- function submit(){
-  const operation=dialog==='edit'?'save':dialog==='record'?'update_record':dialog;
-  void mutate(operation,dialog==='create'?{name,format}:{sample,split,path,name,...((dialog==='edit'||dialog==='record')?{record:draft}:{}),...(dialog==='record'?{index:recordPage?.index}:{})});
- }
- function changeDraft(value:Sample,valid:boolean){setDraft(value);setDraftValid(valid);setDirty(JSON.stringify(value)!==JSON.stringify(recordPage?.record||{}));}
- function newSample(){
-  setDraft(dataset?.format==='native_tools'?{messages:[{role:'user',content:''},{role:'assistant',content:''}],tool_refs:toolGroups.map(group=>String(group.function.name||'')).filter(Boolean)}:{instruction:'',output:''});
-  setDraftValid(true);setEditing(true);setSplit('train');setDirty(false);setError('');setDialog('edit');
- }
- return <Stack spacing={2}>
-  <Stack direction="row" sx={{justifyContent:"space-between",alignItems:"center"}}><Typography variant="h6">数据集</Typography><Tooltip title="创建新的样本数据集"><Button variant="contained" disabled={blocked} onClick={()=>{setName('');setFormat('instruction');setDirty(false);setError('');setDialog('create');}}>新建数据集</Button></Tooltip></Stack>
-  <Button sx={{alignSelf:'flex-start'}} onClick={()=>{setShowArchived(!showArchived);select('');}}>{showArchived?'返回数据集':'查看归档'}</Button>
-  {error&&!dialog&&<Alert severity="error">{error}</Alert>}
-  <TextField select size="small" label="数据集" value={selected} disabled={blocked} onChange={e=>{select(e.target.value);setPage(0);setQuery('');}}><MenuItem value="">选择数据集</MenuItem>{snapshot.datasets?.filter(d=>!!d.archived===showArchived).map(d=><MenuItem key={d.id} value={d.id}>{d.name}</MenuItem>)}</TextField>
-  {!snapshot.datasets?.length&&<Typography color="text.secondary">新建数据集后，可以添加样本或导入 JSONL 文件。</Typography>}
-  {dataset&&<>
-   <Stack direction="row" spacing={1} useFlexGap sx={{flexWrap:"wrap"}}><Tooltip title="向当前数据集添加一条样本"><Button disabled={blocked||!data||showArchived} onClick={newSample}>新增样本</Button></Tooltip>{dataset.format==='native_tools'&&!toolGroups.length&&<Button variant="outlined" disabled={blocked||!data||showArchived} onClick={()=>setCreateOpen(true)}>添加定义</Button>}<Tooltip title="将 JSONL 文件导入当前数据集"><Button disabled={blocked||!data||showArchived} onClick={()=>{setUpload(undefined);setPath('');setSplit('train');setDirty(false);setError('');setDialog('import');}}>导入 JSONL</Button></Tooltip><Tooltip title="修改数据集名称"><Button disabled={blocked||!data} onClick={()=>{setName(dataset.name);setDirty(false);setError('');setDialog('rename');}}>重命名</Button></Tooltip><Tooltip title={showArchived?'恢复到普通数据集列表':'停用此数据集，文件会保留'}><Button disabled={blocked||!data} onClick={()=>{setDirty(false);setError('');setDialog(showArchived?'restore_dataset':'archive');}}>{showArchived?'恢复数据集':'归档数据集'}</Button></Tooltip></Stack>
-   {toolGroups.length>0&&<Paper variant="outlined" sx={{overflow:'hidden'}}><Stack direction="row" sx={{px:1.5,py:1,alignItems:'center',gap:1,bgcolor:'action.hover',flexWrap:'wrap'}} useFlexGap><Box sx={{flex:1,minWidth:160}}><Typography variant="subtitle2" sx={{fontWeight:650}}>工具定义</Typography><Typography variant="caption" color="text.secondary">{toolGroups.length} 个定义 · {toolGroups.reduce((sum,group)=>sum+group.count,0).toLocaleString('zh-CN')} 条引用</Typography></Box><Button disabled={blocked||showArchived} onClick={()=>setCreateOpen(true)}>添加定义</Button><Button variant="outlined" disabled={blocked||showArchived} onClick={()=>setBulkOpen(true)}>编辑定义</Button></Stack><Stack direction="row" spacing={1} useFlexGap sx={{p:1.5,borderTop:1,borderColor:'divider',flexWrap:'wrap'}}>{toolGroups.map(group=><Chip key={group.signature} color="primary" variant="outlined" label={String(group.function.name||'未知工具')}/>)}</Stack></Paper>}
-   <Stack direction={{xs:'column',sm:'row'}} spacing={2}><TextField size="small" label="搜索文件名" value={query} onChange={e=>{setQuery(e.target.value);setPage(0);}} fullWidth/><TextField select size="small" label="划分" value={filter} sx={{minWidth:140}} onChange={e=>{setFilter(e.target.value);setPage(0);}}><MenuItem value="">全部</MenuItem>{Object.entries(splits).map(([key,label])=><MenuItem key={key} value={key}>{label}</MenuItem>)}</TextField></Stack>
-   {data&&<Typography variant="body2" color="text.secondary">训练 {data.counts.train} · 验证 {data.counts.validation} · 测试 {data.counts.test}{data.disabled?` · 已停用 ${data.disabled}`:''}</Typography>}
-   {pending&&<LinearProgress/>}
-   <Paper variant="outlined"><Box sx={{overflowX:'auto'}}><Table size="small" sx={{minWidth:{xs:560,sm:0},width:'100%',tableLayout:'fixed'}}><TableHead><TableRow><TableCell width="19%">文件</TableCell><TableCell width="12%">样本数</TableCell><TableCell width="17%">划分</TableCell><TableCell width="16%">状态</TableCell><TableCell width="36%" align="right">操作</TableCell></TableRow></TableHead><TableBody>{data?.rows.map(row=><TableRow key={row.id}><TableCell sx={{overflowWrap:'anywhere'}}>{row.name}</TableCell><TableCell>{row.records}</TableCell><TableCell><TextField select size="small" label="划分" value={row.split} disabled={blocked||showArchived} onChange={e=>void mutate('split',{sample:row.id,split:e.target.value})}>{Object.entries(splits).map(([key,label])=><MenuItem key={key} value={key}>{label}</MenuItem>)}</TextField></TableCell><TableCell><Chip size="small" variant="outlined" color={row.enabled?'success':'default'} label={row.enabled?'已启用':'已停用'}/></TableCell><TableCell align="right" sx={{whiteSpace:'nowrap',px:1}}><Tooltip title="逐条查看和编辑文件中的样本"><Button disabled={blocked} onClick={()=>void showRecord(row,0)}>样本</Button></Tooltip><Tooltip title={row.enabled?'停用后不参与新训练快照':'启用后参与新训练快照'}><Button disabled={blocked||showArchived} onClick={()=>void mutate('toggle',{sample:row.id,enabled:!row.enabled})}>{row.enabled?'停用':'启用'}</Button></Tooltip><Tooltip title="永久删除此文件及其中样本"><Button disabled={blocked||showArchived} color="error" onClick={()=>{setSample(row.id);setError('');setDialog('delete');}}>删除</Button></Tooltip></TableCell></TableRow>)}</TableBody></Table></Box>{data&&!data.rows.length&&<Typography sx={{p:3}} color="text.secondary">{query||filter?'没有匹配的文件':'暂无文件'}</Typography>}<TablePagination component="div" count={data?.total||0} page={page} rowsPerPage={20} rowsPerPageOptions={[20]} onPageChange={(_,value)=>setPage(value)} labelDisplayedRows={({from,to,count})=>`${from}–${to} / ${count}`}/></Paper>
-  </>}
-  <Dialog open={!!dialog} onClose={close} fullWidth maxWidth={dialog==='edit'||dialog==='record'?'md':'sm'} aria-labelledby="dataset-dialog-title"><DialogTitle id="dataset-dialog-title">{{create:'新建数据集',edit:'新增样本',import:'导入 JSONL 文件',record:editing?'编辑样本':'样本',delete:'永久删除此文件？',rename:'重命名数据集',archive:'归档此数据集？',restore_dataset:'恢复此数据集？'}[dialog]}</DialogTitle><DialogContent><Stack spacing={2} sx={{pt:1}}>{error&&<Alert severity="error">{error}</Alert>}
-   {discard&&<Paper variant="outlined" sx={{p:2}}><Stack spacing={2}><Typography>放弃未保存的修改？</Typography><Stack direction="row" spacing={1} sx={{justifyContent:'flex-end'}}><Button onClick={()=>setDiscard('')}>继续编辑</Button><Button color="error" onClick={confirmDiscard}>{discard==='view'?'放弃并返回查看':'放弃并关闭'}</Button></Stack></Stack></Paper>}
-   <Box sx={{display:discard?'none':'contents'}}>
-   {dialog==='record'&&recordPage&&recordRow&&<>
-    <Paper variant="outlined" sx={{p:1.25,bgcolor:'background.default',borderRadius:2}}><Stack direction={{xs:'column',sm:'row'}} spacing={1.25} sx={{alignItems:{sm:'center'}}}><Typography variant="subtitle2" sx={{flex:1,minWidth:0,overflowWrap:'anywhere',fontWeight:650}}>{recordPage.name}</Typography><Stack direction="row" spacing={0.5} sx={{alignItems:'center',justifyContent:'flex-end',flexShrink:0}}><Button disabled={blocked||editing||recordPage.index===0} onClick={()=>void showRecord(recordRow,recordPage.index-1)}>上一条</Button><TextField size="small" type="number" variant="standard" value={recordNumber} disabled={blocked||editing} onChange={e=>{setRecordNumber(e.target.value);setError('');}} onKeyDown={e=>{if(e.key==='Enter')void jumpToRecord();}} onBlur={()=>{const value=Number(recordNumber);if(recordNumber===String(recordPage.index+1))return;if(/^\d+$/.test(recordNumber)&&value>=1&&value<=recordPage.total)void jumpToRecord();else{setRecordNumber(String(recordPage.index+1));setError('');}}} slotProps={{htmlInput:{min:1,max:recordPage.total,step:1,'aria-label':'样本序号'}}} sx={{width:52,'& .MuiInputBase-root':{minHeight:30,bgcolor:'transparent'},'& input':{px:0,py:0.25,textAlign:'center',fontWeight:650,MozAppearance:'textfield'},'& input::-webkit-inner-spin-button,& input::-webkit-outer-spin-button':{WebkitAppearance:'none',m:0}}}/><Typography variant="body2" color="text.secondary" sx={{whiteSpace:'nowrap',px:0.25}}>/ {recordPage.total}</Typography><Button disabled={blocked||editing||recordPage.index+1>=recordPage.total} onClick={()=>void showRecord(recordRow,recordPage.index+1)}>下一条</Button></Stack></Stack></Paper>
-    {saved&&<Alert severity="success" sx={{py:0.25}}>已保存到 {recordPage.name}</Alert>}
-    {editing?<RecordEditor key={`${recordRow.id}-${recordPage.index}`} record={draft} format={dataset?.format||'instruction'} availableTools={toolGroups.map(group=>group.function)} onChange={changeDraft}/>:<RecordView record={recordPage.record} format={dataset?.format||'instruction'}/>}
-   </>}
-   {dialog==='rename'&&<TextField autoFocus label="名称" value={name} disabled={pending} onChange={e=>{setName(e.target.value);setDirty(true);}}/>}
-   {dialog==='create'&&<><TextField autoFocus label="名称" value={name} disabled={pending} onChange={e=>{setName(e.target.value);setDirty(true);}}/><TextField select label="样本结构" value={format} disabled={pending} onChange={e=>{setFormat(e.target.value);setDirty(true);}}><MenuItem value="instruction">指令与回答</MenuItem><MenuItem value="native_tools">工具调用</MenuItem></TextField></>}
-   {dialog==='import'&&<><Button component="label" variant="outlined" disabled={pending}>选择 JSONL 文件<input hidden type="file" accept=".jsonl,.json" onChange={e=>{setUpload(e.target.files?.[0]);setPath('');setDirty(true);}}/></Button>{upload&&<Typography sx={{overflowWrap:'anywhere'}}>{upload.name}</Typography>}</>}
-   {dialog==='import'&&!upload&&<Autocomplete freeSolo options={snapshot.assets.filter(a=>a.kind==='dataset').map(a=>a.path)} inputValue={path} disabled={pending} onInputChange={(_,value)=>{setPath(value);setDirty(true);}} renderInput={params=><TextField {...params} autoFocus label="JSONL 文件路径"/>}/>}
-   {(dialog==='edit'||dialog==='import')&&<TextField select label="数据划分" value={split} disabled={pending} onChange={e=>{setSplit(e.target.value);setDirty(true);}}>{Object.entries(splits).map(([key,label])=><MenuItem key={key} value={key}>{label}</MenuItem>)}</TextField>}
-   {dialog==='edit'&&<RecordEditor record={draft} format={dataset?.format||'instruction'} availableTools={toolGroups.map(group=>group.function)} onChange={changeDraft}/>}
-   {dialog==='delete'&&<Typography>将永久删除此文件及其中的样本。已有训练快照不受影响。</Typography>}
-   {dialog==='archive'&&<Typography>不再用于新任务，文件会保留，可随时恢复。</Typography>}
-   </Box>
-  </Stack></DialogContent>{!discard&&(dialog==='record'?<DialogActions>{editing&&<Button disabled={pending} onClick={backToView}>返回</Button>}<Button disabled={pending} onClick={close}>关闭</Button>{!editing&&<Button variant="contained" disabled={blocked||showArchived} onClick={()=>{setDraft(recordPage?.record||{});setDraftValid(true);setDirty(false);setSaved(false);setEditing(true);}}>编辑</Button>}{editing&&<Button variant="contained" disabled={blocked||!draftValid} onClick={submit}>{pending?'处理中…':'保存'}</Button>}</DialogActions>:<DialogActions><Button disabled={pending} onClick={close}>取消</Button><Button variant="contained" disabled={blocked||(dialog==='create'&&!name.trim())||(dialog==='import'&&!path&&!upload)||(dialog==='edit'&&!draftValid)} color={dialog==='delete'?'error':'primary'} onClick={submit}>{pending?'处理中…':dialog==='delete'?'永久删除':dialog==='import'?'导入':'保存'}</Button></DialogActions>)}</Dialog>
-  {dataset&&data&&<BulkToolsDialog key={`${selected}-${bulkOpen}`} snapshot={snapshot} datasetId={selected} revision={data.revision} open={bulkOpen} onClose={()=>setBulkOpen(false)} onComplete={async()=>{await onRefresh();await load();if(recordRow&&recordPage){const refreshed=await action(snapshot,`datasets/${selected}/record`,{sample:recordRow.id,index:recordPage.index});setRecordPage(refreshed);setDraft(refreshed.record);setDirty(false);}}}/>}
-  {dataset&&data&&<BulkToolsDialog key={`${selected}-create-${createOpen}`} snapshot={snapshot} datasetId={selected} revision={data.revision} open={createOpen} create onClose={()=>setCreateOpen(false)} onComplete={async()=>{await onRefresh();await load();}}/>}
- </Stack>;
-}
+const splitOptions = [
+  {value: 'train', label: '训练'},
+  {value: 'validation', label: '验证'},
+  {value: 'test', label: '测试'},
+];
+const allSplits = 'all';
+const filterOptions = [{value: allSplits, label: '全部'}, ...splitOptions];
+const formatOptions = (['instruction', 'native_tools'] as const).map(value => ({value, label: formats[value]}));
+const count = new Intl.NumberFormat('zh-CN');
+const pageSize = 20;
+type Row = {id: string; name: string; split: string; enabled: boolean; records: number};
+type Page = {rows: Row[]; total: number; counts: Record<string, number>; disabled: number; revision: number};
+type RecordPage = {name: string; record: Sample; index: number; total: number; split: string; enabled: boolean};
+type ToolGroup = {signature: string; function: Sample; count: number};
+const titles = {
+  create: '新建数据集', edit: '新增样本', import: '导入 JSONL 文件', record: '样本', delete: '永久删除此文件？',
+  rename: '重命名数据集', archive: '归档此数据集？', restore_dataset: '恢复此数据集？',
+};
+type View = keyof typeof titles;
+type Props = {snapshot: Snapshot; disabled: boolean; onRefresh: () => Promise<void>};
+
+export default defineComponent((props: Props) => {
+  const selected = ref('');
+  const archived = ref(false);
+  const upload = shallowRef<File>();
+  const data = shallowRef<Page>();
+  const query = ref('');
+  const filter = ref('');
+  const page = ref(0);
+  const loading = ref(false);
+  const pending = ref(false);
+  const error = ref('');
+  const dialog = ref<View>();
+  const name = ref('');
+  const format = ref('instruction');
+  const recordPage = shallowRef<RecordPage>();
+  const recordRow = shallowRef<Row>();
+  const sample = ref('');
+  const fileIdPrefix = useId();
+  const split = ref('train');
+  const path = ref('');
+  const draft = shallowRef<Sample>({});
+  const originalDraft = shallowRef<Sample>({});
+  const draftValid = ref(true);
+  const editing = ref(false);
+  const recordNumber = ref('');
+  const saved = ref(false);
+  const dirty = ref(false);
+  const discard = ref<'close' | 'view'>();
+  const bulkMode = ref<'edit' | 'create'>();
+  const deriveSource = shallowRef<{id: string; name: string; trigger: HTMLElement | null}>();
+  const toolGroups = shallowRef<ToolGroup[]>([]);
+  const dataset = computed(() => props.snapshot.datasets?.find(item => item.id === selected.value));
+  const datasets = computed(() => (props.snapshot.datasets ?? []).filter(item => !!item.archived === archived.value));
+  const overview = ref<HTMLElement>();
+  const datasetHeading = ref<HTMLElement>();
+  const busy = computed(() => pending.value || loading.value);
+  const blocked = computed(() => props.disabled || busy.value);
+  const availableTools = computed(() => toolGroups.value.map(group => group.function));
+  const fileToDelete = computed(() => data.value?.rows.find(item => item.id === sample.value));
+  let sequence = 0;
+
+  async function selectDataset(id: string) {
+    selected.value = id;
+    page.value = 0;
+    query.value = '';
+    await nextTick();
+    if (id) datasetHeading.value?.focus();
+    else overview.value?.focus();
+  }
+
+  function closeDerivation() {
+    const trigger = deriveSource.value?.trigger;
+    deriveSource.value = undefined;
+    void nextTick(() => { if (trigger?.isConnected) trigger.focus({preventScroll: true}); });
+  }
+
+  async function selectDerivedDataset(id: string) {
+    deriveSource.value = undefined;
+    pending.value = true;
+    try {
+      await props.onRefresh();
+      archived.value = false;
+      filter.value = '';
+      await selectDataset(id);
+    } finally {
+      pending.value = false;
+    }
+  }
+
+  async function load() {
+    const id = selected.value;
+    const ticket = ++sequence;
+    loading.value = !!id;
+    if (!id) return;
+    error.value = '';
+    try {
+      const [result, tools] = await Promise.all([
+        action(props.snapshot, `datasets/${id}/browse`, {query: query.value, split: filter.value, page: page.value}),
+        dataset.value?.format === 'native_tools'
+          ? action(props.snapshot, `datasets/${id}/tool_groups`)
+          : Promise.resolve({groups: []}),
+      ]);
+      if (ticket === sequence) {
+        const lastPage = Math.max(0, Math.ceil(result.total / pageSize) - 1);
+        if (page.value > lastPage) {
+          page.value = lastPage;
+          return;
+        }
+        data.value = result;
+        toolGroups.value = tools.groups;
+      }
+    } catch (cause) {
+      if (ticket === sequence) error.value = (cause as Error).message;
+    } finally {
+      if (ticket === sequence) loading.value = false;
+    }
+  }
+
+  watch(selected, () => {
+    data.value = undefined;
+    toolGroups.value = [];
+    recordRow.value = undefined;
+    recordPage.value = undefined;
+  }, {flush: 'sync'});
+  watch([selected, query, filter, page], () => void load());
+
+  function warn(event: BeforeUnloadEvent) {
+    if (dirty.value) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  }
+
+  onMounted(() => window.addEventListener('beforeunload', warn));
+  onUnmounted(() => {
+    sequence++;
+    window.removeEventListener('beforeunload', warn);
+  });
+
+  function open(view: View) {
+    dirty.value = false;
+    error.value = '';
+    discard.value = undefined;
+    dialog.value = view;
+  }
+
+  function close() {
+    if (pending.value) return;
+    if (dirty.value) discard.value = 'close';
+    else dialog.value = undefined;
+  }
+
+  function backToView() {
+    if (dirty.value) discard.value = 'view';
+    else editing.value = false;
+  }
+
+  function confirmDiscard() {
+    const target = discard.value;
+    discard.value = undefined;
+    dirty.value = false;
+    if (target === 'close') {
+      dialog.value = undefined;
+    } else {
+      draft.value = recordPage.value?.record ?? {};
+      draftValid.value = true;
+      error.value = '';
+      editing.value = false;
+    }
+  }
+
+  async function uploadFile(file: File, revision: number) {
+    if (file.size > 300_000_000) throw new Error('文件需要在 300 MB 以内。');
+    const params = new URLSearchParams({split: split.value, datasetRevision: String(revision), name: file.name});
+    const response = await fetch(`/api/datasets/${selected.value}/upload?${params}`, {
+      method: 'POST', headers: {'X-Veto-CSRF': props.snapshot.csrf}, body: file, signal: AbortSignal.timeout(600000),
+    });
+    return readActionResponse(response, '上传失败');
+  }
+
+  function setRecord(record: RecordPage) {
+    recordPage.value = record;
+    draft.value = record.record;
+    originalDraft.value = record.record;
+    recordNumber.value = String(record.index + 1);
+    draftValid.value = true;
+    editing.value = false;
+    dirty.value = false;
+  }
+
+  async function showRecord(row: Row, index: number, trigger?: HTMLButtonElement) {
+    if (busy.value) return;
+    pending.value = true;
+    error.value = '';
+    try {
+      const record = await action(props.snapshot, `datasets/${selected.value}/record`, {sample: row.id, index});
+      recordRow.value = row;
+      sample.value = row.id;
+      saved.value = false;
+      setRecord(record);
+    } catch (cause) {
+      error.value = (cause as Error).message;
+      return;
+    } finally {
+      pending.value = false;
+    }
+    if (trigger) {
+      await nextTick();
+      // The button was disabled during the request. Let FDialog see it as the active trigger.
+      trigger.focus({preventScroll: true});
+    }
+    dialog.value = 'record';
+  }
+
+  function jumpToRecord(fromBlur = false) {
+    const row = recordRow.value;
+    const record = recordPage.value;
+    if (!row || !record || recordNumber.value === String(record.index + 1)) return;
+    const value = Number(recordNumber.value);
+    if (/^\d+$/.test(recordNumber.value) && value >= 1 && value <= record.total) {
+      void showRecord(row, value - 1);
+    } else if (fromBlur) {
+      recordNumber.value = String(record.index + 1);
+      error.value = '';
+    } else {
+      error.value = `请输入 1 到 ${record.total} 的样本序号。`;
+    }
+  }
+
+  async function mutate(operation: string, values: Record<string, unknown> = {}) {
+    if (blocked.value || (operation !== 'create' && !data.value)) return;
+    pending.value = true;
+    error.value = '';
+    try {
+      const result = operation === 'import' && upload.value && data.value
+        ? await uploadFile(upload.value, data.value.revision)
+        : await action(props.snapshot, operation === 'create' ? 'datasets/create' : `datasets/${selected.value}/${operation}`,
+          {datasetRevision: data.value?.revision, ...values});
+      dirty.value = false;
+      if (operation === 'update_record' && recordRow.value && recordPage.value) {
+        const updated = await action(props.snapshot, `datasets/${selected.value}/record`,
+          {sample: recordRow.value.id, index: recordPage.value.index});
+        setRecord(updated);
+        saved.value = true;
+        await props.onRefresh();
+        await load();
+        return;
+      }
+      dialog.value = undefined;
+      await props.onRefresh();
+      if (operation === 'create') {
+        archived.value = false;
+        selected.value = result.id;
+        page.value = 0;
+      } else if (operation === 'archive' || operation === 'restore_dataset') {
+        selected.value = '';
+      } else {
+        await load();
+      }
+    } catch (cause) {
+      error.value = (cause as Error).message;
+    } finally {
+      pending.value = false;
+    }
+  }
+
+  function submit() {
+    const view = dialog.value;
+    if (!view || (view === 'delete' && !fileToDelete.value)) return;
+    switch (view) {
+      case 'create': return void mutate(view, {name: name.value, format: format.value});
+      case 'rename': return void mutate(view, {name: name.value});
+      case 'import': return void mutate(view, {path: path.value, split: split.value});
+      case 'edit': return void mutate('save', {record: draft.value, split: split.value});
+      case 'record': return void mutate('update_record', {sample: sample.value, index: recordPage.value?.index, record: draft.value});
+      case 'delete': return void mutate(view, {sample: sample.value});
+      case 'archive':
+      case 'restore_dataset': return void mutate(view);
+    }
+  }
+
+  function fileRow(item: Row) {
+    const nameId = `${fileIdPrefix}-file-${item.id}`;
+    return <tr key={item.id} role="row">
+      <th class="dataset-file" id={nameId} role="rowheader" scope="row" translate="no" title={item.name}>{item.name}</th>
+      <td class="dataset-file-meta dataset-numeric" role="cell">
+        <span class="dataset-column-label" aria-hidden="true">样本数</span>
+        {count.format(item.records)}
+      </td>
+      <td class="dataset-file-meta" role="cell">
+        <span class="dataset-column-label" aria-hidden="true">划分</span>
+        <FSelect label={`划分 · ${item.name}`} srOnlyLabel size="sm" modelValue={item.split} options={splitOptions} disabled={blocked.value || archived.value}
+          onUpdate:modelValue={value => void mutate('split', {sample: item.id, split: value})}/>
+      </td>
+      <td class="dataset-file-meta" role="cell">
+        <span class="dataset-column-label" aria-hidden="true">状态</span>
+        <FTag color={item.enabled ? 'success' : 'muted'}>{item.enabled ? '已启用' : '已停用'}</FTag>
+      </td>
+      <td class="dataset-file-actions" role="cell"><div class="row">
+        <FButton size="sm" variant="secondary" aria-describedby={nameId} disabled={busy.value} onClick={event => {
+          if (event.currentTarget instanceof HTMLButtonElement) void showRecord(item, 0, event.currentTarget);
+        }}>样本</FButton>
+        <FButton size="sm" variant="ghost" aria-describedby={nameId} disabled={blocked.value || archived.value}
+          onClick={() => void mutate('toggle', {sample: item.id, enabled: !item.enabled})}>{item.enabled ? '停用' : '启用'}</FButton>
+        <FButton size="sm" variant="ghost" class="danger-text" aria-describedby={nameId} disabled={blocked.value || archived.value}
+          onClick={() => { sample.value = item.id; open('delete'); }}>删除</FButton>
+      </div></td>
+    </tr>;
+  }
+
+  function changeDraft(value: Sample, valid: boolean) {
+    draft.value = value;
+    draftValid.value = valid;
+    dirty.value = !valid || JSON.stringify(value) !== JSON.stringify(originalDraft.value)
+      || (dialog.value === 'edit' && split.value !== 'train');
+  }
+
+  function newSample() {
+    draft.value = dataset.value?.format === 'native_tools'
+      ? {messages: [{role: 'user', content: ''}, {role: 'assistant', content: ''}],
+        tool_refs: availableTools.value.map(tool => String(tool.name || '')).filter(Boolean)}
+      : {instruction: '', output: ''};
+    originalDraft.value = draft.value;
+    draftValid.value = true;
+    split.value = 'train';
+    open('edit');
+  }
+
+  async function refreshBulk() {
+    await props.onRefresh();
+    await load();
+    if (bulkMode.value === 'edit' && recordRow.value && recordPage.value) {
+      const refreshed = await action(props.snapshot, `datasets/${selected.value}/record`,
+        {sample: recordRow.value.id, index: recordPage.value.index});
+      setRecord(refreshed);
+    }
+  }
+
+  const changeName = (value: string) => { name.value = value; dirty.value = true; };
+  const changePath = (value: string) => { path.value = value; dirty.value = true; };
+  const takeFile = (event: Event) => {
+    upload.value = (event.currentTarget as HTMLInputElement).files?.[0];
+    path.value = '';
+    dirty.value = true;
+  };
+
+  return () => {
+    const current = dataset.value;
+    const browse = data.value;
+    const record = recordPage.value;
+    const row = recordRow.value;
+    const view = dialog.value;
+    const datasetFormat = current?.format || 'instruction';
+    const source = deriveSource.value;
+    const sourceRevision = source && current && current.id === source.id && !current.archived && !archived.value &&
+      current.format === 'native_tools' ? current.revision : undefined;
+    return (
+      <section class="stack">
+        <div class="section-head page-head">
+          <h2>数据集</h2>
+          <div class="row">
+            <FButton variant="secondary" disabled={pending.value} onClick={() => { archived.value = !archived.value; selected.value = ''; }}>
+              {archived.value ? '返回数据集' : '查看归档'}
+            </FButton>
+            <FButton variant="primary" disabled={blocked.value} onClick={() => { name.value = ''; format.value = 'instruction'; open('create'); }}>
+              新建数据集
+            </FButton>
+          </div>
+        </div>
+        {error.value && !view && <FAlert tone="danger">{error.value}</FAlert>}
+        {!current && <section class="panel flush dataset-overview">
+          <h3 ref={overview} tabindex={-1}>{archived.value ? '已归档数据集' : '可用数据集'}</h3>
+          {datasets.value.length ? <ul class="dataset-catalog">
+            {datasets.value.map(item => <li key={item.id}>
+              <FButton variant="ghost" disabled={pending.value} aria-label={item.name} onClick={() => void selectDataset(item.id)}>
+                <strong translate="no">{item.name}</strong>
+                <span class="muted">{formatOptions.find(option => option.value === item.format)?.label ?? item.format}</span>
+              </FButton>
+            </li>)}
+          </ul> : <p class="empty">{archived.value ? '暂无归档数据集' : '暂无数据集'}</p>}
+        </section>}
+        {current && <>
+          <div class="panel stack">
+            <div class="section-head">
+              <div class="grow">
+                <h3 ref={datasetHeading} tabindex={-1} translate="no">{current.name}</h3>
+                <p class="muted">{formatOptions.find(option => option.value === current.format)?.label ?? current.format}</p>
+              </div>
+              <FButton variant="secondary" disabled={pending.value} onClick={() => void selectDataset('')}>返回列表</FButton>
+            </div>
+            <div class="row">
+              <FButton variant="primary" disabled={blocked.value || !browse || archived.value} onClick={newSample}>新增样本</FButton>
+              <FButton variant="secondary" disabled={blocked.value || !browse || archived.value}
+                onClick={() => { upload.value = undefined; path.value = ''; split.value = 'train'; open('import'); }}>导入 JSONL</FButton>
+              {current.format === 'native_tools' && !archived.value && !current.archived && <FButton variant="secondary"
+                disabled={blocked.value || !browse} onClick={event => {
+                  deriveSource.value = {id: current.id, name: current.name,
+                    trigger: event.currentTarget instanceof HTMLElement ? event.currentTarget : null};
+                }}>创建训练副本</FButton>}
+              <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => { name.value = current.name; open('rename'); }}>重命名</FButton>
+              <FButton variant="ghost" disabled={blocked.value || !browse} onClick={() => open(archived.value ? 'restore_dataset' : 'archive')}>
+                {archived.value ? '恢复数据集' : '归档数据集'}
+              </FButton>
+            </div>
+          </div>
+          {current.format === 'native_tools' && browse && <div class="panel dataset-tools stack">
+            <div class="row">
+              <div class="grow">
+                <h3>工具定义</h3>
+                <div class="muted">{toolGroups.value.length} 个定义 · {toolGroups.value.reduce((sum, group) => sum + group.count, 0).toLocaleString('zh-CN')} 条引用</div>
+              </div>
+              <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'create'; }}>添加定义</FButton>
+              {toolGroups.value.length > 0 && <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'edit'; }}>编辑定义</FButton>}
+            </div>
+            <div class="dataset-definitions">
+              {toolGroups.value.map(group => <FDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
+                <pre translate="no">{JSON.stringify(group.function, null, 2)}</pre>
+              </FDisclosure>)}
+            </div>
+          </div>}
+          <div class="grid-2">
+            <FInput type="search" name="filename" autocomplete="off" spellcheck={false} label="搜索文件名" modelValue={query.value} disabled={pending.value}
+              onUpdate:modelValue={value => { query.value = value; page.value = 0; }}/>
+            <FSelect label="划分" modelValue={filter.value || allSplits} options={filterOptions} disabled={pending.value}
+              onUpdate:modelValue={value => { filter.value = value === allSplits ? '' : value; page.value = 0; }}/>
+          </div>
+          {browse && <div class="muted">训练 {count.format(browse.counts.train)} · 验证 {count.format(browse.counts.validation)} · 测试 {count.format(browse.counts.test)}{browse.disabled ? ` · 已停用 ${count.format(browse.disabled)}` : ''}</div>}
+          {busy.value && <FProgress aria-label="正在处理数据集"/>}
+          <div class="panel stack" aria-busy={loading.value}>
+            <div class="dataset-table-scroll" tabindex={0} role="region" aria-label="数据集文件表格">
+              <table class="dataset-table" role="table" aria-label="数据集文件">
+                <thead role="rowgroup"><tr role="row">
+                  <th role="columnheader" scope="col">文件</th><th role="columnheader" scope="col">样本数</th>
+                  <th role="columnheader" scope="col">划分</th><th role="columnheader" scope="col">状态</th><th role="columnheader" scope="col">操作</th>
+                </tr></thead>
+                <tbody role="rowgroup">{browse?.rows.map(fileRow)}</tbody>
+              </table>
+            </div>
+            {browse && !browse.rows.length && !loading.value && <div class="muted">{query.value || filter.value ? '没有匹配的文件' : '暂无文件'}</div>}
+            {browse && (browse.total > pageSize || page.value > 0) &&
+              <FPageControls label={`${page.value * pageSize + 1}–${Math.min((page.value + 1) * pageSize, browse.total)} / ${browse.total}`}
+              previousLabel="上一页" nextLabel="下一页" hasPrevious={!busy.value && page.value > 0}
+              hasNext={!busy.value && (page.value + 1) * pageSize < browse.total}
+              onPrevious={() => { page.value--; }} onNext={() => { page.value++; }}/>}
+          </div>
+        </>}
+        <FDialog modelValue={!!view} title={view ? view === 'record' && editing.value ? '编辑样本' : titles[view] : undefined}
+          closeLabel="关闭窗口" dismissible={!pending.value} class={view === 'record' || view === 'edit' ? 'dataset-dialog dataset-dialog-wide' : 'dataset-dialog'}
+          {...{onCancel: (event: Event) => {
+            event.preventDefault();
+            if (discard.value) discard.value = undefined;
+            else close();
+          }}}
+          onUpdate:modelValue={value => { if (!value) close(); }}
+          v-slots={{
+            actions: () => discard.value ? <>
+              <FButton onClick={() => { discard.value = undefined; }}>继续编辑</FButton>
+              <FButton variant="danger" onClick={confirmDiscard}>{discard.value === 'view' ? '放弃并返回查看' : '放弃并关闭'}</FButton>
+            </> : view === 'record' ? <>
+              {editing.value && <FButton disabled={pending.value} onClick={backToView}>返回</FButton>}
+              <FButton disabled={pending.value} onClick={close}>关闭</FButton>
+              {editing.value
+                ? <FButton variant="primary" loading={pending.value} disabled={blocked.value || !draftValid.value} onClick={submit}>保存</FButton>
+                : <FButton variant="primary" disabled={blocked.value || archived.value} onClick={() => {
+                    draft.value = record?.record ?? {};
+                    draftValid.value = true;
+                    dirty.value = false;
+                    saved.value = false;
+                    editing.value = true;
+                  }}>编辑</FButton>}
+            </> : <>
+              <FButton disabled={pending.value} onClick={close}>取消</FButton>
+              <FButton variant={view === 'delete' ? 'danger' : 'primary'} loading={pending.value}
+                disabled={blocked.value || ((view === 'create' || view === 'rename') && !name.value.trim())
+                  || (view === 'import' && !path.value && !upload.value) || (view === 'edit' && !draftValid.value)
+                  || (view === 'delete' && !fileToDelete.value)}
+                onClick={submit}>{view === 'delete' ? '永久删除' : view === 'import' ? '导入' : '保存'}</FButton>
+            </>,
+          }}
+        >
+          <div class="stack">
+            {error.value && <FAlert tone="danger">{error.value}</FAlert>}
+            {discard.value && <FAlert tone="warning">放弃未保存的修改？</FAlert>}
+            <div class="stack" hidden={!!discard.value}>
+              {view === 'record' && record && row && <>
+                <div class="row dataset-record-nav">
+                  <strong class="grow dataset-file" translate="no">{record.name}</strong>
+                  <FButton disabled={busy.value || editing.value || record.index === 0} onClick={() => void showRecord(row, record.index - 1)}>上一条</FButton>
+                  <FInput class="dataset-record-number" type="number" min={1} max={record.total} step={1} aria-label="样本序号"
+                    modelValue={recordNumber.value} disabled={busy.value || editing.value}
+                    onUpdate:modelValue={value => { recordNumber.value = value; error.value = ''; }}
+                    onKeydown={event => { if (event.key === 'Enter') jumpToRecord(); }}
+                    onBlur={() => jumpToRecord(true)}/>
+                  <span class="muted dataset-numeric">/ {record.total}</span>
+                  <FButton disabled={busy.value || editing.value || record.index + 1 >= record.total} onClick={() => void showRecord(row, record.index + 1)}>下一条</FButton>
+                </div>
+                {saved.value && <FAlert tone="success">已保存到 {record.name}</FAlert>}
+                {editing.value
+                  ? <RecordEditor key={`${row.id}-${record.index}`} record={draft.value} format={datasetFormat} availableTools={availableTools.value} onChange={changeDraft}/>
+                  : <RecordView record={record.record} format={datasetFormat}/>}
+              </>}
+              {(view === 'rename' || view === 'create') && <FInput label="名称" modelValue={name.value} onUpdate:modelValue={changeName} disabled={pending.value || props.disabled}/>}
+              {view === 'create' && <FSelect label="样本结构" modelValue={format.value} options={formatOptions} disabled={pending.value || props.disabled}
+                onUpdate:modelValue={value => { format.value = value; dirty.value = true; }}/>}
+              {view === 'import' && <label class="stack dataset-file">选择 JSONL 文件
+                <input type="file" accept=".jsonl,.json" disabled={pending.value || props.disabled} onChange={takeFile}/>
+              </label>}
+              {view === 'import' && !upload.value && <FCombobox label="JSONL 文件路径" visibleLabel modelValue={path.value}
+                options={props.snapshot.assets.filter(asset => asset.kind === 'dataset').map(asset => asset.path)}
+                optionText={value => value} optionKey={value => value} onSelect={changePath} onUpdate:modelValue={changePath}
+                clearLabel="清除文件路径" emptyLabel="没有匹配的文件" loadingLabel="正在读取文件…" disabled={pending.value || props.disabled}
+              />}
+              {(view === 'edit' || view === 'import') && <FSelect label="数据划分" modelValue={split.value} options={splitOptions} disabled={pending.value || props.disabled}
+                onUpdate:modelValue={value => {
+                  split.value = value;
+                  if (view === 'edit') changeDraft(draft.value, draftValid.value);
+                  else dirty.value = true;
+                }}/>}
+              {view === 'edit' && <RecordEditor record={draft.value} format={datasetFormat} availableTools={availableTools.value} onChange={changeDraft}/>}
+              {view === 'delete' && <>
+                <strong class="dataset-file" translate="no">{fileToDelete.value?.name}</strong>
+                <p>永久删除此文件及其中的样本。已有训练快照会保留。</p>
+              </>}
+              {view === 'archive' && <div>不再用于新任务，文件会保留，可随时恢复。</div>}
+            </div>
+          </div>
+        </FDialog>
+        {current && browse && bulkMode.value && <BulkToolsDialog key={`${selected.value}-${bulkMode.value}`}
+          snapshot={props.snapshot} datasetId={selected.value} revision={browse.revision} disabled={props.disabled || archived.value}
+          create={bulkMode.value === 'create'} onClose={() => { bulkMode.value = undefined; }} onComplete={refreshBulk}/>}
+        {source && <DeriveDatasetDialog snapshot={props.snapshot} datasetId={source.id} datasetName={source.name} revision={sourceRevision}
+          disabled={props.disabled} onClose={closeDerivation} onCreated={id => { void selectDerivedDataset(id); }}/>}
+      </section>
+    );
+  };
+}, {name: 'DatasetPage', props: ['snapshot', 'disabled', 'onRefresh']});

@@ -1,13 +1,27 @@
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from convert_to_gguf import main, quantizer, relative_log_path
+from convert_to_gguf import main, quantizer, relative_log_path, target_options
 
 
 class ConversionTest(unittest.TestCase):
+    def test_target_export_depends_on_draft_metadata_and_not_model_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("text-base", "another-model"):
+                model = Path(directory) / name
+                model.mkdir()
+                config = model / "config.json"
+                for layers in (0, 1, 2):
+                    text = {"mtp_num_hidden_layers": layers}
+                    for metadata in (text, {"text_config": text}, {}):
+                        config.write_text(json.dumps(metadata), encoding="utf-8")
+                        expected = ["--no-mtp"] if layers and metadata else []
+                        self.assertEqual(expected, target_options(model))
+
     def test_missing_quantizer_cannot_mislabel_f16_as_q4(self):
         with tempfile.TemporaryDirectory() as directory, patch("shutil.which", return_value=None):
             with self.assertRaises(FileNotFoundError):
@@ -40,9 +54,11 @@ class ConversionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "merged").mkdir()
+            (root / "merged/config.json").write_text('{"mtp_num_hidden_layers":1}', encoding="utf-8")
             (root / "convert_hf_to_gguf.py").touch()
             (root / "llama-quantize.exe").touch()
             def run(command, check):
+                self.assertEqual("--outfile" in command, "--no-mtp" in command)
                 target = command[command.index("--outfile") + 1] if "--outfile" in command else command[2]
                 Path(target).write_bytes(b"GGUF-test")
             args = ["convert", "--model-dir", str(root / "merged"), "--output-dir", str(root / "output"),

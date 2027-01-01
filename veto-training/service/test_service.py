@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,9 +13,10 @@ from urllib.request import Request, urlopen
 from http.server import ThreadingHTTPServer
 
 from atomic import replace_with_retry
-from budget import Budget
-from server import Manager, atomic_json, checkpoints, handler
+from budget import Storage
+from server import Manager, atomic_json, checkpoints, handler, main, quality_report, training_report
 from processes import Child
+from selection_report import selection_report
 from profiles import DEFAULTS, InvalidProfile, validate
 
 
@@ -24,12 +27,84 @@ class FakeChild:
         self.args = args
         self.options = kwargs
         self.progress = kwargs.get("on_line", lambda line: None)
+        if args and len(args[0]) > 2 and Path(args[0][2]).name == "check_architecture.py":
+            self.code = 0
 
     def poll(self):
         return self.code
 
     def close(self):
         self.closed = True
+
+    def resources(self):
+        return {}
+
+
+class RunReportTest(unittest.TestCase):
+    def test_training_history_comes_from_verified_finished_checkpoint(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("VETO_TEST_TMP")) as folder:
+            output = Path(folder)
+            checkpoint = output / "checkpoint-5000"
+            checkpoint.mkdir()
+            state_path = checkpoint / "trainer_state.json"
+            state = {"global_step": 5000, "max_steps": 12500,
+                     "best_model_checkpoint": str(output / "checkpoint-1250"),
+                     "log_history": [{"step": 1250, "epoch": 1, "eval_loss": .179},
+                                     {"step": 5000, "epoch": 4, "eval_loss": .275}],
+                     "stateful_callbacks": {"EarlyStoppingCallback": {
+                         "args": {"early_stopping_patience": 3},
+                         "attributes": {"early_stopping_patience_counter": 3}}}}
+            atomic_json(state_path, state)
+            atomic_json(checkpoint / "complete.json", {
+                "optimization_finished": True,
+                "files": {"trainer_state.json": hashlib.sha256(state_path.read_bytes()).hexdigest()}})
+            report = training_report(output, 5000)
+            self.assertEqual("checkpoint-1250", report["bestCheckpoint"])
+            self.assertTrue(report["earlyStopped"])
+            self.assertEqual([.179, .275], [row["loss"] for row in report["validations"]])
+            self.assertIsNone(training_report(output, 4900))
+            atomic_json(state_path, {**state, "max_steps": 6000})
+            self.assertIsNone(training_report(output, 5000))
+
+    def test_quality_status_is_separate_and_completed_metrics_are_allowlisted(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("VETO_TEST_TMP")) as folder:
+            output = Path(folder)
+            path = output / "quality-evaluation.json"
+            model = output / "trained.gguf"
+            model.touch()
+            report = {"model": model.name, "status": "running", "completed": 7, "total": 8}
+            atomic_json(path, report)
+            self.assertEqual("running", quality_report(output, [str(model)])["status"])
+            self.assertEqual({"status": "unavailable"}, quality_report(output, []))
+            rate = dict(label="覆盖率", unit="rate", value=.75, internalId="private-id")
+            count = dict(label="缺项", unit="count", value=2, warning=True)
+            metrics = dict(samples=4, metrics=[rate, count], firstFailureIds=["private-id"])
+            atomic_json(path, dict(report, status="failed", exported=metrics))
+            self.assertEqual(.75, quality_report(output, [str(model)])["exported"][0]["value"])
+            baseline = dict(metrics, metrics=[count, dict(rate, value=.5)])
+            atomic_json(path, dict(report, status="completed", completed=8, exported=metrics, baseline=baseline))
+            published = quality_report(output, [str(model)])
+            self.assertEqual(model.name, published["model"])
+            self.assertEqual(.5, published["baseline"][0]["value"])
+            self.assertTrue(published["exported"][1]["warning"])
+            self.assertNotIn("private-id", json.dumps(published))
+            for changes in ({"samples": True}, {"metrics": [rate, rate]}, {"metrics": [count]},
+                            {"metrics": [dict(rate, label="精度"), count]}, {"metrics": ["raw"]},
+                            {"metrics": [dict(rate, unit="count", value=1), count]},
+                            *({"metrics": [rate, dict(count, value=v)]} for v in (-1, .5, True, 2**53)),
+                            *({"metrics": [dict(rate, value=v), count]} for v in (-.2, 1.01, True))):
+                atomic_json(path, dict(report, status="completed", completed=8,
+                                       exported=dict(metrics, **changes), baseline=baseline))
+                self.assertEqual({"status": "invalid"}, quality_report(output, [str(model)]))
+
+    def test_absent_and_invalid_evaluation_reports_are_distinct(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("VETO_TEST_TMP")) as folder:
+            output = Path(folder)
+            self.assertIsNone(quality_report(output, []))
+            for data in ("null", "{", "[]", '{"model":"folder/model.gguf"}',
+                         '{"model":"model.gguf","status":"completed","completed":2,"total":2}'):
+                (output / "quality-evaluation.json").write_text(data, encoding="utf-8")
+                self.assertEqual({"status": "invalid"}, quality_report(output, ["model.gguf"]))
 
 
 class ServiceTest(unittest.TestCase):
@@ -64,11 +139,119 @@ class ServiceTest(unittest.TestCase):
     def action(self, route, **values):
         return self.manager.action(route.split("/"), {"revision": self.manager.state["revision"], **values})
 
+    def test_failed_startup_closes_socket_without_waiting_for_an_unstarted_thread(self):
+        with (patch("server.argparse.ArgumentParser.parse_args"),
+              patch("server.read_json", return_value=dict(self.config, port=0)),
+              patch("server.faulthandler"), patch("server.ThreadingHTTPServer") as listener,
+              patch("server.Manager", side_effect=ValueError("bad state"))):
+            with self.assertRaisesRegex(ValueError, "bad state"):
+                main()
+        listener.return_value.shutdown.assert_not_called()
+        listener.return_value.server_close.assert_called_once()
+
+    def test_previous_cumulative_charge_cannot_lock_the_console_or_launch_a_worker(self):
+        self.manager.close()
+        state_dir = Path(self.config["stateDirectory"])
+        accounting = state_dir / "accounting.json"
+        atomic_json(accounting, {"used": 99_000_000, "files": {}})
+        before = accounting.read_bytes()
+        shared = self.root / "shared"
+        shared.mkdir()
+        (shared / "unrelated").write_bytes(b"z" * 10000)
+        self.config["accounting"] = {"chargedBytes": 22_000_000, "limitBytes": 10_000_000,
+                                     "roots": [str(shared)]}
+        self.manager = Manager(self.config, FakeChild)
+        state = self.manager.snapshot()
+        self.assertNotIn("readOnlyReason", state)
+        self.assertEqual(10_000_000, state["capacity"]["limitBytes"])
+        self.assertLess(state["capacity"]["usedBytes"], 10000)
+        self.assertTrue(self.action("profiles/secret/check")["ready"])
+        self.assertIsNone(self.manager.worker)
+        run = self.start()
+        self.assertEqual("starting", run["status"])
+        self.assertEqual(before, accounting.read_bytes())
+
+    def test_capacity_recovers_without_restart_and_does_not_hide_history(self):
+        self.config["accounting"] = {"limitBytes": 10_000_000}
+        run = self.start()
+        self.action("runs/" + run["id"] + "/stop", confirmed=True)
+        output = self.manager.datasets.root
+        output.mkdir(parents=True, exist_ok=True)
+        retained = output / "retained"
+        with retained.open("wb") as stream:
+            stream.truncate(2_000_000)
+        self.manager.tick()
+        state = self.manager.snapshot()
+        self.assertEqual(run["id"], state["runs"][0]["id"])
+        self.assertEqual(self.manager.storage.CAPACITY_WARNING, state["capacity"]["warning"])
+        self.assertFalse(self.action("profiles/secret/check")["ready"])
+        with self.assertRaisesRegex(ValueError, "上限"):
+            self.start()
+        with self.assertRaisesRegex(ValueError, "上限"):
+            self.action("datasets/create", name="Any name", format="instruction")
+        retained.unlink()
+        self.assertNotIn("warning", self.manager.snapshot()["capacity"])
+        self.assertTrue(self.action("profiles/secret/check")["ready"])
+        self.assertIsNotNone(self.action("datasets/create", name="Other", format="instruction")["id"])
+
+    def test_evaluation_is_exclusive_confirmed_and_releases_the_console(self):
+        model = self.root / "arbitrary.gguf"
+        model.write_bytes(b"GGUF")
+        self.action("assets/create", name="Any", kind="model", path=str(model))
+        asset = next(a for a in self.manager.state["assets"] if a["name"] == "Any")
+        with patch.object(self.manager, "evaluation") as evaluation:
+            evaluation.active = False
+            evaluation.snapshot.return_value = {"status": "idle"}
+            with self.assertRaisesRegex(ValueError, "确认"):
+                self.action("evaluation/start", asset=asset["id"])
+            with self.assertRaisesRegex(ValueError, "GGUF"):
+                self.action("evaluation/start", asset="unknown", confirmed=True)
+            from test_evaluation import create_plan
+            saved = create_plan(self.manager.evaluation_plans)
+            binding = dict(planId=saved["id"], planRevision=saved["revision"])
+            with self.assertRaisesRegex(ValueError, "运行目录空间不足"):
+                self.action("evaluation/start", asset=asset["id"], confirmed=True, **binding)
+            evaluation.start.assert_not_called()
+            self.config["stateLimitBytes"] = 2_000_000
+            self.action("evaluation/start", asset=asset["id"], confirmed=True, **binding)
+            evaluation.start.assert_called_once()
+            evaluation.active = True
+            self.assertTrue(self.manager.snapshot()["busy"])
+            with self.assertRaises(ValueError):
+                self.start()
+            with self.assertRaisesRegex(ValueError, "评测"):
+                self.action("assets/" + asset["id"] + "/remove", confirmed=True)
+            with self.assertRaisesRegex(ValueError, "评测"):
+                self.action("downloads/create", repo="Org/Model")
+            self.action("evaluation/cancel", confirmed=True)
+            evaluation.cancel.assert_called_once()
+            self.assertTrue(model.exists())
+
     def test_all_training_purposes_check_files_before_launch(self):
         (self.root / "base-model/model.safetensors").unlink()
         with self.assertRaisesRegex(ValueError, "权重"):
             self.start()
         self.assertIsNone(self.manager.worker)
+
+    def test_recipe_defaults_checked_are_frozen_for_launch(self):
+        values = self.profile.read_text(encoding="utf-8").splitlines()
+        self.profile.write_text("\n".join(line for line in values if not line.startswith("batch.size=")), encoding="utf-8")
+        self.assertTrue(self.action("profiles/secret/check")["ready"])
+        run = self.start()
+        self.assertIn("batch.size=" + DEFAULTS["batch.size"], Path(run["properties"]).read_text(encoding="utf-8").splitlines())
+
+    def test_asset_and_profile_share_first_nonblank_record_detection(self):
+        settings = self.custom_settings()
+        path = Path(settings["training.data"])
+        renamed = path.with_name("renamed-training.jsonl")
+        renamed.write_bytes(b"\n \t\n" + path.read_bytes())
+        settings["training.data"] = str(renamed)
+        self.action("assets/create", name="Renamed input", kind="dataset", path=str(renamed))
+        self.action("profiles/create", name="Renamed task", settings=settings)
+        renamed.write_text('\n{"instruction":"prompt","output":"answer"}\n', encoding="utf-8")
+        with self.assertRaises(InvalidProfile) as raised:
+            self.action("profiles/create", name="Wrong format", settings=settings)
+        self.assertEqual("training.data", raised.exception.field)
 
     def test_upload_and_direct_dataset_recipe(self):
         import io
@@ -82,6 +265,15 @@ class ServiceTest(unittest.TestCase):
         self.action("profiles/create", name="From dataset", settings=settings, dataset=identifier, datasetRevision=2)
         profile = next(p for p in self.manager.profiles.values() if p["name"] == "From dataset")
         self.assertIn("exports", self.manager.profile_settings(profile)["training.data"])
+        state = self.manager.snapshot()
+        rows = {row["id"]: row for row in state["profiles"]}
+        self.assertEqual(identifier, rows[profile["id"]]["datasetId"])
+        self.assertIsNone(rows["secret"]["datasetId"])
+        fake = self.manager.datasets.root / identifier / "exports" / "2-12345678"
+        fake.mkdir()
+        for split in ("train", "validation"):
+            (fake / (split + ".jsonl")).write_bytes(record)
+        self.assertIsNone(self.manager.datasets.snapshot_owner(fake / "train.jsonl", fake / "validation.jsonl"))
         self.assertIsNone(self.manager.worker)
 
     def test_download_pause_resume_and_register(self):
@@ -108,6 +300,144 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertIn("secret", self.manager.profiles)
 
+    def test_runtime_exception_survives_progress_shutdown_and_exit(self):
+        run = self.start()
+        evidence = {"type": "runtime_diagnostic", "kind": "training_exception",
+                    "message": "injected CUDA failure", "optimizer_step": 12,
+                    "micro_step": 3, "input_tokens": 123, "cuda_error_code": None,
+                    "progress_state": "recent_progress", "traceback": "injected traceback"}
+        self.manager.progress(run, json.dumps(evidence))
+        self.manager.progress(run, json.dumps({"type": "step_complete", "step": 12}))
+        for kind in ("monitor_incomplete", "monitor_unavailable", "windows_driver_event", "slow_step"):
+            self.manager.progress(run, json.dumps({"type": "runtime_diagnostic", "kind": kind,
+                                                  "message": "secondary warning"}))
+            self.assertEqual(evidence, run["diagnostic"])
+        self.assertTrue(run["monitorStatus"]["incomplete"])
+        self.manager.progress(run, json.dumps({"type": "runtime_diagnostic", "kind": "monitor_ended",
+                                              "incomplete": True}))
+        self.manager.worker.code = 1
+        self.manager.tick()
+        self.assertEqual("failed", run["status"])
+        self.assertIn("injected CUDA failure", run["message"])
+        self.assertEqual(evidence, run["diagnostic"])
+        self.assertIn("unknown", run["message"])
+
+    def test_native_worker_exit_preserves_actual_code_and_incomplete_monitor(self):
+        run = self.start()
+        self.manager.progress(run, json.dumps({"type": "runtime_diagnostic", "kind": "windows_monitor_started"}))
+        (self.manager.state_dir / (run["id"] + ".log")).write_text(
+            "java.io.IOException: Training subprocess exited with code -1073741819\n", encoding="utf-8")
+        self.manager.worker.code = 1
+        self.manager.tick()
+        self.assertEqual("failed", run["status"])
+        self.assertEqual(-1073741819, run["diagnostic"]["native_process_exit_code"])
+        self.assertIsNone(run["diagnostic"]["cuda_error_code"])
+        self.assertTrue(run["monitorStatus"]["incomplete"])
+        self.assertIn("-1073741819", self.manager.snapshot()["runs"][0]["message"])
+
+    def test_final_reader_exception_keeps_worker_memory_evidence(self):
+        run = self.start()
+        worker = self.manager.worker
+        evidence = {"type": "runtime_diagnostic", "kind": "training_exception",
+                    "message": "injected CUDA OOM", "cuda_error_code": None}
+        resources = {"status": "available", "job_commit_limit_bytes": 10_000_000_000,
+                     "reported_peak_job_commit_bytes": 9_800_000_000}
+        worker.code = 1
+        with patch.object(worker, "resources", return_value=resources), patch.object(
+                worker, "close", side_effect=lambda: self.manager.enqueue(run, json.dumps(evidence))):
+            self.manager.tick()
+        self.assertEqual("failed", run["status"])
+        self.assertEqual("training_exception", run["diagnostic"]["kind"])
+        self.assertEqual(resources, run["diagnostic"]["worker_resources"])
+        self.assertIn("injected CUDA OOM", run["message"])
+
+    def test_launcher_cleanup_error_preserves_original_message_and_chain(self):
+        run = self.start()
+        trace = ('Exception in thread "main" java.io.IOException: Training descendant did not retire\n'
+                 '\tat TrainingProcess.run(TrainingProcess.java:99)\n'
+                 'Caused by: java.util.concurrent.TimeoutException\n')
+        trace = trace.replace("\n", "\r\n")
+        (self.manager.state_dir / (run["id"] + ".log")).write_bytes(
+            ("unrelated worker preamble\r\n" + trace).encode("utf-8"))
+        self.manager.worker.code = 1
+        self.manager.tick()
+        self.assertEqual("java.io.IOException", run["diagnostic"]["exception_type"])
+        self.assertEqual(trace, run["diagnostic"]["traceback"])
+        self.assertEqual("Training descendant did not retire", run["diagnostic"]["message"])
+        self.assertIn("Training descendant did not retire", run["message"])
+        self.assertIsNone(run["diagnostic"]["cuda_error_code"])
+
+    def test_resume_keeps_previous_failure_without_masking_new_worker(self):
+        run = self.start()
+        checkpoint = self.checkpoint(run)
+        self.manager.worker.code = 1
+        self.manager.tick()
+        previous = dict(run["diagnostic"])
+        self.action(f"runs/{run['id']}/resume", checkpoint=checkpoint.name, confirmed=True)
+        self.assertEqual(previous, run["previousDiagnostic"])
+        self.assertNotIn("diagnostic", run)
+        self.assertNotIn("monitorStatus", run)
+        current = {"type": "runtime_diagnostic", "kind": "monitor_unavailable", "message": "new denied"}
+        self.manager.progress(run, json.dumps(current))
+        self.assertEqual(current, run["diagnostic"])
+
+    def test_native_exit_retains_last_structured_training_position(self):
+        run = self.start()
+        location = {"type": "micro_start", "optimizer_step": 12, "micro_step": 3,
+                    "sample_ids": [8214], "input_tokens": 6776}
+        (self.manager.state_dir / (run["id"] + ".log")).write_text(
+            '[OK] mixed stdout ' + json.dumps(location) + ' trailing console output\nException in thread "main" java.io.IOException: '
+            'Training subprocess exited with code -1073741819\n', encoding="utf-8")
+        self.manager.worker.code = 1
+        self.manager.tick()
+        evidence = run["diagnostic"]
+        self.assertEqual(run["id"], evidence["run_id"])
+        for key in ("optimizer_step", "micro_step", "sample_ids", "input_tokens"):
+            self.assertEqual(location[key], evidence[key])
+        self.assertEqual("forward_backward", evidence["phase"])
+        self.assertIsNone(evidence["cuda_error_code"])
+
+    def test_worker_memory_query_failure_is_visible_without_hiding_exit(self):
+        run = self.start()
+        worker = self.manager.worker
+        worker.code = 1
+        with patch.object(worker, "resources", side_effect=PermissionError("injected query denied")):
+            self.manager.tick()
+        self.assertEqual("process_exit", run["diagnostic"]["kind"])
+        self.assertEqual("unavailable", run["diagnostic"]["worker_resources"]["status"])
+        self.assertIn("injected query denied", run["message"])
+
+    def test_training_limits_only_use_available_processors(self):
+        from processes import limited_affinity
+        self.assertEqual(0b10100, limited_affinity(0b110100, 2))
+        self.assertEqual(0b110100, limited_affinity(0b110100, 8))
+        for value in (True, 0, -1, 2.5):
+            with self.assertRaises(ValueError):
+                limited_affinity(0b110100, value)
+        self.config["trainingCpuLimit"] = 2
+        self.start()
+        self.assertEqual(2, self.manager.worker.options["training_cpu_limit"])
+        self.assertEqual("2", self.manager.env(True)["OMP_NUM_THREADS"])
+        self.assertEqual("1", self.manager.env()["OMP_NUM_THREADS"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows job accounting")
+    def test_real_child_reports_job_memory_before_handle_closes(self):
+        import sys
+        child = Child([sys.executable, "-c", "data=bytearray(1000000);print(len(data))"],
+                      self.root, dict(os.environ), self.root / "resource-test.log",
+                      backend=True, memory_limit=256_000_000)
+        deadline = time.monotonic() + 10
+        try:
+            while child.poll() is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            resources = child.resources()
+            self.assertEqual(0, child.poll())
+            self.assertEqual(256_000_000, resources["job_commit_limit_bytes"])
+            self.assertGreater(resources["reported_peak_job_commit_bytes"], 1_000_000)
+        finally:
+            child.close()
+
     def test_stop_preserves_checkpoint_and_archive_restores_record(self):
         run = self.start()
         checkpoint = self.checkpoint(run)
@@ -116,6 +446,13 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(checkpoint.exists())
         self.action(f"runs/{run['id']}/archive")
         self.assertTrue(run["archived"])
+        with patch("server.RUN_LIMIT", 0):
+            message = self.manager.snapshot()["runLimitIssue"]
+            self.assertTrue(message)
+            with self.assertRaisesRegex(ValueError, message):
+                self.action(f"runs/{run['id']}/restore")
+            self.assertTrue(run["archived"])
+        self.assertIsNone(self.manager.snapshot()["runLimitIssue"])
         self.action(f"runs/{run['id']}/restore")
         self.assertFalse(run["archived"])
 
@@ -161,6 +498,98 @@ class ServiceTest(unittest.TestCase):
     def start(self):
         self.action("profiles/secret/start", confirmed=True)
         return self.manager.state["runs"][-1]
+
+    def test_architecture_is_checked_again_before_creating_a_run(self):
+        self.assertTrue(self.action("profiles/secret/check")["ready"])
+        checks = []
+
+        def incompatible(command, cwd, env, log, **options):
+            self.assertEqual("check_architecture.py", Path(command[2]).name)
+            self.assertEqual("-1", env["CUDA_VISIBLE_DEVICES"])
+            self.assertEqual("1", env["HF_HUB_OFFLINE"])
+            self.assertTrue(options["backend"])
+            child = FakeChild()
+            child.code = 3
+            options["on_line"]("architecture another_model 4.1.0")
+            options["on_line"]("private local path")
+            checks.append(child)
+            return child
+
+        self.manager.factory = incompatible
+        before = list(self.manager.state["runs"])
+        result = self.action("profiles/secret/check")
+        self.assertFalse(result["ready"])
+        self.assertIn("Transformers 4.1.0", result["issues"][0])
+        self.assertNotIn("private", str(result))
+        with self.assertRaisesRegex(ValueError, "another_model"):
+            self.start()
+        self.assertEqual(before, self.manager.state["runs"])
+        self.assertEqual(2, len(checks))
+        self.assertTrue(all(child.closed for child in checks))
+
+    def test_unavailable_probe_never_admits_training(self):
+        with patch.object(self.manager, "factory", side_effect=OSError("probe failed")):
+            self.assertFalse(self.action("profiles/secret/check")["ready"])
+        child = FakeChild()
+        with patch.object(self.manager, "factory", return_value=child), \
+                patch("readiness.time.monotonic", side_effect=[0, 121]):
+            self.assertIn("超时", self.action("profiles/secret/check")["issues"][0])
+        self.assertTrue(child.closed)
+        self.assertIsNone(self.manager.worker)
+        self.assertFalse(self.manager.busy())
+
+    def test_cold_import_can_finish_in_the_second_minute(self):
+        child = FakeChild()
+        with patch.object(self.manager, "factory", return_value=child), \
+                patch.object(child, "poll", side_effect=[None, 0]), \
+                patch("readiness.time.monotonic", side_effect=[0, 61]):
+            self.assertTrue(self.action("profiles/secret/check")["ready"])
+        self.assertTrue(child.closed)
+        self.assertIsNone(self.manager.worker)
+
+    def test_slow_architecture_check_allows_live_state_and_reserves_worker(self):
+        for operation in ("check", "start"):
+            entered, finish = threading.Event(), threading.Event()
+
+            def probe(*_):
+                entered.set()
+                if not finish.wait(10):
+                    raise TimeoutError("preflight never released")
+
+            with self.subTest(operation=operation), patch("server.architecture_issue", probe), \
+                    ThreadPoolExecutor(max_workers=2) as pool:
+                request = pool.submit(self.action, "profiles/secret/" + operation, confirmed=True)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    state = pool.submit(self.manager.snapshot).result(timeout=3)
+                    self.assertTrue(state["busy"])
+                    self.assertIsNone(self.manager.worker)
+                    with self.assertRaises(ValueError):
+                        self.start()
+                    with self.assertRaises(ValueError):
+                        self.action("profiles/secret/remove")
+                    with self.assertRaises(ValueError):
+                        self.action("evaluation/start", confirmed=True)
+                finally:
+                    finish.set()
+                result = request.result(timeout=5)
+                if operation == "check":
+                    self.assertTrue(result["ready"])
+                    self.assertFalse(self.manager.busy())
+                else:
+                    self.assertIsNotNone(self.manager.worker)
+                    self.assertEqual(1, len(self.manager.state["runs"]))
+
+    def test_stop_during_preflight_prevents_late_launch(self):
+        def stop(*_):
+            self.action("service/stop")
+
+        with patch("server.architecture_issue", stop), self.assertRaises(ValueError):
+            self.start()
+        self.assertTrue(self.manager.stopping)
+        self.assertFalse(self.manager.busy())
+        self.assertIsNone(self.manager.worker)
+        self.assertEqual([], self.manager.state["runs"])
 
     def custom_settings(self):
         model = self.root / "base-model"
@@ -216,28 +645,33 @@ class ServiceTest(unittest.TestCase):
     def test_core_template_preserves_purpose_and_checks_before_launch(self):
         (self.root / "base-model/tokenizer.json").unlink()
         settings = self.custom_settings()
-        settings["prompt.format"] = "instruction"
+        settings["prompt.format"] = "raw"
         settings["sequence.length"] = "1024"
         for filename, text in (("train.jsonl", "train"), ("validation.jsonl", "validation")):
             (self.root / filename).write_text(json.dumps({"instruction":text,"output":json.dumps({"relevance":"HIGH","danger":"SAFE","reason":"test"})}) + "\n", encoding="utf-8")
         core = self.root / "core.properties"
-        core.write_text("model.name=veto-slm\nprompt.format=instruction\nsequence.length=1024\n", encoding="utf-8")
-        self.config["profiles"].append({"id":"screening","name":"Core","properties":"core.properties","enabled":False})
-        self.action("profiles/create", name="Core run", template="screening", settings=settings)
+        core.write_text("python=unused\nllama.cpp=fake-llama\nmodel.name=veto-slm\nprompt.format=raw\nsequence.length=1024\n"
+                        'preflight.output.fields={"relevance":["HIGH"],"danger":["SAFE"],"reason":[]}\n'
+                        "preflight.group.field=scenarioGroup\n", encoding="utf-8")
+        self.config["profiles"].append({"id":"renamed-core","name":"Renamed template",
+                                        "properties":"core.properties","enabled":False})
+        self.action("profiles/create", name="Core run", template="renamed-core", settings=settings)
         profile = next(p for p in self.manager.profiles.values() if p["name"] == "Core run")
         recipe = Path(profile["properties"]).read_text(encoding="utf-8")
         self.assertIn("model.name=veto-slm", recipe)
-        self.assertEqual("screening", profile["purpose"])
+        self.assertEqual("renamed-core", profile["purpose"])
         self.assertIsNone(self.manager.worker)
-        readiness = self.manager.check_profile(profile)
+        check_path = f"profiles/{profile['id']}/check"
+        readiness = self.action(check_path)
         self.assertEqual({"training.data":1,"validation.data":1}, readiness["counts"])
         self.assertFalse(readiness["ready"])
+        self.assertEqual(["模型缺少 tokenizer.json。"], readiness["issues"])
         validation = self.root / "validation.jsonl"
         valid = validation.read_text(encoding="utf-8")
         validation.write_text((self.root / "train.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
-        self.assertTrue(any("重复" in issue for issue in self.manager.check_profile(profile)["issues"]))
+        self.assertTrue(any("重复" in issue for issue in self.action(check_path)["issues"]))
         validation.write_text(json.dumps({"instruction":"different","output":"{}"}), encoding="utf-8")
-        self.assertTrue(any("无效" in issue for issue in self.manager.check_profile(profile)["issues"]))
+        self.assertTrue(any("无效" in issue for issue in self.action(check_path)["issues"]))
         validation.write_text(valid, encoding="utf-8")
         with self.assertRaises(ValueError):
             self.action("profiles/" + profile["id"] + "/start", confirmed=True)
@@ -245,6 +679,56 @@ class ServiceTest(unittest.TestCase):
         with patch("server.check", return_value={"ready":True,"issues":[],"counts":{}}):
             self.action("profiles/" + profile["id"] + "/start", confirmed=True)
         self.assertIn("model.name=veto-slm", Path(self.manager.state["runs"][-1]["properties"]).read_text())
+
+    def test_template_labels_are_explicit_and_independent_of_identity(self):
+        settings = self.custom_settings()
+        settings["prompt.format"] = "instruction"
+        for filename, text in (("train.jsonl", "one"), ("validation.jsonl", "two")):
+            (self.root / filename).write_text(json.dumps(dict(instruction=text, output='{"sku":"x"}',
+                                                            groupId=0)) + "\n", encoding="utf8")
+        template = self.root / "labels.properties"
+        template.write_text("python=unused\nllama.cpp=fake-llama\nmodel.name=any\n", encoding="utf8")
+        self.config["profiles"].append(dict(id="screening", name="Any", properties=template.name))
+        self.action("profiles/create", name="Any task", template="screening", settings=settings)
+        profile = self.manager.state["customProfiles"][-1]
+        check = f"profiles/{profile['id']}/check"
+        self.assertTrue(self.action(check)["ready"])
+        template.write_text('preflight.output.fields={"sku":["x"]}\n', encoding="utf8")
+        self.assertTrue(self.action(check)["ready"])
+        template.write_text('preflight.output.fields={"sku":["x"]}\npreflight.group.field=groupId\n', encoding="utf8")
+        self.assertIn("重复", self.action(check)["issues"][0])
+        for schema in ('{"sku":["y"]}', '[]', '{'):
+            template.write_text("preflight.output.fields=" + schema, encoding="utf8")
+            self.assertFalse(self.action(check)["ready"])
+
+    def test_task_capacity_is_visible_before_creation(self):
+        with patch("server.PROFILE_LIMIT", len(self.manager.profiles)):
+            issue = self.manager.snapshot()["profileLimitIssue"]
+            self.assertTrue(issue)
+            with self.assertRaisesRegex(ValueError, issue):
+                self.action("profiles/create", name="Unneeded", settings=self.custom_settings())
+        self.assertIsNone(self.manager.snapshot()["profileLimitIssue"])
+
+    def test_selected_template_owns_runtime_and_edits_preserve_it(self):
+        recipe = self.root / "another.properties"
+        self.config["profiles"].append(dict(id="another", name="Another", properties=recipe.name))
+        recipe.write_text("python=other-python\n", encoding="utf8")
+        settings = self.custom_settings()
+        with self.assertRaisesRegex(ValueError, "转换器"):
+            self.action("profiles/create", name="Other", template="another", settings=settings)
+        recipe.write_text("python=other-python\nllama.cpp=other-converter\ntimeout.seconds=1234\n", encoding="utf8")
+        self.action("profiles/create", name="Other", template="another", settings=settings)
+        identifier = next(p["id"] for p in self.manager.profiles.values() if p["name"] == "Other")
+        recipe.write_text("python=new-python\nllama.cpp=new-converter\n", encoding="utf8")
+        self.action(f"profiles/{identifier}/update", name="Renamed", settings=settings)
+        current = self.manager.profiles[identifier]
+        saved = Path(current["properties"]).read_text(encoding="utf8").splitlines()
+        self.assertIn("python=other-python", saved)
+        self.assertIn("llama.cpp=other-converter", saved)
+        self.assertIn("timeout.seconds=1234", saved)
+        current.pop("purpose")
+        with self.assertRaisesRegex(ValueError, "模板"):
+            self.action(f"profiles/{identifier}/update", name="Again", settings=settings)
 
     def test_edit_keeps_frozen_run_recipe(self):
         settings = self.custom_settings()
@@ -288,6 +772,18 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual("completed", run["status"])
         self.assertIn(artifact.as_posix(), run["artifacts"])
         self.assertTrue(any(a["path"] == artifact.as_posix() for a in self.manager.state["assets"]))
+        atomic_json(output / "quality-evaluation.json",
+                    dict(model=artifact.name, status="running", total=2, completed=0))
+        for bad_header in (b"", b"broken"):
+            artifact.write_bytes(bad_header)
+            snapshot = self.manager.snapshot()
+            self.assertFalse(next(a for a in snapshot["assets"] if a["path"] == artifact.as_posix())["available"])
+            row = snapshot["runs"][0]
+            self.assertEqual("completed", row["status"])
+            self.assertEqual([artifact.name], row["unavailableArtifacts"])
+            self.assertEqual({"status": "unavailable"}, row["qualityReport"])
+        artifact.write_bytes(b"GGUFfixture")
+        self.assertEqual("running", self.manager.snapshot()["runs"][0]["qualityReport"]["status"])
         artifact.unlink()
         self.assertEqual([], self.manager.snapshot()["runs"][0]["artifacts"])
 
@@ -316,6 +812,27 @@ class ServiceTest(unittest.TestCase):
         self.manager.worker.code = 0
         self.manager.tick()
         self.assertEqual("completed", run["status"])
+
+    def test_export_retry_requires_complete_merged_weights_or_finished_adapter(self):
+        run = self.start()
+        output = Path(run["output"])
+        checkpoint = self.checkpoint(run)
+        atomic_json(checkpoint / "complete.json", {"optimization_finished": True, "files": {"adapter_config.json": "old"}})
+        (checkpoint / "adapter_config.json").write_text("{}", encoding="utf-8")
+        merged = output / "merged"
+        merged.mkdir()
+        (merged / "config.json").write_text("{}", encoding="utf-8")
+        atomic_json(merged / "model.safetensors.index.json", {"weight_map": {"one": "part-a.safetensors", "two": "part-b.safetensors"}})
+        (merged / "part-a.safetensors").write_bytes(b"weights")
+        self.manager.worker.code = 1
+        self.manager.tick()
+        self.assertFalse(self.manager.snapshot()["runs"][0]["exportReady"])
+        with self.assertRaisesRegex(ValueError, "没有可用于导出"):
+            self.action(f"runs/{run['id']}/export", confirmed=True)
+        (merged / "part-b.safetensors").write_bytes(b"weights")
+        self.assertTrue(self.manager.snapshot()["runs"][0]["exportReady"])
+        self.action(f"runs/{run['id']}/export", confirmed=True)
+        self.assertEqual("exporting", run["status"])
 
     def test_partial_gguf_from_failed_export_is_never_a_completion_shortcut(self):
         run = self.start()
@@ -546,6 +1063,112 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual("starting", run["status"])
         self.assertTrue(self.manager.metrics.empty())
 
+    def test_validation_progress_does_not_advance_optimizer_and_survives_coalescing(self):
+        run = self.start()
+        self.manager.enqueue(run, '{"type":"step_complete","step":8}')
+        self.manager.enqueue(run, '{"type":"validation_progress","validation_completed":2,"validation_total":4,"validation_optimizer_step":8}')
+        self.manager.enqueue(run, '{"type":"validation_start","optimizer_step":8,"sample_ids":[2]}')
+        self.manager.tick()
+        self.assertEqual(8, run["progress"]["completed_step"])
+        self.assertEqual(2, run["progress"]["validation_completed"])
+        self.assertEqual("正在验证：2 / 4 条样本。", run["message"])
+        self.manager.enqueue(run, '{"type":"step_start","step":9}')
+        self.manager.tick()
+        self.assertEqual("正在计算第 9 步。", run["message"])
+
+    def test_prefixed_cuda_evidence_is_visible_before_the_worker_exits(self):
+        run = self.start()
+        worker = self.manager.worker
+        failure = {"type":"runtime_diagnostic", "kind":"training_exception", "run_id":run["id"],
+            "exception_type":"OutOfMemoryError", "message":"CUDA out of memory (injected)",
+            "traceback":"ValueError: injected cause\nThe above exception caused\nOutOfMemoryError",
+            "cuda_error_code":None, "optimizer_step":4, "micro_step":2, "sample_ids":[7], "input_tokens":6776}
+        worker.progress('[OK] GPU: synthetic ' + json.dumps(failure) + ' trailing output')
+        self.manager.tick()
+        self.assertEqual(failure, run["diagnostic"])
+        self.assertIs(worker, self.manager.worker)
+        worker.code = 1
+        self.manager.tick()
+        self.assertEqual("failed", run["status"])
+        for key, value in failure.items():
+            self.assertEqual(value, run["diagnostic"][key])
+
+    def test_concatenated_driver_and_progress_records_are_each_processed(self):
+        run = self.start()
+        records = [{"type":"step_complete", "step":3},
+            {"type":"runtime_diagnostic", "kind":"windows_driver_event", "provider":"nvlddmkm",
+             "event_id":153, "record_id":101, "message":"injected driver event", "optimizer_step":4},
+            {"type":"step_start", "step":4}]
+        self.manager.worker.progress('prefix ' + ''.join(json.dumps(record) for record in records) + ' suffix')
+        self.manager.tick()
+        self.assertEqual(records[1], run["diagnostic"])
+        self.assertEqual(3, run["progress"]["completed_step"])
+        self.assertEqual(4, run["progress"]["current_step"])
+        self.assertIsNotNone(self.manager.worker)
+        self.assertIn("CUDA code=unknown", run["message"])
+
+    def test_malformed_diagnostic_is_visible_without_misclassifying_plain_output(self):
+        run = self.start()
+        self.manager.worker.progress('[OK] normal output {not JSON}')
+        self.manager.tick()
+        self.assertNotIn("diagnostic", run)
+        self.manager.worker.progress('{"type":"step_start","step":5}{"type":"runtime_diagnostic","kind":')
+        self.manager.tick()
+        self.assertEqual(5, run["progress"]["current_step"])
+        self.assertEqual("monitor_incomplete", run["diagnostic"]["kind"])
+        self.assertEqual("stdout", run["diagnostic"]["monitor"])
+        self.assertTrue(run["monitorStatus"]["incomplete"])
+        self.assertIsNotNone(self.manager.worker)
+
+    def test_reader_recovery_preserves_the_incident_and_does_not_retry_training(self):
+        run = self.start()
+        worker = self.manager.worker
+        failure = {"type":"runtime_diagnostic", "kind":"monitor_incomplete", "monitor":"windows",
+                   "message":"injected read timeout", "timestamp":20}
+        self.manager.progress(run, json.dumps(failure))
+        self.manager.progress(run, json.dumps({"type":"runtime_diagnostic", "kind":"windows_monitor_recovered",
+            "monitor":"windows", "incomplete":True, "timestamp":30}))
+        self.assertEqual(failure, run["diagnostic"])
+        self.assertEqual("windows_monitor_recovered", run["monitorStatus"]["kind"])
+        self.assertTrue(run["monitorStatus"]["incomplete"])
+        self.assertIs(worker, self.manager.worker)
+        self.assertFalse(worker.closed)
+        self.manager.progress(run, '{"type":"step_start","step":9}')
+        self.assertEqual("正在计算第 9 步。", run["message"])
+        self.assertEqual(failure, run["diagnostic"])
+        self.manager.progress(run, '{"type":"runtime_diagnostic","kind":"training_exception","message":"injected CUDA failure"}')
+        self.manager.progress(run, '{"type":"runtime_diagnostic","kind":"windows_monitor_recovered","incomplete":true}')
+        self.assertEqual("training_exception", run["diagnostic"]["kind"])
+        self.assertIn("injected CUDA failure", run["message"])
+
+    def test_missing_driver_message_uses_raw_evidence_without_inventing_a_code(self):
+        run = self.start()
+        self.manager.progress(run, json.dumps({"type":"runtime_diagnostic", "kind":"windows_driver_event",
+            "provider":"nvlddmkm", "event_id":153, "message":None,
+            "raw_event_data":"injected EventData", "message_status":"unavailable"}))
+        self.assertIn("injected EventData", run["message"])
+        self.assertNotIn("Event 153: None", run["message"])
+        self.assertIn("CUDA code=unknown", run["message"])
+
+    def test_coalesced_micro_start_keeps_current_step_caption(self):
+        run = self.start()
+        self.manager.enqueue(run, '{"type":"step_complete","step":6}')
+        self.manager.enqueue(run, '{"type":"step_start","step":7}')
+        self.manager.enqueue(run, '{"type":"micro_start","optimizer_step":7,"micro_step":1}')
+        self.manager.tick()
+        self.assertEqual(6, run["progress"]["completed_step"])
+        self.assertEqual(7, run["progress"]["current_step"])
+        self.assertEqual("正在计算第 7 步。", run["message"])
+
+    def test_coalesced_micro_complete_keeps_completed_step_caption(self):
+        run = self.start()
+        self.manager.enqueue(run, '{"type":"step_start","step":7}')
+        self.manager.enqueue(run, '{"type":"step_complete","step":7}')
+        self.manager.enqueue(run, '{"type":"micro_complete","optimizer_step":7,"micro_step":8}')
+        self.manager.tick()
+        self.assertEqual(7, run["progress"]["completed_step"])
+        self.assertEqual("已完成第 7 步。", run["message"])
+
     def test_late_events_from_previous_launch_are_ignored(self):
         run = self.start()
         generation = self.manager.worker_generation
@@ -567,6 +1190,30 @@ class ServiceTest(unittest.TestCase):
         self.manager.enqueue(run, "[ 5 / 338] blk.1.weight")
         self.manager.tick()
         self.assertEqual({"export_step": 5, "export_total": 338}, run["progress"])
+
+    def test_configured_run_deadline_allows_long_training_then_preserves_recovery(self):
+        run = self.start()
+        point = self.checkpoint(run)
+        worker = self.manager.worker
+        self.config["runTimeoutSeconds"] = 345600
+        self.manager.started = time.monotonic() - 172801
+        self.manager.tick()
+        self.assertIs(worker, self.manager.worker)
+        self.assertFalse(worker.closed)
+        self.manager.started = time.monotonic() - 345601
+        self.manager.tick()
+        self.assertTrue(worker.closed)
+        self.assertIsNone(self.manager.worker)
+        self.assertEqual("interrupted", run["status"])
+        self.assertIn("345600", run["message"])
+        self.assertTrue(point.is_dir())
+
+    def test_default_run_deadline_remains_bounded(self):
+        run = self.start()
+        self.manager.started = time.monotonic() - 172801
+        self.manager.tick()
+        self.assertEqual("interrupted", run["status"])
+        self.assertIn("172800", run["message"])
 
     def test_disk_stop_preserves_recovery_files(self):
         run = self.start()
@@ -630,6 +1277,85 @@ class ServiceTest(unittest.TestCase):
             self.start()
         self.assertIsNone(self.manager.worker)
 
+    def add_archive(self):
+        (self.root / "config").mkdir(exist_ok=True)
+        atomic_json(self.root / "config/evaluation-catalog.json",
+                    dict(archive=dict(file="secret-selections.json", judge="secret-selection-v1"), datasets=[]))
+
+    def test_selection_report_checks_version_counts_and_sensitive_fields(self):
+        self.add_archive()
+        path = self.root / "work/training-evaluations/secret-selections.json"
+        path.parent.mkdir(parents=True)
+        case = dict(expected=1, calls=1, hit=1, equivalent=1, invalid=0, duplicate=0, extra=0,
+                    rangeErrors=0, boundaryErrors=0, completed=True, raw="sensitive")
+        report = dict(judge="secret-selection-v1", model="example.gguf", modelSha256="0" * 64,
+                      datasetSha256="1" * 64, cases=[case], rows=1, source="sensitive")
+        atomic_json(path, report)
+        result = selection_report(self.root)
+        self.assertEqual("completed", result["status"])
+        self.assertNotIn("sensitive", json.dumps(result))
+        self.assertEqual(1, result["cases"][0]["hit"])
+        for invalid in (dict(report, judge="old"), dict(report, rows=2),
+                        dict(report, model="outside/demo.gguf"), dict(report, cases=[]),
+                        *(dict(report, cases=[dict(case, **changes)]) for changes in (
+                            {"equivalent": 2}, {"hit": True}, {"expected": -1}, {"extra": 1}, {"rangeErrors": 1},
+                            {"duplicate": 1, "calls": 1}, {"invalid": 1, "calls": 2}))):
+            atomic_json(path, invalid)
+            self.assertEqual({"status": "invalid"}, selection_report(self.root))
+        path.write_bytes(b"{")
+        self.assertEqual({"status": "invalid"}, selection_report(self.root))
+
+    def test_http_review_revisions_are_independent_of_trainer_state(self):
+        self.add_archive()
+        report_file = self.root / "work/training-evaluations/secret-selections.json"
+        report_file.parent.mkdir(parents=True)
+        case = dict(expected=0, calls=0, hit=0, equivalent=0, invalid=0, duplicate=0, extra=0,
+                    rangeErrors=0, boundaryErrors=0, completed=False)
+        atomic_json(report_file, dict(judge="secret-selection-v1", model="example.gguf", modelSha256="0" * 64,
+                                     datasetSha256="1" * 64, cases=[case], rows=1))
+        revision = self.manager.state["revision"]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.manager))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+
+        def post(route, payload, token):
+            return urlopen(Request(url + "/api/evaluation/" + route, data=json.dumps(payload).encode(),
+                                   headers={"Origin": url, "X-Veto-CSRF": token}))
+
+        try:
+            with urlopen(url + "/api/selection-report") as response:
+                report = json.load(response)
+            self.assertTrue(report["cases"][0]["passed"])
+            report_id = report["reportId"]
+            payload = dict(confirmed=True, revision=0, row=1, reportId=report_id, disposition="fail", note="manual")
+            with self.assertRaises(HTTPError) as unauthorized:
+                post("review", payload, "invalid")
+            self.assertEqual(403, unauthorized.exception.code)
+            with self.assertRaises(HTTPError) as unconfirmed:
+                post("review", dict(payload, confirmed=False), self.manager.token)
+            self.assertEqual(409, unconfirmed.exception.code)
+            case_url = url + f"/api/selection-case?row=1&report={report_id}"
+            with urlopen(case_url) as response:
+                detail = json.load(response)
+            self.assertEqual("no-calls", detail["actual"]["status"])
+            self.assertTrue(detail["review"]["automaticPassed"])
+            with post("review", payload, self.manager.token) as response:
+                self.assertFalse(json.load(response)["passed"])
+            with self.assertRaises(HTTPError) as stale:
+                post("review", payload, self.manager.token)
+            self.assertEqual(409, stale.exception.code)
+            with urlopen(case_url) as response:
+                self.assertEqual("manual", json.load(response)["review"]["note"])
+            with self.assertRaises(HTTPError) as cross_site:
+                urlopen(Request(case_url, headers={"Sec-Fetch-Site": "cross-site"}))
+            self.assertEqual(403, cross_site.exception.code)
+            self.assertEqual(revision, self.manager.state["revision"])
+            self.assertFalse(self.manager.busy())
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_http_security_and_real_state(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.manager))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -638,6 +1364,12 @@ class ServiceTest(unittest.TestCase):
         try:
             with urlopen(url + "/api/state") as response:
                 state = json.load(response)
+            with urlopen(url + "/api/selection-report") as response:
+                self.assertEqual({"status": "missing"}, json.load(response))
+                self.assertEqual("no-store", response.headers["Cache-Control"])
+            with self.assertRaises(HTTPError) as failure:
+                urlopen(Request(url + "/api/selection-report", headers={"Sec-Fetch-Site": "cross-site"}))
+            self.assertEqual(403, failure.exception.code)
             assets = self.root / "assets-fixture"
             (assets / "assets").mkdir(parents=True)
             (assets / "index.html").write_text('<meta name="csp-nonce" content="__VETO_NONCE__">')
@@ -703,62 +1435,40 @@ class ServiceTest(unittest.TestCase):
         self.assertIn(json.loads(target.read_text(encoding="utf-8"))["value"], ("first", "second"))
         self.assertEqual([], list(self.root.glob("state.json.*.tmp")))
 
-    def test_scoped_accounting_preserves_other_roots(self):
-        scope, other = self.root / "managed", self.root / "other"
-        scope.mkdir()
-        other.mkdir()
-        (other / "keep").write_bytes(b"123")
-        budget = Budget({"roots": [str(scope), str(other)], "chargedBytes": 100,
-                         "limitBytes": 10_000_000}, self.root)
-        (scope / "sample").write_bytes(b"12345")
-        budget.check_scope(scope)
-        self.assertEqual(105, budget.state["used"])
-        self.assertEqual(3, budget.state["files"][str(other / "keep")])
-        budget.check()
-        self.assertEqual(105, budget.state["used"])
+    def test_current_storage_tracks_deletions_and_counts_each_retained_file_once(self):
+        scope = self.manager.datasets.root
+        scope.mkdir(parents=True, exist_ok=True)
+        config = dict(self.config, accounting={"limitBytes": 10_000_000})
+        storage = Storage(self.root, self.manager.state_dir, scope, config)
+        path = scope / "any"
+        path.write_bytes(b"abc")
+        self.assertEqual(3, storage.usage()["datasetBytes"])
+        path.rename(scope / "renamed")
+        self.assertEqual(3, storage.usage()["datasetBytes"])
+        (scope / "renamed").unlink()
+        self.assertEqual(0, storage.usage()["datasetBytes"])
+        path.write_bytes(b"new")
+        restarted = Storage(self.root, self.manager.state_dir, scope, config)
+        self.assertEqual(3, restarted.usage()["datasetBytes"])
+        with self.assertRaisesRegex(ValueError, "上限"):
+            restarted.require(data_bytes=2_000_000)
 
-    def test_full_accounting_scan_retries_concurrent_scope_update(self):
-        scope = self.root / "managed"
-        scope.mkdir()
-        budget = Budget({"roots": [str(scope)], "chargedBytes": 100,
-                         "limitBytes": 10_000_000}, self.root)
-        import budget as budget_module
-        original = budget_module.inventory
-        started, release = threading.Event(), threading.Event()
-        first = True
-        def controlled(roots):
-            nonlocal first
-            if roots == budget.roots() and first:
-                first = False
-                started.set()
-                release.wait(timeout=2)
-            return original(roots)
-        with patch("budget.inventory", side_effect=controlled):
-            thread = threading.Thread(target=budget.check)
-            thread.start()
-            self.assertTrue(started.wait(timeout=2))
-            (scope / "new").write_bytes(b"12345")
-            budget.check_scope(scope)
-            release.set()
-            thread.join(timeout=2)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(105, budget.state["used"])
-        self.assertEqual(5, budget.state["files"][str(scope / "new")])
-
-    def test_accounting_survives_restart_and_counts_recreated_files(self):
-        scope = self.root / "scope"
-        scope.mkdir()
-        config = {"roots": [str(scope)], "chargedBytes": 100, "limitBytes": 10_000_000}
-        budget = Budget(config, self.root)
-        path = scope / "log"
-        path.write_bytes(b"x" * 200)
-        budget.check()
-        self.assertEqual(300, budget.state["used"])
-        path.unlink()
-        budget.check()
-        path.write_bytes(b"x" * 200)
-        restarted = Budget(config, self.root)
-        self.assertEqual(500, restarted.state["used"])
+    def test_target_volume_checks_and_storage_probe_failures_do_not_end_the_service(self):
+        self.config["reserveBytes"] = 1000
+        with patch("budget.shutil.disk_usage") as usage:
+            usage.return_value.free = 999
+            self.manager.tick()
+            self.assertFalse(self.action("profiles/secret/check")["ready"])
+            with self.assertRaisesRegex(ValueError, "可用空间不足"):
+                self.start()
+            usage.return_value.free = 1000
+            self.assertTrue(self.action("profiles/secret/check")["ready"])
+            usage.side_effect = OSError("disk unavailable")
+            self.assertIsNone(self.manager.snapshot()["storage"][str(self.root)])
+            self.assertFalse(self.action("profiles/secret/check")["ready"])
+        with patch("budget.directory_bytes", side_effect=PermissionError()):
+            self.assertIn("error", self.manager.snapshot()["capacity"])
+            self.assertFalse(self.action("profiles/secret/check")["ready"])
 
     @unittest.skipUnless(os.name == "nt", "Windows process ownership")
     def test_real_java_cli_start_pause_resume_and_export(self):
@@ -768,6 +1478,7 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(java_home and jar.exists(), "Build the training JAR and configure JAVA_HOME")
         scripts = self.root / "veto-training/python"
         scripts.mkdir(parents=True)
+        (scripts / "check_architecture.py").write_text("import sys\nassert len(sys.argv)==2\n")
         (self.root / "llama").mkdir()
         (self.root / "llama/convert_hf_to_gguf.py").touch()
         (self.root / "train.jsonl").write_text('{"messages":[{"role":"assistant","content":"done"}],"tools":[]}\n')
@@ -810,7 +1521,7 @@ prompt.format=native_tools
 timeout.seconds=60
 """, encoding="utf-8")
         self.config.update(java=str(Path(java_home) / "bin/java.exe"), trainingJar=str(jar))
-        self.manager.factory = lambda *args, **kwargs: Child(*args, backend=True, **kwargs)
+        self.manager.factory = lambda *args, **kwargs: Child(*args, **dict(kwargs, backend=True))
         run = self.start()
         deadline = time.monotonic() + 30
         while not (Path(run["output"]) / "training.lock").exists():

@@ -34,6 +34,17 @@ def quantizer(llama_dir: Path) -> Path:
     raise FileNotFoundError("llama-quantize is required; f16 is not a Q4 substitute")
 
 
+def target_options(model_dir: Path) -> list[str]:
+    # A text projection may inherit a draft layer count without the draft
+    # tensors. Trainer exports the inference target, never a speculative head.
+    config = model_dir / "config.json"
+    if not config.is_file():
+        return []
+    metadata = json.loads(config.read_text(encoding="utf-8"))
+    text = metadata.get("text_config") or metadata
+    return ["--no-mtp"] if text.get("mtp_num_hidden_layers", 0) else []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
@@ -76,7 +87,7 @@ def main():
         path.unlink(missing_ok=True)
     try:
         subprocess.run([sys.executable, str(converter), str(args.model_dir), "--outfile",
-                        str(temporary_f16), "--outtype", "f16"], check=True)
+                        str(temporary_f16), "--outtype", "f16", *target_options(args.model_dir)], check=True)
         if not temporary_f16.is_file() or not valid_output(temporary_f16):
             raise RuntimeError("Converter did not produce a valid GGUF")
         temporary_f16.replace(f16)

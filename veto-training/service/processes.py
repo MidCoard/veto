@@ -37,6 +37,7 @@ def kernel():
     for name, args, result in [
         ("CreateJobObjectW", [c.c_void_p, w.LPCWSTR], w.HANDLE),
         ("SetInformationJobObject", [w.HANDLE, c.c_int, c.c_void_p, w.DWORD], w.BOOL),
+        ("QueryInformationJobObject", [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p], w.BOOL),
         ("AssignProcessToJobObject", [w.HANDLE, w.HANDLE], w.BOOL),
         ("TerminateJobObject", [w.HANDLE, w.UINT], w.BOOL),
         ("GetCurrentProcess", [], w.HANDLE),
@@ -61,12 +62,19 @@ def checked(value):
     return value
 
 
+def limited_affinity(mask, count):
+    if type(count) is not int or count < 1:
+        raise ValueError("训练 CPU 数必须为正整数。")
+    while mask.bit_count() > count:
+        mask ^= 1 << (mask.bit_length() - 1)
+    return mask
+
+
 class Child:
     def __init__(self, command, cwd, env, log, backend=False, on_line=lambda line: None,
-                 memory_limit=10_000_000_000, training_memory_limit=None):
+                 memory_limit=10_000_000_000, training_memory_limit=None, training_cpu_limit=None):
         import msvcrt
         self.k = k = kernel()
-        self.job = checked(k.CreateJobObjectW(None, None))
         self.process = None
         self.reader = None
         limits = Limits()
@@ -78,9 +86,13 @@ class Child:
             limits.basic.affinity = mask.value & -mask.value  # Respect an enclosing worker CPU restriction.
             limits.basic.priority = 0x40
             limits.job_memory = memory_limit
+        elif training_cpu_limit is not None:
+            limits.basic.flags |= 0x10
+            limits.basic.affinity = limited_affinity(mask.value, training_cpu_limit)
         if not backend and training_memory_limit is not None:
             limits.basic.flags |= 0x200
             limits.job_memory = training_memory_limit
+        self.job = checked(k.CreateJobObjectW(None, None))
         read_fd, write_fd = os.pipe()
         try:
             checked(k.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)))
@@ -100,7 +112,7 @@ class Child:
             self.process, self.pid = info.process, info.pid
             try:
                 checked(k.AssignProcessToJobObject(self.job, self.process))
-                if not backend:
+                if not backend and training_cpu_limit is None:
                     checked(k.SetProcessAffinityMask(self.process, system.value))
                 checked(k.ResumeThread(info.thread) != 0xFFFFFFFF)
             except BaseException:
@@ -147,6 +159,14 @@ class Child:
         code = w.DWORD()
         checked(self.k.GetExitCodeProcess(self.process, c.byref(code)))
         return code.value
+
+    def resources(self):
+        limits = Limits()
+        checked(self.k.QueryInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits), None))
+        return {"status": "available", "job_commit_limit_bytes": limits.job_memory,
+                "reported_peak_job_commit_bytes": limits.peak_job,
+                "reported_peak_process_commit_bytes": limits.peak_process,
+                "interpretation": "Windows accounting peak; not GPU memory or proof of limit rejection"}
 
     def close(self):
         if self.job:

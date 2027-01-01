@@ -1,41 +1,190 @@
-import {useEffect, useRef, useState} from 'react';
-import {Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, LinearProgress, MenuItem, Stack, TextField, Typography} from '@mui/material';
+import {FAlert, FButton, FDialog, FInput, FProgress, FSelect} from '@focess/ui';
+import {computed, defineComponent, onUnmounted, ref, watch} from 'vue';
 import {action, type Snapshot} from './api';
 import type {Sample} from './SampleRecord';
 
-type Group={signature:string;function:Sample;count:number};
-type Job={id:string;status:string;processed:number;total:number;updated:number;error?:string};
-export default function BulkToolsDialog({snapshot,datasetId,revision,open,create=false,onClose,onComplete}:{snapshot:Snapshot;datasetId:string;revision:number;open:boolean;create?:boolean;onClose:()=>void;onComplete:()=>Promise<void>}) {
- const [groups,setGroups]=useState<Group[]>([]);const [signature,setSignature]=useState('');const [fn,setFn]=useState<Sample>({});const [parameters,setParameters]=useState('{}');
- const [job,setJob]=useState<Job>();const [pending,setPending]=useState(false);const [error,setError]=useState('');const [saved,setSaved]=useState(false);const completed=useRef('');
- useEffect(()=>{if(!open)return;let active=true;setPending(true);setError('');setSaved(false);
-  if(create){setGroups([]);setSignature('new');setFn({name:'',description:'',parameters:{type:'object',properties:{},additionalProperties:false}});setParameters(JSON.stringify({type:'object',properties:{},additionalProperties:false},null,2));setJob(undefined);setPending(false);return()=>{active=false;};}
-  void action(snapshot,`datasets/${datasetId}/tool_groups`,{}).then(result=>{if(!active)return;setGroups(result.groups);setSignature(result.activeJob?.signature||result.groups[0]?.signature||'');if(result.activeJob)setJob(result.activeJob);}).catch(e=>{if(active)setError((e as Error).message);}).finally(()=>{if(active)setPending(false);});
-  return()=>{active=false;};
- },[open,datasetId,create]);
- useEffect(()=>{const group=groups.find(item=>item.signature===signature);if(group){setFn(group.function);setParameters(JSON.stringify(group.function.parameters??{},null,2));}},[signature,groups]);
- useEffect(()=>{if(!job||job.status!=='running')return;let active=true;
-  const poll=async()=>{try{const next=await action(snapshot,`datasets/${datasetId}/bulk_status`,{job:job.id});if(!active)return;setJob(next);if(next.status==='completed'&&completed.current!==next.id){completed.current=next.id;await onComplete();}}catch(e){if(active)setError((e as Error).message);}};
-  const timer=window.setTimeout(()=>void poll(),400);return()=>{active=false;window.clearTimeout(timer);};
- },[job]);
- async function start(){
-  setPending(true);setError('');
-  try{
-   const parsed=JSON.parse(parameters) as unknown;if(!parsed||Array.isArray(parsed)||typeof parsed!=='object')throw new Error('参数结构必须是 JSON 对象。');
-   if(create){await action(snapshot,`datasets/${datasetId}/add_tool`,{datasetRevision:revision,function:{...fn,parameters:parsed}});await onComplete();setSaved(true);return;}
-   const result=await action(snapshot,`datasets/${datasetId}/bulk_tools`,{datasetRevision:revision,signature,function:{...fn,parameters:parsed}});setJob(result);
-  }catch(e){setError((e as Error).message);}finally{setPending(false);}
- }
- const running=job?.status==='running';
- return <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm" aria-labelledby="bulk-tools-title"><DialogTitle id="bulk-tools-title">{create?'新建工具定义':groups.length===1?'编辑共享工具定义':'编辑工具定义'}</DialogTitle><DialogContent><Stack spacing={1.5} sx={{pt:1}}>
-  {error&&<Alert severity="error">{error}</Alert>}
-  {saved&&<Alert severity="success">已添加工具定义，现在可以在样本中引用。</Alert>}
-  {job?.status==='completed'&&<Alert severity="success">已更新 {job.updated} 个工具定义。</Alert>}
-  {job?.status==='failed'&&<Alert severity="error">{job.error||'批量更新失败'}</Alert>}
-  {!create&&groups.length>1&&<TextField select fullWidth value={signature} disabled={pending||running||!groups.length} onChange={e=>setSignature(e.target.value)} slotProps={{htmlInput:{'aria-label':'相同定义分组'}}}>{groups.map(group=><MenuItem key={group.signature} value={group.signature}>{String(group.function.name)} · {group.count} 个定义</MenuItem>)}</TextField>}
-  <TextField fullWidth placeholder="工具名称" value={String(fn.name??'')} disabled={!create||pending||running} title={create?'用于样本引用的唯一名称':'工具名称用于样本引用，不能修改'} onChange={e=>setFn(current=>({...current,name:e.target.value}))} slotProps={{htmlInput:{'aria-label':'工具名称'}}}/>
-  <TextField fullWidth multiline minRows={2} placeholder="工具说明（可选）" value={String(fn.description??'')} disabled={pending||running} onChange={e=>setFn(current=>({...current,description:e.target.value}))} slotProps={{htmlInput:{'aria-label':'工具说明'}}}/>
-  <Box><Typography variant="caption" color="text.secondary" sx={{display:'block',mb:0.75,fontWeight:600}}>参数结构</Typography><TextField fullWidth multiline minRows={8} maxRows={16} value={parameters} disabled={pending||running} onChange={e=>setParameters(e.target.value)} slotProps={{htmlInput:{spellCheck:false,'aria-label':'参数结构（JSON 对象）'},input:{sx:{fontFamily:'"Cascadia Code", "SFMono-Regular", Consolas, monospace',fontSize:12.5,lineHeight:1.6}}}}/></Box>
-  {job&&<Box><LinearProgress variant={running?'determinate':'indeterminate'} value={job.total?job.processed/job.total*100:100}/><Typography variant="body2" color="text.secondary">已处理 {job.processed} / {job.total} 项 · 已更新 {job.updated} 个定义</Typography></Box>}
- </Stack></DialogContent><DialogActions><Button onClick={onClose}>关闭</Button><Button variant="contained" disabled={pending||running||(!create&&!signature)||!String(fn.name||'').trim()} onClick={()=>void start()}>{create?'添加定义':'保存定义'}</Button></DialogActions></Dialog>;
-}
+type Group = {signature: string; function: Sample; count: number};
+type Job = {id: string; status: string; processed: number; total: number; updated: number; error?: string};
+type Props = {
+  snapshot: Snapshot;
+  datasetId: string;
+  revision: number;
+  disabled: boolean;
+  create?: boolean;
+  onClose: () => void;
+  onComplete: () => Promise<void>;
+};
+
+export default defineComponent((props: Props) => {
+  const opener = document.activeElement;
+  onUnmounted(() => {
+    if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+  });
+  const groups = ref<Group[]>([]);
+  const signature = ref('');
+  const fn = ref<Sample>({});
+  const parameters = ref('{}');
+  const job = ref<Job>();
+  const pending = ref(false);
+  const error = ref('');
+  const saved = ref(false);
+  const running = computed(() => job.value?.status === 'running');
+  const blocked = computed(() => props.disabled || pending.value || running.value);
+  let completed = '';
+
+  watch(() => [props.datasetId, props.create] as const, async ([datasetId, create], _, onCleanup) => {
+    let active = true;
+    onCleanup(() => { active = false; });
+    error.value = '';
+    saved.value = false;
+    job.value = undefined;
+    if (create) {
+      const schema = {type: 'object', properties: {}, additionalProperties: false};
+      groups.value = [];
+      signature.value = 'new';
+      fn.value = {name: '', description: '', parameters: schema};
+      parameters.value = JSON.stringify(schema, null, 2);
+      return;
+    }
+
+    pending.value = true;
+    try {
+      const result = await action(props.snapshot, `datasets/${datasetId}/tool_groups`);
+      if (!active) return;
+      groups.value = result.groups;
+      signature.value = result.activeJob?.signature || result.groups[0]?.signature || '';
+      job.value = result.activeJob;
+    } catch (cause) {
+      if (active) error.value = (cause as Error).message;
+    } finally {
+      if (active) pending.value = false;
+    }
+  }, {immediate: true});
+
+  watch([signature, groups], () => {
+    const group = groups.value.find(item => item.signature === signature.value);
+    if (group) {
+      fn.value = group.function;
+      parameters.value = JSON.stringify(group.function.parameters ?? {}, null, 2);
+    }
+  });
+
+  async function finish(next: Job) {
+    if (next.status === 'completed' && completed !== next.id) {
+      completed = next.id;
+      await props.onComplete();
+    }
+  }
+
+  watch(job, (current, _, onCleanup) => {
+    if (current?.status !== 'running') return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await action(props.snapshot, `datasets/${props.datasetId}/bulk_status`, {job: current.id});
+        if (active) {
+          job.value = next;
+          await finish(next);
+        }
+      } catch (cause) {
+        if (active) error.value = (cause as Error).message;
+      }
+    }, 400);
+    onCleanup(() => {
+      active = false;
+      window.clearTimeout(timer);
+    });
+  });
+
+  async function start() {
+    if (blocked.value) return;
+    pending.value = true;
+    error.value = '';
+    try {
+      const parsed: unknown = JSON.parse(parameters.value);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+        throw new Error('参数结构必须是 JSON 对象。');
+      }
+      const values = {datasetRevision: props.revision, function: {...fn.value, parameters: parsed}};
+      if (props.create) {
+        await action(props.snapshot, `datasets/${props.datasetId}/add_tool`, values);
+        await props.onComplete();
+        saved.value = true;
+      } else {
+        const next = await action(props.snapshot, `datasets/${props.datasetId}/bulk_tools`, {...values, signature: signature.value});
+        job.value = next;
+        await finish(next);
+      }
+    } catch (cause) {
+      error.value = (cause as Error).message;
+    } finally {
+      pending.value = false;
+    }
+  }
+
+  return () => (
+    <FDialog
+      title={props.create ? '新建工具定义' : groups.value.length === 1 ? '编辑共享工具定义' : '编辑工具定义'}
+      closeLabel="关闭窗口"
+      modelValue={true}
+      onUpdate:modelValue={open => { if (!open) props.onClose(); }}
+      v-slots={{
+        actions: () => <>
+          <FButton variant="secondary" onClick={props.onClose}>关闭</FButton>
+          <FButton
+            variant="primary"
+            loading={pending.value}
+            disabled={blocked.value || (!props.create && !signature.value) || !String(fn.value.name || '').trim()}
+            onClick={() => void start()}
+          >{props.create ? '添加定义' : '保存定义'}</FButton>
+        </>,
+      }}
+    >
+      <div class="stack">
+        {error.value && <FAlert tone="danger">{error.value}</FAlert>}
+        {saved.value && <FAlert tone="success">已添加工具定义，现在可以在样本中引用。</FAlert>}
+        {job.value?.status === 'completed' && <FAlert tone="success">已更新 {job.value.updated} 个工具定义。</FAlert>}
+        {job.value?.status === 'failed' && <FAlert tone="danger">{job.value.error || '批量更新失败'}</FAlert>}
+        {!props.create && groups.value.length > 1 && <FSelect
+          label="相同定义分组"
+          modelValue={signature.value}
+          options={groups.value.map(group => ({value: group.signature, label: `${String(group.function.name)} · ${group.count} 个定义`}))}
+          disabled={blocked.value}
+          onUpdate:modelValue={value => { signature.value = value; }}
+        />}
+        <FInput
+          label="工具名称"
+          modelValue={String(fn.value.name ?? '')}
+          disabled={!props.create || blocked.value}
+          hint={props.create ? undefined : '工具名称用于样本引用，不能修改'}
+          onUpdate:modelValue={name => { fn.value = {...fn.value, name}; }}
+        />
+        <FInput
+          label="工具说明"
+          type="textarea"
+          rows={2}
+          modelValue={String(fn.value.description ?? '')}
+          disabled={blocked.value}
+          onUpdate:modelValue={description => { fn.value = {...fn.value, description}; }}
+        />
+        <FInput
+          class="dataset-schema-input"
+          label="参数结构"
+          aria-label="参数结构（JSON 对象）"
+          type="textarea"
+          autoGrow
+          minRows={8}
+          maxRows={16}
+          spellcheck={false}
+          modelValue={parameters.value}
+          disabled={blocked.value}
+          onUpdate:modelValue={value => { parameters.value = value; }}
+        />
+        {job.value && <div role="status">
+          <FProgress aria-label="工具定义更新进度" value={job.value.processed} max={job.value.total || 1}/>
+          <div class="muted">已处理 {job.value.processed} / {job.value.total} 项 · 已更新 {job.value.updated} 个定义</div>
+        </div>}
+      </div>
+    </FDialog>
+  );
+}, {name: 'BulkToolsDialog', props: ['snapshot', 'datasetId', 'revision', 'disabled', 'create', 'onClose', 'onComplete']});
