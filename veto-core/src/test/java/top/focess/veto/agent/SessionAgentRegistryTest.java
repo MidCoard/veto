@@ -255,7 +255,8 @@ class SessionAgentRegistryTest {
                         Mockito.mock(TurnRecordRepository.class),
                         Mockito.mock(SessionActions.class));
         UUID session = UUID.randomUUID();
-        AgentRunner parentRunner = runner(persona("parent", Role.STANDALONE));
+        AtomicReference<@NonNull AgentState> parentState = new AtomicReference<>(AgentState.IDLE);
+        AgentRunner parentRunner = runner(persona("parent", Role.STANDALONE), parentState);
         VetoAgent parent = new VetoAgent(persona("parent", Role.STANDALONE), parentRunner);
         registry.register(session, parent);
         AgentRunner childRunner = runner(persona("child", Role.STANDALONE));
@@ -288,7 +289,9 @@ class SessionAgentRegistryTest {
                                 "call",
                                 persona("parent", Role.STANDALONE),
                                 childRunner));
-        when(parentRunner.state()).thenReturn(AgentState.TERMINATED);
+        // Terminated, but the registry has not received the removal callback yet.
+        parentState.set(AgentState.TERMINATED);
+        assertEquals(AgentState.TERMINATED, parent.state());
         assertThrows(
                 IllegalStateException.class,
                 () ->
