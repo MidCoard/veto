@@ -1,5 +1,11 @@
 import { FAlert, FLink, FTag } from '@focess/ui';
-import type { QualityMetric, Run } from './api';
+import { recordCollection } from './recordList';
+import type { QualityMetric, Run, TrainingReport } from './api';
+
+const Validations = recordCollection<TrainingReport['validations'][number]>('验证记录', '搜索轮次或训练步',
+  (row, term) => [row.epoch, row.step].some(value => String(value).includes(term)));
+const Metrics = recordCollection<QualityMetric>('评估指标', '搜索指标名称',
+  (metric, term) => metric.label.toLowerCase().includes(term));
 
 const decimal = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
@@ -13,12 +19,13 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
   const report = run.qualityReport;
   const quality = report && 'model' in report ? report : null;
   const { exported, baseline } = quality ?? {};
+  const comparison = new Map(baseline?.map(metric => [metric.label, metric]));
   return (
     <>
       <section class="stack report"><h4>训练报告</h4>
         {training?.earlyStopped && <p>验证损失连续未改善，训练已提前结束。</p>}
         {training?.validations.length ? (
-          <div class="table-scroll" role="region" aria-label="各轮验证" tabindex={0}>
+          <Validations items={training.validations} render={shown => <div class="table-scroll" role="region" aria-label="各轮验证" tabindex={0}>
             <table aria-label="各轮验证损失">
               <thead><tr>
                 <th scope="col">轮次</th>
@@ -26,7 +33,7 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
                 <th scope="col">验证损失</th>
                 <th scope="col">用途</th>
               </tr></thead>
-              <tbody>{training.validations.map(row => (
+              <tbody>{shown.map(row => (
                 <tr key={row.step} class={{chosen:training.bestCheckpoint === `checkpoint-${row.step}`}}>
                   <th scope="row">{decimal.format(row.epoch)}</th>
                   <td>{decimal.format(row.step)}</td>
@@ -35,7 +42,7 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
                 </tr>
               ))}</tbody>
             </table>
-          </div>
+          </div>}/>
         ) : <p>
           {run.progress.eval_loss === undefined ? '没有可用的逐轮验证记录。' :
             `最后一次验证损失 ${decimal.format(run.progress.eval_loss)}。逐轮记录不可用。`}
@@ -64,22 +71,24 @@ export default function RunReport({ run, onOpenEvaluations }: { run: Run; onOpen
                 '本次运行没有可用的独立评估报告。'}
         </p>
         {exported && (
-          <div class="table-scroll" role="region" aria-label="模型效果对比" tabindex={0}>
+          <Metrics items={exported} render={shown => <div class="table-scroll" role="region" aria-label="模型效果对比" tabindex={0}>
             <table aria-label="独立样本评估指标">
               <thead><tr>
                 <th scope="col">指标</th>
                 <th scope="col">导出模型</th>
                 {baseline && <th scope="col">基座模型</th>}
               </tr></thead>
-              <tbody>{exported.map((item, index) => (
+              <tbody>{shown.map(item => {
+                const other = comparison.get(item.label);
+                return (
                 <tr key={item.label}>
                   <th scope="row">{item.label}</th>
                   <td>{measurement(item)}{item.warning && <> <FTag color="danger">预警</FTag></>}</td>
-                  {baseline && <td>{measurement(baseline[index])}</td>}
+                  {baseline && <td>{other ? measurement(other) : '—'}</td>}
                 </tr>
-              ))}</tbody>
+              );})}</tbody>
             </table>
-          </div>
+          </div>}/>
         )}
       </section>
     </>

@@ -2,6 +2,7 @@ import { FAlert, FButton, FDialog, FInput, FProgress, FSelect, FTag } from '@foc
 import TrainerDisclosure from './TrainerDisclosure';
 import { computed, defineComponent, ref, useId, type PropType } from 'vue';
 import { action, type Download, type Snapshot } from './api';
+import { useRecordList } from './recordList';
 import { storageSize } from './storageSize';
 
 const labels: Record<string, string> = {
@@ -14,7 +15,10 @@ export default defineComponent({
     disabled: { type: Boolean, required: true },
     onRefresh: { type: Function as PropType<() => Promise<void>>, required: true },
   },
-  setup(props) {
+  setup(props, {slots}) {
+    const history = useRecordList<Download>('下载记录', '搜索仓库、状态或下载编号', (item, term) =>
+      [item.repo, item.id, item.status, labels[item.status]].some(field => field?.toLowerCase().includes(term)));
+    const activeDownload = (item: Download) => item.status === 'discovering' || item.status === 'downloading';
     const open = ref(false);
     const source = ref('hub');
     const repo = ref('');
@@ -102,9 +106,9 @@ export default defineComponent({
     }
 
     function downloadRow(download: Download) {
-      const active = download.status === 'discovering' || download.status === 'downloading';
+      const active = activeDownload(download);
       return (
-        <section key={download.id} class="panel stack">
+        <section key={download.id} class={active ? "panel stack" : "record stack"}>
           <div class="section-head item-head">
             <h3 class="grow" translate="no">{download.repo}</h3>
             <FTag color={download.status === 'failed' ? 'danger' : 'muted'}>{labels[download.status] || download.status}</FTag>
@@ -123,13 +127,30 @@ export default defineComponent({
       );
     }
 
+    function downloads() {
+      const all = props.snapshot.downloads ?? [];
+      const past = all.filter(item => !activeDownload(item));
+      const {shown, toolbar, empty} = history.view(past);
+      return <>
+        {all.filter(activeDownload).map(downloadRow)}
+        {slots.default?.()}
+        {!!past.length && <>
+          <h3>下载记录</h3>
+          <div class="panel flush">
+            {toolbar}
+            {shown.length ? shown.map(downloadRow) : <p class="empty">{empty}</p>}
+          </div>
+        </>}
+      </>;
+    }
+
     return () => (
       <>
         <div class="section-head page-head">
           <h2>模型</h2>
           <FButton variant="primary" disabled={props.disabled || props.snapshot.busy || pending.value} onClick={add}>添加模型</FButton>
         </div>
-        {props.snapshot.downloads?.map(downloadRow)}
+        {downloads()}
         {error.value && !open.value && !props.snapshot.downloads?.some(download => download.id === pausedDownload.value) &&
           <FAlert tone="danger">{error.value}</FAlert>}
         <FDialog title={resume.value ? '继续下载' : '添加模型'} closeLabel="关闭" modelValue={open.value}

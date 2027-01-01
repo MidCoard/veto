@@ -596,7 +596,7 @@ it.each([false, true])('pairs reversed selections without crediting invalid or m
   expect(Array.from(results, row => row.querySelector('pre')?.textContent)).toEqual(['a', 'b', 'c', 'a', 'c']);
   expect(results[1]).toHaveTextContent('已命中');
   expect(results[1]).toHaveTextContent('比较值B');
-  expect(Boolean(screen.queryByText('未命中'))).toBe(!truncated);
+  expect(Boolean(within(judge.closest('details')!).queryByText('未命中'))).toBe(!truncated);
   expect(Boolean(within(output).queryByText('输出记录不完整。'))).toBe(truncated);
   expect(results[3]).toHaveTextContent('重复结果');
   expect(results[4]).toHaveTextContent('无效结果');
@@ -1042,4 +1042,34 @@ it.each([
   expect(dialog.getByText(returned ? '已命中' : '未命中')).toBeVisible();
   expect(dialog.getByText('没有可核验的参考消息。')).toBeVisible();
   expect(dialog.queryByText(/模型正常结束/)).toBeNull();
+});
+
+it('opens a distant filtered page by original row number and resets after line lookup', async () => {
+  const item = report('labels.gguf');
+  const cases = Array.from({length: 10001}, (_, i) => ({...item.cases[0], passed: i % 100 !== 0}));
+  renderEvaluation({}, {...item, cases});
+  await fireEvent.click(await screen.findByRole('button', {name: '未通过 101'}));
+  const page = screen.getByRole('textbox', {name: '评测明细页码'});
+  await fireEvent.input(page, {target: {value: '11'}});
+  await fireEvent.keyDown(page, {key: 'Enter'});
+  expect(screen.getByRole('button', {name: '复核第 10001 行'})).toBeVisible();
+  const line = screen.getByRole('searchbox', {name: '按行号查找'});
+  await fireEvent.input(line, {target: {value: ' 9999 '}});
+  expect(screen.getByRole('button', {name: '复核第 9999 行'})).toBeVisible();
+  await fireEvent.input(line, {target: {value: ''}});
+  expect(screen.getByRole('button', {name: '复核第 1 行'})).toBeVisible();
+  expect(screen.getByRole('button', {name: '未通过 101'})).toHaveAttribute('aria-pressed', 'true');
+});
+
+it('searches model paths and preserves the selected identity for duplicate names', async () => {
+  const assets = Array.from({length: 240}, (_, i) => ({...candidate, id: 'model-' + i, name: 'Classifier', path: 'D:/models/set-' + i + '/a.gguf'}));
+  renderEvaluation({assets});
+  const picker = await screen.findByRole('button', {name: '评测模型'});
+  await fireEvent.click(picker);
+  const search = await screen.findByRole('searchbox', {name: '查找评测模型'});
+  await fireEvent.input(search, {target: {value: 'SET-238/'}});
+  await fireEvent.click(screen.getByRole('button', {name: /Classifier.*set-238/}));
+  expect(picker).toHaveTextContent('set-238');
+  await fireEvent.click(screen.getByRole('button', {name: '开始评测'}));
+  expect(await screen.findByRole('dialog')).toHaveTextContent('set-238');
 });

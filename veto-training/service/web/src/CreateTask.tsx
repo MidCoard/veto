@@ -1,3 +1,5 @@
+import { byName } from './recordList';
+import CatalogSelect from './CatalogSelect';
 import { FAlert, FButton, FDialog, FInput, FSelect } from '@focess/ui';
 import TrainerDisclosure from './TrainerDisclosure';
 import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, useId, type PropType } from 'vue';
@@ -59,14 +61,14 @@ export default defineComponent({
     const opener = document.activeElement;
     const dynamic = computed(() => Number(values.value['early.stopping.patience'] || 0) > 0);
     const effectiveBatch = computed(() => Number(values.value['batch.size']) * Number(values.value['accumulation.steps']));
-    const availableDatasets = computed(() => props.snapshot.datasets?.filter(item => !item.archived) || []);
+    const availableDatasets = computed(() => props.snapshot.datasets?.filter(item => !item.archived).sort(byName) || []);
     const models = computed(() => props.snapshot.assets.filter(asset => asset.kind === 'model' && asset.trainable));
     const modelPath = computed(() => values.value['base.model'] || '');
     const matchingModel = computed(() => models.value.find(asset =>
       asset.path.replaceAll('\\', '/') === modelPath.value.replaceAll('\\', '/')));
     const modelOptions = computed(() => [
       ...(modelPath.value && !matchingModel.value ? [{ value: modelPath.value, label: '当前模型（未登记）' }] : []),
-      ...models.value.map(asset => ({ value: asset.path, label: asset.name })),
+      ...models.value.map(asset => ({ value: asset.path, label: asset.name, path: asset.path })),
     ]);
     const fieldId = (key: string) => `${formId}-${key}`;
 
@@ -198,14 +200,14 @@ export default defineComponent({
           <form id={formId} class="stack" novalidate onSubmit={save}>
             {error.value && <FAlert tone="danger">{error.value}</FAlert>}
             <section class="stack">
-              {!props.profile && <FSelect label="训练模板" modelValue={template.value} disabled={pending.value}
+              {!props.profile && <CatalogSelect label="训练模板" modelValue={template.value} disabled={pending.value}
                 options={props.snapshot.templates.map(item => ({ value: item.id, label: item.name }))}
                 onUpdate:modelValue={selectTemplate} />}
               <FInput id={fieldId('name')} name="name" label="任务名称" maxlength={80} autocomplete="off"
                 modelValue={name.value} disabled={pending.value} error={errors.value.name}
                 onUpdate:modelValue={value => { name.value = value; dirty.value = true; delete errors.value.name; }} />
               <div>
-                <FSelect id={fieldId('base.model')} label="训练模型" name="base.model" options={modelOptions.value}
+                <CatalogSelect id={fieldId('base.model')} label="训练模型" name="base.model" options={modelOptions.value}
                   placeholder={modelOptions.value.length ? '请选择模型' : '暂无已登记模型'}
                   modelValue={matchingModel.value?.path || modelPath.value} disabled={pending.value}
                   aria-invalid={!!errors.value['base.model']}
@@ -214,7 +216,7 @@ export default defineComponent({
                 {selectError('base.model')}
               </div>
               <div>
-                <FSelect id={fieldId('dataset')} label="训练数据集" name="dataset" placeholder={props.profile && !rebind.value ? '保留原任务数据' : '请选择数据集'}
+                <CatalogSelect id={fieldId('dataset')} label="训练数据集" name="dataset" placeholder={props.profile && !rebind.value ? '保留原任务数据' : '请选择数据集'}
                   options={availableDatasets.value.map(item => ({ value: item.id, label: item.name }))}
                   modelValue={dataset.value} disabled={pending.value} aria-invalid={!!errors.value.dataset}
                   aria-describedby={errors.value.dataset ? `${fieldId('dataset')}-error` : undefined}

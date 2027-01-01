@@ -10,11 +10,13 @@ import ServicePage from './ServicePage';
 import { storageSize } from './storageSize';
 import EvaluationPage from './EvaluationPage';
 import RunDiagnostics from './RunDiagnostics';
-import { useRecordList } from './recordList';
+import { recordCollection, textMatches, useRecordList } from './recordList';
 import RunHistory from './RunHistory';
 import RunReport from './RunReport';
 
 const pages = {tasks:'任务',models:'模型',datasets:'数据集',evaluations:'评测',service:'服务'};
+const Artifacts = recordCollection('模型产物', '搜索文件名或路径', textMatches);
+const Checkpoints = recordCollection('保存点', '搜索保存点', textMatches);
 type Page = keyof typeof pages;
 const pageFromLocation = () => {
   const page = new URLSearchParams(location.search).get('page');
@@ -60,7 +62,8 @@ export default defineComponent({
     const checked=shallowRef<{name:string;result:Check}>();
     const online=ref(true),loading=ref(true),pending=ref(false),error=ref(''),dialogError=ref('');
     const creating=ref(false),editing=shallowRef<Profile>(),confirmation=shallowRef<Confirmation>();
-    const taskList=useRecordList<Profile>('任务','搜索任务名称',(profile,needle)=>profile.name.toLowerCase().includes(needle));
+    const taskList=useRecordList<Profile>('任务','搜索任务名称或编号', (profile,needle)=>
+      [profile.name, profile.id].some(value=>value.toLowerCase().includes(needle)));
     const archived=ref(false),logs=ref<string>(),logsPending=ref(false);
     const page=ref<Page>(pageFromLocation());
     const main=ref<HTMLElement>();
@@ -194,7 +197,7 @@ export default defineComponent({
         {running && <Progress run={run}/>}
         {run.message && run.status!=='completed' && <p>{run.message}</p>}
         {run.status!=='completed' && <dl class="row">{Object.entries(run.progress).filter(([key])=>Object.hasOwn(metricLabels,key) && (!running || key==='loss' || key==='eval_loss')).map(([key,v])=><div key={key}><dt>{metricLabels[key]}</dt><dd>{number.format(v)}</dd></div>)}</dl>}
-        {!!run.artifacts?.length && <div><h4>模型产物</h4>{run.artifacts.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}{page.value !== 'models' && <FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink>}</div>}
+        {!!run.artifacts?.length && <div><h4>模型产物</h4><Artifacts items={run.artifacts} render={files => files.map(file=><p key={file}>{file.split(/[\\/]/).pop()}</p>)}/>{page.value !== 'models' && <FLink href={href('models')} variant="ghost" size="sm" onClick={event=>followRoute(event,'models',true)}>查看模型</FLink>}</div>}
         <div class="row">
           {running && run.status!=='exporting' && <FButton disabled={disabled.value||pauseRequested} onClick={()=>execute(path+'pause')}>{pauseRequested?'等待保存…':'暂停并保存'}</FButton>}
           {running && <FButton variant="danger" disabled={disabled.value} onClick={()=>confirm({path:path+'stop',title:run.status==='exporting'?'立即停止导出？':'立即停止训练？',name,stop:true})}>立即停止</FButton>}
@@ -202,7 +205,7 @@ export default defineComponent({
           <FButton size="sm" variant="secondary" disabled={disabled.value||logsPending.value} onClick={event=>showLog(run,event.currentTarget)}>查看日志</FButton>
           {!running && <FButton size="sm" variant="ghost" disabled={disabled.value} onClick={()=>execute(path+(run.archived?'restore':'archive'))}>{run.archived?'恢复记录':'归档记录'}</FButton>}
         </div>
-        {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4>{run.checkpoints.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}</div>}
+        {!!run.checkpoints.length && run.status!=='completed' && !run.exportReady && <div><h4>保存点</h4><Checkpoints items={run.checkpoints} render={points => points.map(point=><div key={point} class="section-head"><span>{point}</span><FButton size="sm" disabled={locked} onClick={()=>confirm({path:path+'resume',title:'恢复训练？',name:name+' / '+point,values:{checkpoint:point}})}>恢复</FButton></div>)}/></div>}
         {run.status==='completed' && <RunReport run={run} onOpenEvaluations={event=>void followRoute(event,'evaluations',true)}/>}
         <RunDiagnostics run={run}/>
       </div>;

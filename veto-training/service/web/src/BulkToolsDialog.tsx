@@ -1,4 +1,5 @@
-import {FAlert, FButton, FDialog, FInput, FProgress, FSelect} from '@focess/ui';
+import CatalogSelect from './CatalogSelect';
+import {FAlert, FButton, FDialog, FInput, FProgress} from '@focess/ui';
 import {computed, defineComponent, onUnmounted, ref, watch} from 'vue';
 import {action, type Snapshot} from './api';
 import type {Sample} from './SampleRecord';
@@ -146,7 +147,7 @@ export default defineComponent((props: Props) => {
         {saved.value && <FAlert tone="success">已添加工具定义，现在可以在样本中引用。</FAlert>}
         {job.value?.status === 'completed' && <FAlert tone="success">已更新 {job.value.updated} 个工具定义。</FAlert>}
         {job.value?.status === 'failed' && <FAlert tone="danger">{job.value.error || '批量更新失败'}</FAlert>}
-        {!props.create && groups.value.length > 1 && <FSelect
+        {!props.create && groups.value.length > 1 && <CatalogSelect
           label="相同定义分组"
           modelValue={signature.value}
           options={groups.value.map(group => {

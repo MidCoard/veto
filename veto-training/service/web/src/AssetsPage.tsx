@@ -1,11 +1,12 @@
 import { FAlert, FButton, FDialog, FIcon } from '@focess/ui';
 import { defineComponent, shallowRef, ref, type PropType, type VNode } from 'vue';
-import { useRecordList } from './recordList';
+import { recordCollection, textMatches, useRecordList } from './recordList';
 import RunHistory from './RunHistory';
 import ModelSources from './ModelSources';
 import { action, type Asset, type Run, type Snapshot } from './api';
 import { storageSize } from './storageSize';
 
+const Tasks = recordCollection('关联任务', '搜索任务名称', textMatches);
 const formatLabels: Record<string, string> = {
   huggingface: 'Hugging Face', gguf: 'GGUF', unknown: '未识别',
 };
@@ -80,8 +81,8 @@ export default defineComponent({
             {!!runs.length && toggle('runs','运行记录',runs.length)}
           </div>
           {current === 'path' && <code class="resource-path" translate="no">{asset.path}</code>}
-          {current === 'tasks' && <ul class="task-names">{asset.tasks.map((name, index) =>
-            <li key={index} translate="no">{name}</li>)}</ul>}
+          {current === 'tasks' && <Tasks items={asset.tasks} render={names =>
+            <ul class="task-names">{names.map((name, index) => <li key={index} translate="no">{name}</li>)}</ul>}/>}
           {current === 'runs' && <RunHistory runs={runs} detail={props.detail}/>}
         </section>
       );
@@ -93,11 +94,12 @@ export default defineComponent({
       const selected = removal.value?.asset;
       return (
         <>
-          <ModelSources snapshot={props.snapshot} disabled={props.disabled} onRefresh={props.onRefresh} />
-          <div class="panel flush record-list">
-            {toolbar}
-            {shown.length ? shown.map(modelRow) : <p class="empty">{entries.length ? empty : '暂无已登记模型'}</p>}
-          </div>
+          <ModelSources snapshot={props.snapshot} disabled={props.disabled} onRefresh={props.onRefresh}>
+            <div class="panel flush record-list">
+              {toolbar}
+              {shown.length ? shown.map(modelRow) : <p class="empty">{entries.length ? empty : '暂无已登记模型'}</p>}
+            </div>
+          </ModelSources>
           <FDialog title="永久移除模型？" closeLabel="关闭" modelValue={!!selected} dismissible={!pending.value}
             onUpdate:modelValue={open => { if (!open) close(); }}
             v-slots={{ actions: () => <>

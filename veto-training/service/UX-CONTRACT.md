@@ -121,4 +121,8 @@ Display independent run metrics in producer order, showing paired values under t
 
 ## Counts and disclosure
 
-Keep counts adjacent to their labels. Use layout spacing for related facts and preserve punctuation inside user data. Expandable sections use Focess icons, one per control. Verify Enter and Space, open state, focus after refresh and narrow layouts. Catalog search covers all entries before pagination.
+Keep counts adjacent to their labels. Use layout spacing for related facts and preserve punctuation inside user data. Expandable sections use Focess icons, one per control. Verify Enter and Space, open state, focus after refresh and narrow layouts. Catalog search covers all entries before pagination. Sort managed datasets by name with a stable ID tie-breaker. Keep the same ordering in the training and evaluation pickers. Filter by stable IDs and paths as well as visible labels. Keep active downloads available while browsing the rest of the history.
+
+Use FSelect for short fixed lists. For catalogs longer than a page, open a searchable Focess popover at the current selection, page through the results and commit only the chosen identity. Escape returns to the trigger. Page numbers start at one on screen. Enter jumps to a page without submitting the containing form.
+
+Keep file search results tied to the latest query, and offer retry after a failed read. Apply review filters to the original row numbers, including after a page jump. On narrow screens keep the review action and verdict together, with counts on the following line.

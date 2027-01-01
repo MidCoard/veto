@@ -15,7 +15,7 @@ export default defineComponent({
   },
   setup(props) {
     const list = useRecordList<Run>('运行记录', '搜索任务、状态或运行编号', (run, needle) =>
-      [run.name, run.profile, run.id, status[run.status]].some(value => value?.toLowerCase().includes(needle)));
+      [run.name, run.profile, run.id, run.status, status[run.status]].some(value => value?.toLowerCase().includes(needle)));
     const selected = ref<string | null>();
 
     return () => {

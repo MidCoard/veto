@@ -1,5 +1,6 @@
+import CatalogSelect from './CatalogSelect';
 import { computed, defineComponent, ref, useId, type PropType, type VNodeChild } from 'vue';
-import { FButton, FDropdown, FIcon, FInput, FSegmented, FSelect, FTag } from '@focess/ui';
+import { FButton, FDropdown, FIcon, FInput, FSegmented, FTag } from '@focess/ui';
 import { refractor } from 'refractor';
 import json from 'refractor/json';
 import type { RootContent } from 'hast';
@@ -126,7 +127,7 @@ function ToolReferences({ record, availableTools = [], onChange }: {
     {references.map((name, index) => onChange
       ? <FButton key={index} size="sm" variant="secondary" aria-label={`移除工具引用 ${name}`} onClick={() => onChange(references.filter(value => value !== name))}>{name} ×</FButton>
       : <FTag key={index} color="primary">{name}</FTag>)}
-    {!!options.length && onChange && <FSelect label="添加工具引用" placeholder="添加引用" modelValue="" options={options} onUpdate:modelValue={name => onChange([...references, name])} />}
+    {!!options.length && onChange && <CatalogSelect label="添加工具引用" placeholder="添加引用" modelValue="" options={options} onUpdate:modelValue={name => onChange([...references, name])} />}
   </div>;
 }
 

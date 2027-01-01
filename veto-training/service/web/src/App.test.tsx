@@ -811,3 +811,76 @@ test('archived dataset purge binds confirmation to the exact revision and preser
  await fireEvent.click(confirm());
  expect(await screen.findByText('暂无归档数据集')).toBeVisible();
 });
+
+test('jumps to the final dataset page and finds duplicate names by ID before paging', async () => {
+  window.history.replaceState(null, '', '/?page=datasets');
+  state.datasets = Array.from({length: 601}, (_, index) => ({
+    id: 'batch-' + index, format: 'instruction', revision: 1, name: 'Batch ' + (index || 1),
+  })).reverse();
+  render(<App/>);
+  const page = await screen.findByRole('textbox', {name: '数据集页码'});
+  expect(screen.getByRole('button', {name: 'Batch 2'})).toBeVisible();
+  expect(screen.queryByRole('button', {name: 'Batch 600'})).toBeNull();
+  await fireEvent.input(page, {target: {value: '101'}});
+  await fireEvent.keyDown(page, {key: 'Enter'});
+  expect(screen.getByRole('button', {name: 'Batch 600'})).toBeVisible();
+  expect(screen.getByRole('button', {name: '下一页'})).toBeDisabled();
+  const query = screen.getByRole('searchbox', {name: '查找数据集'});
+  await fireEvent.input(query, {target: {value: ' BATCH-0 '}});
+  expect(screen.getByRole('button', {name: 'Batch 1'})).toHaveTextContent('batch-0');
+  await fireEvent.input(query, {target: {value: ''}});
+  expect(screen.getAllByRole('button', {name: 'Batch 1'})).toHaveLength(2);
+  expect(screen.getByRole('textbox', {name: '数据集页码'})).toHaveValue('1');
+});
+
+test('keeps active downloads visible and searches the full download history separately', async () => {
+  window.history.replaceState(null, '', '/?page=models');
+  state.downloads = Array.from({length: 210}, (_, index) => ({
+    id: 'download-' + index, repo: 'Repository ' + index, status: index === 209 ? 'downloading' : 'completed',
+    downloaded: 1, total: 2,
+  }));
+  render(<App/>);
+  const query = await screen.findByRole('searchbox', {name: '查找下载记录'});
+  expect(screen.queryByText('Repository 208')).toBeNull();
+  await fireEvent.input(query, {target: {value: 'download-208'}});
+  expect(screen.getByText('Repository 208')).toBeVisible();
+  expect(screen.getByText('Repository 209')).toBeVisible();
+  expect(screen.getByRole('button', {name: '暂停下载'})).toBeVisible();
+});
+
+test('ignores late file searches, removes stale actions on error and retries the current query', async () => {
+  window.history.replaceState(null, '', '/?page=datasets');
+  let done!: (response: Response) => void;
+  const slow = new Promise<Response>(resolve => { done = resolve; });
+  const page = (name: string) => ({rows: [{id: 'file', name, records: 1, enabled: true, split: 'train'}],
+    total: 1, counts: {train: 1}, disabled: 0, revision: 1});
+  let fail = true;
+  const searches: string[] = [];
+  vi.mocked(fetch).mockImplementation((url, options) => {
+    if (!String(url).endsWith('/browse')) return response(state);
+    const {query} = JSON.parse(options?.body as string);
+    searches.push(query);
+    if (query === 'old') return slow;
+    if (query === 'new' && fail) return response({error: '读取失败'}, false);
+    return response(page(query || 'first'));
+  });
+  render(<App/>);
+  await openDataset('Core samples');
+  expect(await screen.findByText('first')).toBeVisible();
+  const input = screen.getByRole('searchbox', {name: '搜索文件名'});
+  await fireEvent.input(input, {target: {value: 'old'}});
+  await waitFor(() => expect(searches).toContain('old'));
+  await fireEvent.input(input, {target: {value: ' new '}});
+  expect(await screen.findByText('读取失败')).toBeVisible();
+  expect(screen.queryByText('first')).toBeNull();
+  expect(screen.queryByRole('button', {name: '删除'})).toBeNull();
+  fail = false;
+  await fireEvent.click(screen.getByRole('button', {name: '重试'}));
+  expect(await screen.findByText('new')).toBeVisible();
+  done(Response.json(page('obsolete')));
+  await slow;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(screen.queryByText('obsolete')).toBeNull();
+  expect(screen.getByText('new')).toBeVisible();
+  expect(searches).toEqual(['', 'old', 'new', 'new']);
+});

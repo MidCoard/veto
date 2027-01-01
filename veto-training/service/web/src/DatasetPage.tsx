@@ -1,8 +1,8 @@
-import {FAlert, FButton, FCombobox, FDialog, FInput, FPageControls, FProgress, FSelect, FTag} from '@focess/ui';
+import {FAlert, FButton, FCombobox, FDialog, FInput, FProgress, FSelect, FTag} from '@focess/ui';
 import SampleCounts from './SampleCounts';
 import TrainerDisclosure from './TrainerDisclosure';
 import {computed, defineComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, watch} from 'vue';
-import {useRecordList} from './recordList';
+import {byName, RecordPager, useRecordList} from './recordList';
 import {action, formats, readActionResponse, type Dataset, type Snapshot} from './api';
 import {RecordEditor, RecordView, type Sample} from './SampleRecord';
 import BulkToolsDialog from './BulkToolsDialog';
@@ -65,9 +65,13 @@ export default defineComponent((props: Props) => {
   const deriveSource = shallowRef<{id: string; name: string; trigger: HTMLElement | null}>();
   const toolGroups = shallowRef<ToolGroup[]>([]);
   const dataset = computed(() => props.snapshot.datasets?.find(item => item.id === selected.value));
-  const datasets = computed(() => (props.snapshot.datasets ?? []).filter(item => !!item.archived === archived.value));
-  const activeList = useRecordList<Dataset>('数据集','搜索数据集名称', (item, term) => item.name.toLowerCase().includes(term));
-  const archivedList = useRecordList<Dataset>('归档数据集','搜索归档数据集', (item, term) => item.name.toLowerCase().includes(term));
+  const datasets = computed(() => (props.snapshot.datasets ?? []).filter(item => !!item.archived === archived.value).sort(byName));
+  const matchDataset = (item: Dataset, term: string) =>
+    item.name.toLowerCase().includes(term) || item.id.toLowerCase().includes(term);
+  const activeList = useRecordList<Dataset>('数据集','搜索数据集名称或编号', matchDataset);
+  const archivedList = useRecordList<Dataset>('归档数据集','搜索归档数据集名称或编号', matchDataset);
+  const definitions = useRecordList<ToolGroup>('工具定义','搜索工具名称', (group, term) =>
+    String(group.function.name).toLowerCase().includes(term));
   const overview = ref<HTMLElement>();
   const datasetHeading = ref<HTMLElement>();
   const busy = computed(() => pending.value || loading.value);
@@ -77,6 +81,7 @@ export default defineComponent((props: Props) => {
   let sequence = 0;
 
   async function selectDataset(id: string) {
+    error.value = '';
     selected.value = id;
     filter.value = '';
     page.value = 0;
@@ -113,7 +118,7 @@ export default defineComponent((props: Props) => {
     error.value = '';
     try {
       const [result, tools] = await Promise.all([
-        action(props.snapshot, `datasets/${id}/browse`, {query: query.value, split: filter.value, page: page.value}),
+        action(props.snapshot, `datasets/${id}/browse`, {query: query.value.trim(), split: filter.value, page: page.value}),
         dataset.value?.format === 'native_tools'
           ? action(props.snapshot, `datasets/${id}/tool_groups`)
           : Promise.resolve({groups: []}),
@@ -128,7 +133,10 @@ export default defineComponent((props: Props) => {
         toolGroups.value = tools.groups;
       }
     } catch (cause) {
-      if (ticket === sequence) error.value = (cause as Error).message;
+      if (ticket === sequence) {
+        data.value = undefined;
+        error.value = (cause as Error).message;
+      }
     } finally {
       if (ticket === sequence) loading.value = false;
     }
@@ -137,10 +145,18 @@ export default defineComponent((props: Props) => {
   watch(selected, () => {
     data.value = undefined;
     toolGroups.value = [];
+    definitions.showIndex(0);
     recordRow.value = undefined;
     recordPage.value = undefined;
   }, {flush: 'sync'});
-  watch([selected, query, filter, page], () => void load());
+  watch([selected, query, filter, page], ([id, text, split], [priorId, priorText, priorSplit], cleanup) => {
+    if (id && id === priorId && split === priorSplit && text !== priorText) {
+      sequence++;
+      loading.value = true;
+      const timer = window.setTimeout(load, 180);
+      cleanup(() => window.clearTimeout(timer));
+    } else void load();
+  });
 
   function warn(event: BeforeUnloadEvent) {
     if (dirty.value) {
@@ -289,8 +305,7 @@ export default defineComponent((props: Props) => {
       await props.onRefresh();
       if (operation === 'create') {
         archived.value = false;
-        selected.value = result.id;
-        page.value = 0;
+        await selectDataset(result.id);
       } else if (operation === 'archive' || operation === 'restore_dataset') {
         selected.value = '';
       } else {
@@ -388,6 +403,7 @@ export default defineComponent((props: Props) => {
     const current = dataset.value;
     const browse = data.value;
     const list = (archived.value ? archivedList : activeList).view(datasets.value);
+    const tools = definitions.view(toolGroups.value);
     const record = recordPage.value;
     const row = recordRow.value;
     const view = dialog.value;
@@ -409,7 +425,8 @@ export default defineComponent((props: Props) => {
           </div>
         </div>
         {cleanupNotice.value && <FAlert tone="warning">{cleanupNotice.value}</FAlert>}
-        {error.value && !view && <FAlert tone="danger">{error.value}</FAlert>}
+        {error.value && !view && <FAlert tone="danger" v-slots={{actions: () => current && !browse &&
+          <FButton size="sm" variant="secondary" disabled={busy.value} onClick={() => void load()}>重试</FButton>}}>{error.value}</FAlert>}
         {!current && <section class="panel flush dataset-overview">
           <h3 ref={overview} tabindex={-1}>{archived.value ? '已归档数据集' : '可用数据集'}</h3>
           {list.toolbar}
@@ -467,8 +484,10 @@ export default defineComponent((props: Props) => {
               <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'create'; }}>添加定义</FButton>
               {toolGroups.value.length > 0 && <FButton variant="secondary" disabled={blocked.value || archived.value} onClick={() => { bulkMode.value = 'edit'; }}>编辑定义</FButton>}
             </div>
+            {tools.toolbar}
             <div class="dataset-definitions">
-              {toolGroups.value.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
+              {!tools.shown.length && !!toolGroups.value.length && <p class="empty">{tools.empty}</p>}
+              {tools.shown.map(group => <TrainerDisclosure key={group.signature} summary={String(group.function.name || '未知工具')}>
                 <pre translate="no">{JSON.stringify(group.function, null, 2)}</pre>
               </TrainerDisclosure>)}
             </div>
@@ -492,11 +511,8 @@ export default defineComponent((props: Props) => {
               </table>
             </div>
             {browse && !browse.rows.length && !loading.value && <div class="muted">{query.value || filter.value ? '没有匹配的文件' : '暂无文件'}</div>}
-            {browse && (browse.total > pageSize || page.value > 0) &&
-              <FPageControls label={`${page.value * pageSize + 1}–${Math.min((page.value + 1) * pageSize, browse.total)} / ${browse.total}`}
-              previousLabel="上一页" nextLabel="下一页" hasPrevious={!busy.value && page.value > 0}
-              hasNext={!busy.value && (page.value + 1) * pageSize < browse.total}
-              onPrevious={() => { page.value--; }} onNext={() => { page.value++; }}/>}
+            {browse && <RecordPager label="数据集文件" page={page.value + 1} size={pageSize}
+              total={browse.total} disabled={busy.value} onPage={value => { page.value = value - 1; }}/>}
           </div>
         </>}
         <FDialog modelValue={!!view} title={view ? view === 'record' && editing.value ? '编辑样本' : titles[view] : undefined}
@@ -535,7 +551,7 @@ export default defineComponent((props: Props) => {
           }}
         >
           <div class="stack">
-            {error.value && <FAlert tone="danger">{error.value}</FAlert>}
+            {view && error.value && <FAlert tone="danger">{error.value}</FAlert>}
             {discard.value && <FAlert tone="warning">放弃未保存的修改？</FAlert>}
             <div class="stack" hidden={!!discard.value}>
               {view === 'record' && record && row && <>
@@ -562,7 +578,8 @@ export default defineComponent((props: Props) => {
                 <input type="file" accept=".jsonl,.json" disabled={pending.value || props.disabled} onChange={takeFile}/>
               </label>}
               {view === 'import' && !upload.value && <FCombobox label="JSONL 文件路径" visibleLabel modelValue={path.value}
-                options={props.snapshot.assets.filter(asset => asset.kind === 'dataset').map(asset => asset.path)}
+                options={props.snapshot.assets.filter(asset => asset.kind === 'dataset' &&
+                  asset.path.toLowerCase().includes(path.value.trim().toLowerCase())).map(asset => asset.path)}
                 optionText={value => value} optionKey={value => value} onSelect={changePath} onUpdate:modelValue={changePath}
                 clearLabel="清除文件路径" emptyLabel="没有匹配的文件" loadingLabel="正在读取文件…" disabled={pending.value || props.disabled}
               />}

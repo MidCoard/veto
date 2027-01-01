@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from './test-utils';
+import { cleanup, fireEvent, render, screen } from './test-utils';
 import { afterEach, expect, it } from 'vitest';
 import RunReport from './RunReport';
 import type { QualityReport, Run } from './api';
@@ -40,4 +40,15 @@ it('shows only the exported metrics after an interrupted comparison', () => {
   expect(screen.getByText(/基座对照中断/)).toBeVisible();
   expect(screen.queryByRole('columnheader', { name: '基座模型' })).not.toBeInTheDocument();
   expect(screen.getByText('8.6%')).toBeVisible();
+});
+
+it('keeps units and baseline values paired by label across metric search and pagination', async () => {
+  const exported = Array.from({length: 118}, (_, value) => ({
+    label: 'Metric ' + value, unit: 'count' as const, value, warning: false,
+  }));
+  const baseline = exported.map(item => ({...item, value: item.value + 100})).reverse();
+  render(<RunReport run={{...run, qualityReport: {...quality, exported, baseline}}}/>);
+  expect(screen.queryByText('Metric 117')).toBeNull();
+  await fireEvent.input(screen.getByRole('searchbox', {name: '查找评估指标'}), {target: {value: 'metric 117'}});
+  expect(screen.getByRole('row', {name: 'Metric 117 117 217'})).toBeVisible();
 });

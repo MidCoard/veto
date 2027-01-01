@@ -1,3 +1,5 @@
+import { byName } from './recordList';
+import CatalogSelect from './CatalogSelect';
 import { callError, callOutcome, completionRule, replayEnabled, rules, toggles } from './evaluationRules';
 import TrainerDisclosure from './TrainerDisclosure';
 import { messageBody, originalTargets, referenceBody, referenceTitle, sameTextTarget } from './EvaluationMessages';
@@ -303,8 +305,8 @@ export default defineComponent({
                 error={invalidName.value || undefined} disabled={disabled} autocomplete="off"
                 onUpdate:modelValue={name => { invalidName.value = ''; change({name}); }}/>
               <div class="grid-2">
-                <FSelect label="评测数据集" name="evaluationDataset" placeholder="选择数据集…" modelValue={plan.dataset} disabled={disabled}
-                  options={props.datasets.map(item => ({value: item.id, label: item.name}))} onUpdate:modelValue={chooseDataset}/>
+                <CatalogSelect label="评测数据集" name="evaluationDataset" placeholder="选择数据集…" modelValue={plan.dataset} disabled={disabled}
+                  options={[...props.datasets].sort(byName).map(item => ({value: item.id, label: item.name}))} onUpdate:modelValue={chooseDataset}/>
                 <FSelect label="数据划分" name="evaluationSplit" modelValue={plan.split} disabled={disabled || !dataset.value}
                   options={splitOptions.map(option => {
                     const total = dataset.value?.counts[option.value] ?? 0;

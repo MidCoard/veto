@@ -1,9 +1,11 @@
+import CatalogSelect from './CatalogSelect';
 import { effectiveJudge, replayEnabled, rules, type ArchiveRules, type Comparison, type Unmet } from './evaluationRules';
 import TrainerDisclosure from './TrainerDisclosure';
 import { evaluationCode } from './EvaluationCode';
 import { computed, defineComponent, ref, shallowRef, onMounted, onBeforeUnmount, watch, type PropType } from 'vue';
-import { FAlert, FButton, FDialog, FInput, FPagination, FProgress, FSelect, FSpinner, FTag } from '@focess/ui';
+import { FAlert, FButton, FDialog, FInput, FProgress, FSpinner, FTag } from '@focess/ui';
 import { action, ApiError, type Asset, type Snapshot } from './api';
+import { RecordPager } from './recordList';
 import { optionFacts } from './optionFacts';
 import EvaluationReview, { type Review, type Editor } from './EvaluationReview';
 import EvaluationPlanEditor from './EvaluationPlanEditor';
@@ -322,7 +324,7 @@ export default defineComponent({
         </div>
         {catalogError.value && <FAlert tone="danger" v-slots={{actions: () =>
           <FButton variant="secondary" onClick={loadCatalog}>重试</FButton>}}>{catalogError.value}</FAlert>}
-        {data?.plans.length ? <FSelect label="已保存的方案" srOnlyLabel name="evaluationPlan" modelValue={chosenPlan.value}
+        {data?.plans.length ? <CatalogSelect label="已保存的方案" srOnlyLabel name="evaluationPlan" modelValue={chosenPlan.value}
           options={data.plans.map(item => {
             const detail = `第 ${item.revision} 版`;
             return {value: item.id, label: `${item.name} ${detail}`, title: item.name, detail};
@@ -355,7 +357,7 @@ export default defineComponent({
           </div> :
           !selectedPlan.value ? null : models.value.length ?
             <div class="row evaluation-picker">
-              <div class="grow"><FSelect name="evaluationModel" label="评测模型" placeholder="选择已登记的 GGUF 模型…"
+              <div class="grow"><CatalogSelect name="evaluationModel" label="评测模型" placeholder="选择已登记的 GGUF 模型…"
                 options={options.value} modelValue={selected.value?.id ?? ''} disabled={props.disabled || pending.value || props.snapshot.busy}
                 onUpdate:modelValue={value => { chosen.value = value; }}
                 v-slots={{option: ({option}: {option: ModelOption}) =>
@@ -400,14 +402,12 @@ export default defineComponent({
         </div>
       </FDialog>;
     }
-    function reportView(report:Report) {
+    const summary = computed(() => {
+      const report = result.value;
+      if (report?.status !== 'completed') return null;
       const rows=report.cases;
       const plan = report.plan;
-      const datasetName = catalog.value?.datasets.find(item => item.id === plan?.dataset)?.name;
-      const policy = report.plan ? report.plan.judge : report.archiveRules;
-      const parameters = report.historicalJudge ?? (policy && effectiveJudge(policy).parameters);
-      const python = plan?.judge.kind === 'python' ? plan.judge : undefined;
-      const comparison = plan ? rules[plan.judge.kind].comparison : 'archive';
+      const comparison: Comparison = plan ? rules[plan.judge.kind].comparison : 'archive';
       const base = baseline.value;
       const canCompare = !!base || (!!plan && showReportPicker.value);
       const passed = rows.filter(row => row.passed).length;
@@ -426,12 +426,35 @@ export default defineComponent({
           {name: '不再匹配', alwaysVisible: true, match: (row, i) => !row.matched && base.cases[i].matched},
         );
       }
+      const counts = rowFilters.map(({match}) => rows.reduce((total, row, i) => total + Number(match(row, i)), 0));
+      return {report, rows, plan, comparison, base, canCompare, passed, automatic, overridden, differentVerdict,
+        pinned, issue, rowFilters, metrics, reference, counts};
+    });
+
+    const matchingRows = computed(() => {
+      const data = summary.value;
+      if (!data) return [];
+      const active = data.rowFilters[filter.value] ?? data.rowFilters[0];
+      const indices: number[] = [];
+      data.rows.forEach((row, i) => { if (active.match(row, i)) indices.push(i); });
+      return indices;
+    });
+
+    function reportView() {
+      if (!summary.value) return null;
+      const {report, rows, plan, comparison, base, canCompare, passed, automatic, overridden, differentVerdict,
+        pinned, issue, rowFilters, metrics, reference, counts} = summary.value;
+      const datasetName = catalog.value?.datasets.find(item => item.id === plan?.dataset)?.name;
+      const policy = report.plan ? report.plan.judge : report.archiveRules;
+      const parameters = report.historicalJudge ?? (policy && effectiveJudge(policy).parameters);
+      const python = plan?.judge.kind === 'python' ? plan.judge : undefined;
       const activeFilter = rowFilters[filter.value] ?? rowFilters[0];
-      const rowNumber = /^\d+$/.test(line.value) ? Number(line.value) : 0;
-      const entries = rows.map((row, i) => ({...row, number: i + 1}))
-        .filter((row, i) => line.value ? row.number === rowNumber : activeFilter.match(row, i));
+      const query = line.value.trim();
+      const number = /^\d+$/.test(query) ? Number(query) : 0;
+      const entries = query ? (number > 0 && number <= rows.length ? [number - 1] : []) : matchingRows.value;
       const pages = Math.max(1, Math.ceil(entries.length / pageSize));
       const currentPage = Math.min(page.value, pages);
+      const valueLabel = comparison === 'text' ? '匹配 / 标注' : '命中 / 标注';
       return <>
         <section class="panel stack">
           <div class="section-head">
@@ -446,15 +469,15 @@ export default defineComponent({
               page.value = 1;
             }}>{base ? '取消对比' : '设为基准'}</FButton>}
           </div>
-          {differentVerdict && <p role="status" class="inline-facts"><span>按规则通过 {automatic} / {rows.length}</span>
-            {overridden > 0 && <span>人工改判 {overridden} 条，最终通过 {passed} / {rows.length}</span>}</p>}
+          {differentVerdict && <p role="status" class="inline-facts"><span>按规则通过 {count.format(automatic)} / {count.format(rows.length)}</span>
+            {overridden > 0 && <span>人工改判 {count.format(overridden)} 条，最终通过 {count.format(passed)} / {count.format(rows.length)}</span>}</p>}
           {pinned && <p role="status">已设为基准。请在上方切换到另一份报告。</p>}
           {issue && <FAlert tone="warning">{issue}</FAlert>}
           <div class="score-row">{metrics.map(({title,note,value,total}) => {
             const other = reference.find(metric => metric.title === title);
             return <div key={title}><h4>{title}</h4>
-              <div class="row"><strong>{total?percent.format(value/total):'—'}</strong><span>{value} / {total}</span></div>
-              {other && <p>基准 {other.total ? percent.format(other.value / other.total) : '—'}（{other.value} / {other.total}）</p>}
+              <div class="row"><strong>{total?percent.format(value/total):'—'}</strong><span>{count.format(value)} / {count.format(total)}</span></div>
+              {other && <p>基准 {other.total ? percent.format(other.value / other.total) : '—'}（{count.format(other.value)} / {count.format(other.total)}）</p>}
               <span class="muted">{note}</span></div>;
           })}</div>
           {typeof plan?.saveDetails === 'boolean' && <p class="muted">逐条详情{plan.saveDetails ? '以明文保存在本机。' : '仅在内存中暂存。'}</p>}
@@ -492,30 +515,34 @@ export default defineComponent({
           <div class="section-head"><h3 id="evaluation-rows" tabindex={-1}>逐行复核</h3>
             <FInput aria-label="按行号查找" name="evaluationRow" type="search" inputmode="numeric" placeholder="按行号查找…" modelValue={line.value} onUpdate:modelValue={v=>{line.value=v;page.value=1;}}/>
           </div>
-          <div class="row">{rowFilters.map(({name, match, alwaysVisible}, index) => {
-            const matches = rows.filter(match).length;
+          <div class="row">{rowFilters.map(({name, alwaysVisible}, index) => {
+            const matches = counts[index];
             if (!alwaysVisible && !matches && activeFilter !== rowFilters[index]) return null;
-            const active = !line.value && activeFilter === rowFilters[index];
+            const active = !query && activeFilter === rowFilters[index];
             return <FButton key={name} size="sm" aria-pressed={active} variant={active ? 'primary' : 'secondary'}
-              onClick={() => { filter.value = index; line.value = ''; page.value = 1; }}>{name} {matches}</FButton>;
+              onClick={() => { filter.value = index; line.value = ''; page.value = 1; }}><span>{name}</span>{' '}<span class="fact-count">{count.format(matches)}</span></FButton>;
           })}</div>
-          {entries.length===0?<p role="status">{line.value?'请输入 1 至 '+rows.length+' 的行号。':'没有符合条件的样本。'}</p>:
-            <div class="table-scroll" tabindex={0} role="region" aria-label="评测明细表格"><table class="evaluation-table" aria-label="评测明细">
-              <thead><tr><th scope="col">行号</th><th scope="col">{comparison === 'text' ? '匹配 / 标注' : '命中 / 标注'}</th><th scope="col">判定</th><th scope="col">操作</th></tr></thead>
-              <tbody>{entries.slice((currentPage-1)*pageSize,currentPage*pageSize).map(row=>{
+          <RecordPager label="评测明细" page={currentPage} size={pageSize} total={entries.length} onPage={value => {page.value=value;}}/>
+          {entries.length===0?<p role="status">{query?'请输入 1 至 '+rows.length+' 的行号。':'没有符合条件的样本。'}</p>:
+            <div class="table-scroll" tabindex={0} role="region" aria-label="评测明细表格"><table class="evaluation-table" role="table" aria-label="评测明细">
+              <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">行号</th><th role="columnheader" scope="col">{valueLabel}</th>
+                <th role="columnheader" scope="col">判定</th><th role="columnheader" scope="col">操作</th></tr></thead>
+              <tbody role="rowgroup">{entries.slice((currentPage-1)*pageSize,currentPage*pageSize).map(index=>{
+                const row = {...rows[index], number: index + 1};
                 const notes = comparison === 'text'
                   ? [row.invalid && '输出格式无效', !row.completed && '未正常结束'].filter(note => typeof note === 'string')
                   : selectionNotes(row);
-                return <tr key={row.number}>
-                  <th scope="row">#{row.number}</th>
-                  <td>{row.compared === false ? '—' : `${row.hit} / ${row.expected}`}{comparison === 'python'
+                return <tr role="row" key={row.number}>
+                  <th role="rowheader" scope="row">#{row.number}</th>
+                  <td role="cell"><span aria-hidden="true" class="evaluation-value-label">{valueLabel} </span>
+                    {row.compared === false ? '—' : `${row.hit} / ${row.expected}`}{comparison === 'python'
                     ? row.compared && <div class="muted">{row.calls} 个比较值</div>
                     : comparison !== 'text' && <div class="muted">{row.calls} 次调用</div>}</td>
-                  <td><FTag color={row.passed ? 'success' : 'danger'}>{row.passed ? '通过' : '未通过'}</FTag>
+                  <td role="cell"><FTag color={row.passed ? 'success' : 'danger'}>{row.passed ? '通过' : '未通过'}</FTag>
                     {notes.length > 0 && <div class="muted inline-facts">{notes.map(note => <span key={note}>{note}</span>)}</div>}
                     {row.matched && !row.automaticPassed && <div>匹配但未满足通过条件</div>}
                     {row.passed !== row.automaticPassed && <div>人工改判</div>}</td>
-                  <td><FButton size="sm" variant="secondary" aria-label={`复核第 ${row.number} 行`}
+                  <td role="cell"><FButton size="sm" variant="secondary" aria-label={`复核第 ${row.number} 行`}
                     onClick={event => {
                       opener.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
                       editor.value = {kind: 'row', reportId: report.reportId, row: row.number, counts: row, notes: notes.join('，'), comparison};
@@ -523,7 +550,6 @@ export default defineComponent({
                 </tr>;
               })}</tbody>
             </table></div>}
-          {pages > 1 && <FPagination modelValue={currentPage} pages={pages} previousLabel="上一页" nextLabel="下一页" onUpdate:modelValue={v=>{page.value=v;}}/>}
         </section>
       </>;
     }
@@ -539,14 +565,14 @@ export default defineComponent({
         <FButton variant="secondary" size="sm" disabled={loading.value} onClick={() => { void loadCatalog(); void load(); }}>刷新报告</FButton>
       </div>
       {showReportPicker.value &&
-        <FSelect label="查看报告" srOnlyLabel name="evaluationReport" modelValue={displayedReportId.value}
+        <CatalogSelect label="查看报告" srOnlyLabel name="evaluationReport" modelValue={displayedReportId.value}
           disabled={loading.value} options={reportOptions.value}
           v-slots={{value: ({option}: {option: ReportOption}) => reportLabel(option, true),
             option: ({option}: {option: ReportOption}) => reportLabel(option, false)}}
           onUpdate:modelValue={value => { void load(value === latestReportId.value ? '' : value); }}/>}
       {loading.value && <FSpinner aria-label="加载评测"/>}
       {failed.value && <FAlert tone="danger" aria-live="polite">{result.value?'刷新失败，仍显示上次的报告。':'无法读取评测报告，请重试。'}</FAlert>}
-      {result.value?.status==='completed' && reportView(result.value)}
+      {result.value?.status==='completed' && reportView()}
       {result.value?.status==='missing' && <FAlert>还没有评测报告。</FAlert>}
       {result.value?.status==='invalid' && <FAlert tone="warning">报告格式有误，请重新运行评测。</FAlert>}
       {result.value?.status==='offline' && <FAlert tone="warning">暂时无法读取报告。服务恢复后可刷新。</FAlert>}
